@@ -11,14 +11,7 @@ use crate::platform::windows::{cursor::Cursor, preprocess};
 use anyhow::{Context, Result, ensure};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use windows::{
-    Win32::{
-        Foundation::HMODULE,
-        Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
-            Direct3D11::*,
-            Dxgi::{Common::*, *},
-        },
-    },
+    Win32::Graphics::{Direct3D11::*, Dxgi::{Common::*, *}},
     core::Interface,
 };
 
@@ -201,22 +194,8 @@ impl Source {
             .into_iter()
             .find(|(_, _, screen)| screen.device_name == name)
             .context(t().system.capture_screen_disconnected)?;
+        let (device, context) = super::create_d3d11_device(&adapter, false)?;
         unsafe {
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
-            let device = device.context(t().system.capture_no_device)?;
-            let context = context.context(t().system.capture_no_context)?;
             // Captures sharing this source convert and encode on their own
             // threads.
             if let Ok(multithread) = context.cast::<ID3D11Multithread>() {

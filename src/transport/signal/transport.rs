@@ -71,18 +71,24 @@ impl std::fmt::Display for SignalFailure {
             Self::Socket(reason) => f.write_str(&(text.signal_connection_lost)(reason)),
             Self::Closed(reason) => f.write_str(&(text.signal_server_closed)(reason)),
             Self::Rejected(reason) => f.write_str(&(text.signal_server_rejected)(reason)),
-            Self::Kicked(reason) => f.write_str(match reason.as_str() {
-                realtime::reason::PERMISSION_REVOKED => text.ended_permission_revoked,
-                realtime::reason::KICKED => text.ended_kicked,
-                realtime::reason::REPLACED => text.ended_replaced,
-                realtime::reason::IDENTITY_MISMATCH => text.ended_identity_mismatch,
-                realtime::reason::REVOKED => text.ended_access_turned_off,
-                realtime::reason::HOST_CLOSED => text.ended_by_host,
+            Self::Kicked(reason) => match reason.as_str() {
+                realtime::reason::PERMISSION_REVOKED => f.write_str(text.ended_permission_revoked),
+                realtime::reason::KICKED => f.write_str(text.ended_kicked),
+                realtime::reason::REPLACED => f.write_str(text.ended_replaced),
+                realtime::reason::IDENTITY_MISMATCH => f.write_str(text.ended_identity_mismatch),
+                realtime::reason::REVOKED => f.write_str(text.ended_access_turned_off),
+                realtime::reason::HOST_CLOSED => f.write_str(text.ended_by_host),
+                realtime::reason::MEDIA_FAILED => {
+                    f.write_str(&(text.media_connection_failed)(realtime::reason::MEDIA_FAILED))
+                }
                 realtime::relay_denied::NOT_ALLOWED
                 | realtime::relay_denied::QUOTA
-                | realtime::relay_denied::BUSY => crate::features::network_control::relay_denied_text(reason),
-                _ => text.ended_session,
-            }),
+                | realtime::relay_denied::BUSY => {
+                    f.write_str(crate::features::network_control::relay_denied_text(reason))
+                }
+                "" => f.write_str(text.ended_session),
+                other => write!(f, "{} ({other})", text.ended_session),
+            },
             Self::PublisherDisconnected => f.write_str(text.host_went_offline),
             Self::Peer(reason) => f.write_str(&(text.media_connection_failed)(reason)),
             Self::NoRelay(reason) => f.write_str(&(text.no_direct_path)(
