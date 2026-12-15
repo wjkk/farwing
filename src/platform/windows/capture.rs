@@ -290,17 +290,7 @@ fn new_device(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
 }
 use super::adapter_type;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct EncodingAdapter {
-    #[serde(default)]
-    pub id: Option<crate::media::selection::GpuId>,
-    pub luid: u64,
-    pub vendor: u32,
-    pub name: String,
-    /// User-mode driver version; 0 when unknown.
-    #[serde(default)]
-    pub driver: u64,
-}
+pub(crate) use crate::media::capture::EncodingAdapter;
 
 /// Encoding inventory only. Display enumeration and source capture keep IDD outputs.
 pub(crate) fn encoding_adapters() -> Result<Vec<EncodingAdapter>> {

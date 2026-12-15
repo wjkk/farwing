@@ -252,6 +252,7 @@ impl StreamControlHandle {
             state.peer.has(crate::protocol::peer::feature::CLIPBOARD_FILES)
                 && state.clipboard_files_allowed,
         );
+        #[cfg(windows)]
         self.drag_drop.enable(
             state.viewing_enabled
                 && state.hello_answered

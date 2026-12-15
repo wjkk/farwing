@@ -6,6 +6,7 @@ use crate::i18n::t;
 
 mod lease;
 mod owner;
+#[cfg(windows)]
 mod remote;
 mod sessions;
 mod status;
@@ -260,10 +261,13 @@ impl Handle {
         &self,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
-        if crate::platform::windows::host_service::resident::managed() {
-            return Ok(());
+        #[cfg(windows)]
+        {
+            if crate::platform::windows::host_service::resident::managed() {
+                return Ok(());
+            }
+            tokio::task::spawn_blocking(super::displays::recovery::recover_abandoned).await??;
         }
-        tokio::task::spawn_blocking(super::displays::recovery::recover_abandoned).await??;
         let screens = capture::screens()?;
         let Some(screen) = screens
             .iter()
@@ -287,6 +291,7 @@ impl Handle {
         self.media.invalidate().await;
     }
     pub(crate) fn retry(&self) {
+        #[cfg(windows)]
         if crate::platform::windows::host_service::resident::managed() {
             lock(&self.ownership).remote_action = Some(RemoteAction::Retry);
             self.remote_actions.notify_one();
@@ -340,7 +345,10 @@ impl Handle {
         }
     }
     pub(crate) fn disconnect_session(&self, session: &str) -> bool {
+        #[cfg(windows)]
         let managed = crate::platform::windows::host_service::resident::managed();
+        #[cfg(not(windows))]
+        let managed = false;
         let done = disconnect_session(&mut lock(&self.ownership), session, managed);
         if managed {
             self.remote_actions.notify_one();
@@ -349,7 +357,10 @@ impl Handle {
     }
     /// Withdraw (`blocked`) or restore `control` for one participant.
     pub(crate) fn block_control(&self, session: &str, blocked: bool) -> bool {
+        #[cfg(windows)]
         let managed = crate::platform::windows::host_service::resident::managed();
+        #[cfg(not(windows))]
+        let managed = false;
         let done = block_control(&mut lock(&self.ownership), session, blocked, managed);
         if managed {
             self.remote_actions.notify_one();

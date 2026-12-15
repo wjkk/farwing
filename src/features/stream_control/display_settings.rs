@@ -405,6 +405,7 @@ mod tests {
             recommended_dpi: 150,
             dpis: vec![100, 150],
             hdr: false,
+            hdr_available: false,
             orientation: Default::default(),
         }
     }

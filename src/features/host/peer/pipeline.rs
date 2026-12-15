@@ -73,10 +73,26 @@ pub(super) fn spawn(group: Arc<Group>, start: Start) {
     }
 }
 
+#[cfg(windows)]
+type GpuDevice = windows::Win32::Graphics::Direct3D11::ID3D11Device;
+#[cfg(target_os = "macos")]
+type GpuDevice = crate::platform::capture::Device;
+
+fn device_removed(device: &GpuDevice) -> bool {
+    #[cfg(windows)]
+    {
+        unsafe { device.GetDeviceRemovedReason() }.is_err()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        device.is_removed()
+    }
+}
+
 /// The device the last encoder used: when the pipeline ends it keeps the
 /// driver loaded until a fresh device is ready for a reconnect
 /// (`capture::keep_for_reconnect`).
-struct Reconnect(Option<(u64, windows::Win32::Graphics::Direct3D11::ID3D11Device)>);
+struct Reconnect(Option<(u64, GpuDevice)>);
 
 impl Drop for Reconnect {
     fn drop(&mut self) {
@@ -92,7 +108,7 @@ fn run(group: &Group, start: Start) -> Result<Option<End>> {
     // Declared first, dropped last: after the encoder and transfer that use
     // the device.
     let mut reconnect = Reconnect(None);
-    let _activity = crate::platform::windows::host_service::activity::Work::new();
+    let _activity = crate::platform::activity::Work::new();
     // Source, encoder and format stay; the rest may be retuned.
     let initial = group.key();
     let stop = group.stop_flag();
@@ -114,7 +130,7 @@ fn run(group: &Group, start: Start) -> Result<Option<End>> {
     let mut encode_errors = 0u32;
     let mut admission = parameters::WindowAdmission::default();
     let mut generation = 0;
-    let mut encoding_device = None::<(u64, windows::Win32::Graphics::Direct3D11::ID3D11Device)>;
+    let mut encoding_device = None::<(u64, GpuDevice)>;
     let mut transfer = None::<crate::features::host::transfer::Transfer>;
     let mut frame_metadata = std::collections::BTreeMap::new();
     let mut metrics = metrics::Metrics::default();
@@ -538,7 +554,7 @@ fn run(group: &Group, start: Start) -> Result<Option<End>> {
             Err(error) => {
                 // The members still wait for a keyframe.
                 keyframe = true;
-                if unsafe { source_device.GetDeviceRemovedReason() }.is_err() {
+                if device_removed(source_device) {
                     tracing::warn!(%error, "capture graphics device was removed; recreating the source");
                     encoder = None;
                     encoder_info = None;
@@ -556,7 +572,7 @@ fn run(group: &Group, start: Start) -> Result<Option<End>> {
                 next = Instant::now() + period;
                 if encode_errors >= 10
                     || error.downcast_ref::<encoder::SwitchCandidate>().is_some()
-                    || unsafe { device.GetDeviceRemovedReason() }.is_err()
+                    || device_removed(&device)
                 {
                     // Do not endlessly reopen an encoder after its
                     // consecutive failures: the members pick another.

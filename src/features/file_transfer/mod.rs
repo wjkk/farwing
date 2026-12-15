@@ -3,10 +3,15 @@
 //! the bulk channel.
 pub(crate) mod host;
 pub(crate) mod model;
+#[cfg(windows)]
 mod storage;
+#[cfg(windows)]
 pub(crate) use storage::Store;
+#[cfg(windows)]
 pub(crate) mod service;
+#[cfg(windows)]
 mod tasks;
+#[cfg(windows)]
 pub(crate) mod ui;
 pub(crate) mod wire;
 

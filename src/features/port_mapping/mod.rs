@@ -24,9 +24,11 @@ use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 
 pub(crate) mod host;
+#[cfg(windows)]
 pub(crate) mod service;
 pub(crate) mod store;
 mod udp;
+#[cfg(windows)]
 pub(crate) mod ui;
 pub(crate) mod wire;
 

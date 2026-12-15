@@ -28,7 +28,6 @@ pub mod account;
 #[cfg(windows)]
 pub mod application;
 pub mod diagnostics;
-#[cfg(windows)]
 pub mod features;
 pub mod i18n;
 pub mod media;

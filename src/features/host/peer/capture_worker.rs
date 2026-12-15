@@ -103,12 +103,12 @@ pub(super) fn capture_loop(
     transport: crate::features::host::transport::Transport,
     negotiated: Arc<crate::features::host::format::Negotiated>,
     publication: tokio::sync::watch::Sender<Published>,
-    pointer: Arc<Mutex<Option<crate::platform::windows::cursor_shape::Snapshot>>>,
+    pointer: Arc<Mutex<Option<crate::platform::cursor_shape::Snapshot>>>,
     feedback: Arc<crate::features::host::recovery::TrackFeedback>,
     forwarded: Arc<crate::features::host::forwarding::Flags>,
     slot: usize,
 ) -> Result<()> {
-    let _activity = crate::platform::windows::host_service::activity::Work::new();
+    let _activity = crate::platform::activity::Work::new();
     // This viewer's references and recovery requests, for the pipeline.
     let mut viewer = crate::features::host::recovery::Viewer::default();
     let mut isolated = 0u64;

@@ -1,15 +1,22 @@
 //! Authorized host side of FILE v2. Disk work lives in the user's executor
 //! (`agent`); the network owner only moves complete frames in and out.
+#[cfg(windows)]
 pub(crate) mod agent;
+#[cfg(target_os = "macos")]
+#[path = "host/agent_macos.rs"]
+pub(crate) mod agent;
+#[cfg(windows)]
 mod filesystem;
 pub(crate) mod notices;
+#[cfg(windows)]
 mod transfer;
 
 use super::{
     model::FileInfo,
-    storage,
     wire::{self, Body, Failure, Frame, code},
 };
+#[cfg(windows)]
+use super::storage;
 use crate::i18n::t;
 use crate::transport::transfer::{Chunk, Credit, INITIAL_WINDOW, Window};
 use anyhow::{Context, Result, ensure};
@@ -184,6 +191,7 @@ struct Active {
     shared: Arc<Shared>,
 }
 
+#[cfg(windows)]
 pub(crate) struct Engine {
     journal: notices::Journal,
     store: Arc<filesystem::Store>,
@@ -195,6 +203,7 @@ pub(crate) struct Engine {
     stop: CancellationToken,
 }
 
+#[cfg(windows)]
 impl Engine {
     pub fn new(
         scope: &str,
@@ -474,13 +483,14 @@ impl Engine {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Engine {
     fn drop(&mut self) {
         self.stop.cancel();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::transport::transfer::{CHUNK, kind};

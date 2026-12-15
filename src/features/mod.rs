@@ -1,8 +1,11 @@
 //! Features ownership and module boundaries.
 
+#[cfg(windows)]
 pub(crate) mod chat;
+#[cfg(windows)]
 pub(crate) mod voice;
 pub(crate) mod clipboard;
+#[cfg(windows)]
 pub(crate) mod drag_drop;
 pub(crate) mod file_transfer;
 pub(crate) mod host;

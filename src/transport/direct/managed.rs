@@ -289,14 +289,14 @@ pub(crate) fn hand_over() -> Result<()> {
         settings: crate::transport::nat::settings::current(),
         trusted: store::trusted(),
     };
-    let path = crate::platform::windows::host_service::vault::root()?.join(HANDOVER);
+    let path = crate::platform::vault::root()?.join(HANDOVER);
     std::fs::write(path, serde_json::to_vec(&state)?).context(t().session.handover_save_failed)
 }
 
 /// The resident adopts handed-over records once, replacing its own (which
 /// may be left from an earlier installation). Returns whether there were any.
 pub(crate) fn take_over() -> Result<bool> {
-    let path = crate::platform::windows::host_service::vault::root()?.join(HANDOVER);
+    let path = crate::platform::vault::root()?.join(HANDOVER);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -344,6 +344,7 @@ pub(crate) fn take_over() -> Result<bool> {
 
 /// Uninstallation, while the resident still runs: its records become the
 /// user's. Without them the user's previous records stay.
+#[cfg(windows)]
 pub(crate) fn take_back() {
     let result = query().and_then(|(_, state)| {
         crate::transport::nat::settings::save(state.settings)?;
@@ -356,10 +357,18 @@ pub(crate) fn take_back() {
 
 /// Whether host-side direct state belongs to the background service.
 pub(crate) fn managed() -> bool {
-    crate::platform::windows::host_service::resident::managed()
+    #[cfg(windows)]
+    {
+        crate::platform::windows::host_service::resident::managed()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// The resident's account generation and state (CLI).
+#[cfg(windows)]
 pub(crate) fn query() -> Result<(String, HostDirect)> {
     use crate::platform::windows::host_service::resident::{Reply, Request, call};
     match call(Request::DirectState)? {
@@ -369,6 +378,7 @@ pub(crate) fn query() -> Result<(String, HostDirect)> {
 }
 
 /// Perform `action` in the resident (blocking; call off the UI thread).
+#[cfg(windows)]
 pub(crate) fn request(account: String, action: Action) -> Result<()> {
     use crate::platform::windows::host_service::resident::{Reply, Request, call};
     validate(&action)?;
@@ -431,6 +441,7 @@ mod tests {
         assert!(validate(&Action::Network(settings)).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn pipe_messages_round_trip() {
         use crate::platform::windows::host_service::resident::{Reply, Request};

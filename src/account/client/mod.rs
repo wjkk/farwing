@@ -41,7 +41,6 @@ pub(crate) enum RestorationStage {
 }
 
 pub struct AuthenticatedClient {
-    #[cfg(windows)]
     pub(crate) host: crate::features::host::Handle,
     /// A device without an account (guest token): it may only ask hosts to
     /// admit it (`docs/access-model.md` §2.5); nothing account-related.
@@ -109,9 +108,7 @@ impl AuthenticatedClient {
             return Err(NoSavedSession.into());
         }
         let identity = device.identity().client_identity()?;
-        #[cfg(windows)]
         let mut host = crate::features::host::Handle::load(session.user_id(), &identity.device_id);
-        #[cfg(windows)]
         host.bind_account(session.generation());
         let mut api = ServerApi::new(&server)?;
         api.set_identity(identity);
@@ -134,7 +131,6 @@ impl AuthenticatedClient {
             session.nickname().to_owned()
         });
         Ok(Self {
-            #[cfg(windows)]
             host,
             guest: false,
             api: Mutex::new(Some(api)),
@@ -173,7 +169,6 @@ impl AuthenticatedClient {
         let mut api = ServerApi::new(&server)?;
         api.set_identity(identity);
         Ok(Self {
-            #[cfg(windows)]
             host: crate::features::host::Handle::default(),
             guest: true,
             api: Mutex::new(Some(api)),
@@ -236,7 +231,6 @@ impl AuthenticatedClient {
             .expect("validated native identity")
             .client_id
     }
-    #[cfg(windows)]
     pub(crate) fn viewing_settings_store(
         &self,
         publisher_id: &str,
@@ -246,7 +240,6 @@ impl AuthenticatedClient {
             publisher_id,
         )
     }
-    #[cfg(windows)]
     pub(crate) fn port_mapping_store(
         &self,
         publisher_id: &str,
@@ -274,7 +267,6 @@ impl AuthenticatedClient {
     /// Retire this generation before asynchronous teardown. Late responses
     /// cannot restore its headers or deliver authenticated results.
     pub fn retire(&self) {
-        #[cfg(windows)]
         self.host.retire();
         let mut api = self.api.lock().unwrap_or_else(|error| error.into_inner());
         self.ended.cancel();
@@ -985,7 +977,6 @@ fn is_server_failure(error: &anyhow::Error) -> bool {
 
 impl Drop for AuthenticatedClient {
     fn drop(&mut self) {
-        #[cfg(windows)]
         self.host.retire();
         self.ended.cancel();
     }

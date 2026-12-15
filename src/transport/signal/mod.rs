@@ -11,6 +11,7 @@
 use crate::account::api::RealtimeTicket;
 use crate::account::server::ServerConfig;
 use crate::media::ConnectionMediaProfile;
+#[cfg(windows)]
 use crate::media::decoder::detect_native_decoder_support;
 use crate::session::negotiation::build_session_start;
 use crate::transport::rtc::NativePeer;
@@ -394,7 +395,10 @@ impl SignalSession {
         purpose: crate::session::negotiation::ControlPurpose,
     ) -> Result<ControlSessionInfo> {
         tracing::debug!(?profile, "starting session handshake");
+        #[cfg(windows)]
         let decoders = detect_native_decoder_support(profile)?;
+        #[cfg(not(windows))]
+        let decoders: Vec<farwing_protocol::session::Decoder> = Vec::new();
         tracing::info!(?decoders, "offering native decoders");
         let mut start = build_session_start(
             &local.identity.device_id,
@@ -817,10 +821,10 @@ impl SignalSession {
         // A local network change (adapter, address or default route) also
         // restarts ICE once it settles: the old path may be gone, or a better
         // one may exist.
-        let network_changes = std::sync::Arc::new(crate::platform::windows::wol::Changes::default());
+        let network_changes = std::sync::Arc::new(crate::platform::network_watch::Changes::default());
         let _network_watcher = peer
             .is_some()
-            .then(|| crate::platform::windows::wol::Watcher::new(network_changes.clone()).ok())
+            .then(|| crate::platform::network_watch::Watcher::new(network_changes.clone()).ok())
             .flatten();
         let watching_network = _network_watcher.is_some();
         let mut network_changed = false;
@@ -831,6 +835,7 @@ impl SignalSession {
         // The restart came due while the signaling socket was down: run it
         // once the socket is back.
         let mut restart_on_reopen = false;
+        #[cfg(windows)]
         if peer.is_some() {
             crate::platform::windows::host_lifecycle::watch_resume();
         }
@@ -1039,7 +1044,12 @@ impl SignalSession {
                         }
                     }
                 }
-                _ = crate::platform::windows::host_lifecycle::RESUMED.notified(), if peer.is_some() => {
+                _ = async {
+                    #[cfg(windows)]
+                    crate::platform::windows::host_lifecycle::RESUMED.notified().await;
+                    #[cfg(not(windows))]
+                    pending::<()>().await;
+                }, if peer.is_some() => {
                     tracing::info!("system resumed; checking the connection");
                     forced_restart = true;
                     ice_restart_at.get_or_insert(tokio::time::Instant::now() + ICE_RESTART_AFTER);

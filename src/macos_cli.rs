@@ -265,11 +265,243 @@ pub async fn lan(seconds: u64) -> Result<()> {
             "  {} [{}] — {}:{} ({}, methods: {})",
             host.announce.name,
             host.announce.device_id,
-            host.address,
+            host.address.ip(),
             host.announce.port,
             host.announce.platform.as_str(),
             host.announce.methods.join(",")
         );
     }
     Ok(())
+}
+
+pub fn trusted_list() -> Result<()> {
+    let list = crate::transport::direct::store::trusted();
+    if list.is_empty() {
+        println!("当前没有已信任的主控设备");
+        return Ok(());
+    }
+    for d in list {
+        println!(
+            "  {} [{}] grants=[{}] paired={}",
+            d.name,
+            d.device_id,
+            d.grants.join(","),
+            d.paired
+        );
+    }
+    Ok(())
+}
+
+pub fn trusted_add(
+    device_id: &str,
+    public_key: &str,
+    name: Option<&str>,
+    grants: Vec<String>,
+) -> Result<()> {
+    let expected = crate::transport::direct::store::device_id_of(public_key)
+        .context("无效的设备公钥（应为 base64 编码的 32 字节 Ed25519 公钥）")?;
+    anyhow::ensure!(
+        expected == device_id,
+        "设备 ID 与公钥不匹配（公钥对应 {expected}）"
+    );
+    let now = chrono::Utc::now().timestamp();
+    let grants = if grants.is_empty() {
+        vec!["view".into(), "control".into(), "clipboard".into()]
+    } else {
+        crate::transport::direct::store::with_view(&grants)
+    };
+    crate::transport::direct::store::save_trusted(crate::transport::direct::store::TrustedDevice {
+        device_id: device_id.to_owned(),
+        public_key: public_key.to_owned(),
+        name: name.unwrap_or(device_id).to_owned(),
+        grants: grants.clone(),
+        trusted_at: now,
+        last_seen: 0,
+        paired: false,
+    })?;
+    println!("已信任设备 {device_id}，权限：[{}]", grants.join(","));
+    Ok(())
+}
+
+pub fn trusted_remove(device_id: &str) -> Result<()> {
+    let removed = crate::transport::direct::store::remove_trusted(device_id)?;
+    if removed == 0 {
+        println!("未找到已信任设备 {device_id}");
+    } else {
+        println!("已移除信任设备 {device_id}");
+    }
+    Ok(())
+}
+
+pub async fn host(
+    serverless: bool,
+    allow: bool,
+    port: Option<u16>,
+    request_tcc: bool,
+    seconds: Option<u64>,
+) -> Result<()> {
+    use crate::session::{
+        host_client::HostClient,
+        presence::{ActivePresence, PresenceEvent, PresenceState},
+    };
+
+    if request_tcc {
+        let _ = crate::platform::macos::tcc::request_screen_recording();
+        let _ = crate::platform::macos::tcc::request_accessibility();
+    }
+    let perms = crate::platform::macos::tcc::preflight();
+    if !perms.screen_recording || !perms.accessibility {
+        eprintln!(
+            "提示：macOS 权限尚未完全授予（screen_recording={} accessibility={}）。\n\
+             请在「系统设置 → 隐私与安全性 → 录屏与系统录音 / 辅助功能」中授权当前终端或 Farwing。",
+            perms.screen_recording, perms.accessibility
+        );
+    }
+
+    if let Some(port) = port {
+        let mut nat = crate::transport::nat::settings::current();
+        nat.direct = true;
+        nat.direct_port = port;
+        crate::transport::nat::settings::save(nat)?;
+    }
+
+    let client = if serverless {
+        HostClient::local()?
+    } else {
+        match AuthenticatedClient::from_saved_session() {
+            Ok(account) => HostClient::from(std::sync::Arc::new(account)),
+            Err(_) => {
+                println!("未检测到已登录服务器账号，自动以无服务器直连模式启动。");
+                HostClient::local()?
+            }
+        }
+    };
+
+    if allow {
+        client.host.set_allowed(true);
+        client.host.persist_settings().await;
+    }
+
+    let startup_cancel = tokio_util::sync::CancellationToken::new();
+    match client.host.prepare_startup(startup_cancel).await {
+        Ok(()) => {
+            if let Some(caps) = client.host.capabilities() {
+                let names: Vec<String> = caps
+                    .codecs
+                    .iter()
+                    .map(|c| format!("{:?}/{:?}", c.backend, c.format.codec))
+                    .collect();
+                println!("编码能力已就绪：[{}]", names.join(", "));
+            }
+        }
+        Err(error) => {
+            eprintln!("警告：编码能力预检失败（将在连接时重试）：{error:#}");
+        }
+    }
+
+    let device = client.direct_device()?;
+    let ips = crate::platform::macos::device_profile::lan_ipv4_addresses();
+    let presence = ActivePresence::start(client.clone());
+
+    // Wait briefly for the direct TLS endpoint to bind its port.
+    let mut direct_port = None;
+    for _ in 0..30 {
+        if let Some(p) = crate::transport::direct::host::listening_port() {
+            direct_port = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    println!(
+        "Farwing macOS Host 已启动 ({})",
+        if client.offline() {
+            "无服务器直连模式"
+        } else {
+            "服务器 + 直连双通道模式"
+        }
+    );
+    println!("  设备名称  : {}", device.name);
+    println!("  设备 ID   : {}", device.identity.device_id);
+    println!("  设备公钥  : {}", device.identity.public_key());
+    println!(
+        "  直连端口  : {}",
+        direct_port.map_or_else(|| "未开启".to_owned(), |p| p.to_string())
+    );
+    println!("  局域网 IP : {:?}", ips);
+    println!("  允许被控  : {}", client.host.host_settings().allow_control);
+    println!(
+        "  已信任端  : {} 台（可用 `Farwing trusted add` 添加主控端）",
+        crate::transport::direct::store::trusted().len()
+    );
+    println!("按 Ctrl+C 停止主机。");
+
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stop_ctrl_c = stop.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            stop_ctrl_c.cancel();
+        }
+    });
+    if let Some(secs) = seconds {
+        let stop_timer = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            stop_timer.cancel();
+        });
+    }
+
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = tick.tick() => {
+                while let Ok(ev) = presence.events.try_recv() {
+                    match ev {
+                        PresenceEvent::State(PresenceState::Online) => println!("[presence] 已连接服务器在线"),
+                        PresenceEvent::State(PresenceState::Reconnecting) => println!("[presence] 正在重连服务器…"),
+                        PresenceEvent::State(PresenceState::Offline) => println!("[presence] 仅直连模式运行中"),
+                        PresenceEvent::State(PresenceState::Connecting) => {}
+                        PresenceEvent::Warning(w) => eprintln!("[warning] {w}"),
+                        PresenceEvent::AccountEnded => {
+                            eprintln!("[presence] 账号会话已结束");
+                            stop.cancel();
+                        }
+                        PresenceEvent::DeviceChanged(_) | PresenceEvent::DevicesResync => {}
+                    }
+                }
+            }
+        }
+    }
+
+    println!("正在停止 Farwing macOS Host…");
+    presence.close().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::media::encoding::{Backend, Codec};
+    use crate::platform::macos::{capture, encoder};
+
+    #[test]
+    fn macos_host_encoder_probe_discovers_videotoolbox_h264_and_hevc() {
+        let screens = capture::screens().expect("active macOS screens");
+        assert!(!screens.is_empty());
+        let mut desktop =
+            capture::Desktop::open_selected(&screens[0]).expect("open selected screen");
+        let caps = encoder::probe(&mut desktop, || true).expect("VideoToolbox probe");
+        assert!(
+            caps.iter().any(|c| c.format.codec == Codec::H264),
+            "expected H.264 capability, got {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|c| c.format.codec == Codec::H265),
+            "expected H.265 capability, got {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|c| c.backend == Backend::VideoToolbox),
+            "expected hardware VideoToolbox backend, got {caps:?}"
+        );
+    }
 }

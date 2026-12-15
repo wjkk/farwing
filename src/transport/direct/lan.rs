@@ -3,7 +3,6 @@
 //! query by multicast and broadcast and collect signed announcements.
 
 use super::LocalDevice;
-#[cfg(windows)]
 use crate::session::host_client::HostClient;
 use anyhow::{Context, Result};
 use farwing_protocol::direct::{self as wire, lan};
@@ -72,7 +71,6 @@ impl Drop for Responder {
     }
 }
 
-#[cfg(windows)]
 impl Responder {
     pub(crate) fn start(
         _client: HostClient,

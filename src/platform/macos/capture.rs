@@ -1,8 +1,12 @@
-//! ScreenCaptureKit display video (zero-copy CVPixelBuffer) and system audio capture.
-use anyhow::{Context, Result};
+//! ScreenCaptureKit display video (zero-copy CVPixelBuffer) and system audio capture,
+//! plus the Farwing host `capture` backend facade on macOS.
+pub(crate) use crate::media::capture::{EncodingAdapter, Screen, Source, SourceGone};
+use crate::media::video_color::HdrMetadata;
+use anyhow::{Context, Result, ensure};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 type VideoCb = unsafe extern "C" fn(*mut c_void, *mut c_void, i64, u32, u32);
 type AudioCb = unsafe extern "C" fn(*mut c_void, *const f32, usize);
@@ -20,7 +24,9 @@ unsafe extern "C" {
         user_ctx: *mut c_void,
     ) -> *mut c_void;
     fn fw_sc_capture_stop_and_destroy(handle: *mut c_void);
+    fn fw_cv_pixel_buffer_retain(cv_pixel_buffer: *mut c_void) -> *mut c_void;
     fn fw_cv_pixel_buffer_release(cv_pixel_buffer: *mut c_void);
+    fn fw_macos_session_locked() -> i32;
 }
 
 /// Owned `CVPixelBufferRef` retained from ScreenCaptureKit; released via `CFRelease` on drop.
@@ -34,6 +40,20 @@ pub(crate) struct CvPixelBuffer {
 // CVPixelBufferRef is thread-safe for passing between capture GCD queue and encoder thread.
 unsafe impl Send for CvPixelBuffer {}
 
+impl Clone for CvPixelBuffer {
+    fn clone(&self) -> Self {
+        // SAFETY: self.raw is a valid CVPixelBufferRef; CFRetain bumps its refcount.
+        let retained = unsafe { fw_cv_pixel_buffer_retain(self.raw.as_ptr()) };
+        let raw = NonNull::new(retained).expect("CFRetain returned null for valid CVPixelBuffer");
+        Self {
+            raw,
+            width: self.width,
+            height: self.height,
+            pts_100ns: self.pts_100ns,
+        }
+    }
+}
+
 impl CvPixelBuffer {
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.raw.as_ptr()
@@ -42,7 +62,7 @@ impl CvPixelBuffer {
 
 impl Drop for CvPixelBuffer {
     fn drop(&mut self) {
-        // SAFETY: retained by ScreenCaptureKit delegate before crossing FFI.
+        // SAFETY: retained by ScreenCaptureKit delegate or Clone before crossing FFI.
         unsafe { fw_cv_pixel_buffer_release(self.raw.as_ptr()) };
     }
 }
@@ -50,6 +70,7 @@ impl Drop for CvPixelBuffer {
 struct CallbackState {
     video_tx: mpsc::SyncSender<CvPixelBuffer>,
     audio_tx: Option<mpsc::SyncSender<Vec<f32>>>,
+    publish_loopback: bool,
 }
 
 unsafe extern "C" fn on_video_frame(
@@ -87,8 +108,11 @@ unsafe extern "C" fn on_audio_samples(
     }
     // SAFETY: ctx lives until fw_sc_capture_stop_and_destroy completes.
     let state = unsafe { &*(ctx.cast::<CallbackState>()) };
+    let samples = unsafe { std::slice::from_raw_parts(interleaved_stereo, frame_count * 2) };
+    if state.publish_loopback {
+        super::loopback::publish_pcm(samples, Instant::now());
+    }
     if let Some(tx) = &state.audio_tx {
-        let samples = unsafe { std::slice::from_raw_parts(interleaved_stereo, frame_count * 2) };
         let _ = tx.try_send(samples.to_vec());
     }
 }
@@ -112,15 +136,28 @@ pub(crate) struct ScreenCapture {
 
 impl ScreenCapture {
     pub(crate) fn start(config: CaptureConfig) -> Result<Self> {
+        Self::start_inner(config, false)
+    }
+
+    pub(crate) fn start_with_loopback(config: CaptureConfig) -> Result<Self> {
+        Self::start_inner(config, true)
+    }
+
+    fn start_inner(config: CaptureConfig, publish_loopback: bool) -> Result<Self> {
         let (video_tx, video_rx) = mpsc::sync_channel(3);
-        let (audio_tx, audio_rx) = if config.capture_audio {
+        let (audio_tx, audio_rx) = if config.capture_audio && !publish_loopback {
             let (tx, rx) = mpsc::sync_channel(16);
             (Some(tx), Some(rx))
         } else {
             (None, None)
         };
-        let mut state = Box::new(CallbackState { video_tx, audio_tx });
+        let mut state = Box::new(CallbackState {
+            video_tx,
+            audio_tx,
+            publish_loopback,
+        });
         let ctx_ptr = (&mut *state as *mut CallbackState).cast::<c_void>();
+        let want_audio = config.capture_audio || publish_loopback;
         let ptr = unsafe {
             fw_sc_capture_start(
                 config.display_id,
@@ -128,9 +165,9 @@ impl ScreenCapture {
                 config.height,
                 config.fps,
                 config.show_cursor,
-                config.capture_audio,
+                want_audio,
                 on_video_frame,
-                config.capture_audio.then_some(on_audio_samples as AudioCb),
+                want_audio.then_some(on_audio_samples as AudioCb),
                 ctx_ptr,
             )
         };
@@ -150,5 +187,192 @@ impl Drop for ScreenCapture {
     fn drop(&mut self) {
         // SAFETY: stops SCStream synchronously before `_state` is dropped.
         unsafe { fw_sc_capture_stop_and_destroy(self.raw.as_ptr()) };
+    }
+}
+
+// ---- Farwing Host Capture Facade ----
+
+/// Logical GPU device handle on macOS (unified-memory Apple Silicon / VideoToolbox).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Device;
+
+impl Device {
+    pub(crate) fn is_removed(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn create_device(_adapter: u64) -> Result<(Device, ())> {
+    Ok((Device, ()))
+}
+
+pub(crate) fn screens() -> Result<Vec<Screen>> {
+    super::display::active_screens()
+}
+
+pub(crate) fn encoding_adapters() -> Result<Vec<EncodingAdapter>> {
+    Ok(vec![EncodingAdapter {
+        id: None,
+        luid: 1,
+        vendor: 0x106b, // Apple
+        name: "Apple VideoToolbox".to_owned(),
+        driver: 0,
+    }])
+}
+
+/// Query macOS login/screen lock status via CoreGraphics `CGSessionCopyCurrentDictionary`.
+pub(crate) fn session_locked() -> Option<bool> {
+    match unsafe { fw_macos_session_locked() } {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn warm_up(_adapters: &[u64]) {}
+
+pub(crate) fn keep_for_reconnect(_adapter: u64, _device: Device) {}
+
+#[derive(Clone)]
+pub(crate) struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub texture: CvPixelBuffer,
+    pub captured: Instant,
+    pub is_new: bool,
+    pub hdr_metadata: Option<HdrMetadata>,
+}
+
+pub(crate) struct Desktop {
+    pub device: Device,
+    pub screen: Screen,
+    pub generation: u64,
+    pub available: bool,
+    display_id: u32,
+    cursor_shown: bool,
+    capture_size: (u32, u32),
+    stream: Option<ScreenCapture>,
+    last_refresh: Instant,
+}
+
+impl Desktop {
+    pub(crate) fn open_selected(screen: &Screen) -> Result<Self> {
+        let display_id = super::display::cg_display_id(screen)
+            .context("invalid macOS display identifier")?;
+        let active = super::display::active_screens()?;
+        let current = active
+            .into_iter()
+            .find(|s| super::display::cg_display_id(s) == Some(display_id))
+            .ok_or(SourceGone)?;
+        let cap_size = (current.width.min(3840), current.height.min(2160));
+        let stream = if super::tcc::preflight().screen_recording {
+            Some(ScreenCapture::start_with_loopback(CaptureConfig {
+                display_id,
+                width: cap_size.0,
+                height: cap_size.1,
+                fps: current.fps.clamp(30, 120),
+                show_cursor: true,
+                capture_audio: true,
+            })?)
+        } else {
+            None
+        };
+        Ok(Self {
+            device: Device,
+            screen: current,
+            generation: 1,
+            available: stream.is_some(),
+            display_id,
+            cursor_shown: true,
+            capture_size: cap_size,
+            stream,
+            last_refresh: Instant::now(),
+        })
+    }
+
+    pub(crate) fn hdr_available(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn backend_name(&self) -> &'static str {
+        "ScreenCaptureKit"
+    }
+
+    pub(crate) fn next(
+        &mut self,
+        timeout_ms: u32,
+        _tier: crate::media::geometry::Tier,
+        cursor: bool,
+        _hdr: bool,
+        maximum: (u32, u32),
+    ) -> Result<Option<Frame>> {
+        if self.last_refresh.elapsed() >= Duration::from_secs(2) {
+            self.last_refresh = Instant::now();
+            let active = super::display::active_screens()?;
+            let current = active
+                .into_iter()
+                .find(|s| super::display::cg_display_id(s) == Some(self.display_id))
+                .ok_or(SourceGone)?;
+            if current.width != self.screen.width || current.height != self.screen.height {
+                self.screen = current;
+                self.stream = None;
+                self.generation = self.generation.wrapping_add(1);
+            } else {
+                self.screen = current;
+            }
+        }
+
+        let target_size = (
+            self.screen.width.min(maximum.0.max(2)),
+            self.screen.height.min(maximum.1.max(2)),
+        );
+        if self.stream.is_none() || self.cursor_shown != cursor || self.capture_size != target_size {
+            if !super::tcc::preflight().screen_recording {
+                self.available = false;
+                std::thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(50))));
+                return Ok(None);
+            }
+            self.stream = None;
+            let started = ScreenCapture::start_with_loopback(CaptureConfig {
+                display_id: self.display_id,
+                width: target_size.0,
+                height: target_size.1,
+                fps: self.screen.fps.clamp(30, 120),
+                show_cursor: cursor,
+                capture_audio: true,
+            })?;
+            self.stream = Some(started);
+            self.cursor_shown = cursor;
+            self.capture_size = target_size;
+            self.available = true;
+            self.generation = self.generation.wrapping_add(1);
+        }
+
+        let stream = self.stream.as_ref().context("ScreenCaptureKit stream missing")?;
+        let wait = Duration::from_millis(u64::from(timeout_ms.max(1)));
+        match stream.video_rx.recv_timeout(wait) {
+            Ok(mut latest) => {
+                // Drain any queued older frames to minimize glass-to-glass latency.
+                while let Ok(newer) = stream.video_rx.try_recv() {
+                    latest = newer;
+                }
+                ensure!(latest.width > 0 && latest.height > 0, "empty ScreenCaptureKit frame");
+                self.available = true;
+                Ok(Some(Frame {
+                    width: latest.width,
+                    height: latest.height,
+                    texture: latest,
+                    captured: Instant::now(),
+                    is_new: true,
+                    hdr_metadata: None,
+                }))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.stream = None;
+                self.available = false;
+                Ok(None)
+            }
+        }
     }
 }

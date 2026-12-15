@@ -127,6 +127,134 @@ pub(crate) fn cg_display_id(screen: &Screen) -> Option<u32> {
     screen.device_name.strip_prefix("cg:")?.parse().ok()
 }
 
+pub fn detect_local_display() -> Result<crate::media::LocalDisplayInfo> {
+    let screens = active_screens()?;
+    let primary = screens
+        .iter()
+        .find(|s| s.primary)
+        .or_else(|| screens.first())
+        .ok_or_else(|| anyhow::anyhow!("no active macOS display detected"))?;
+    let refresh_hz = screens.iter().map(|s| s.fps).max().unwrap_or(60).max(30);
+    Ok(crate::media::LocalDisplayInfo {
+        width: primary.width,
+        height: primary.height,
+        refresh_hz,
+    })
+}
+
+pub(crate) mod topology {
+    use super::active_screens;
+    use anyhow::Result;
+    use serde::{Deserialize, Serialize};
+    use std::time::Duration;
+
+    pub(crate) const INVENTORY_REUSE: Duration = Duration::from_secs(10);
+    pub(crate) const INVENTORY_KEEP: Duration = Duration::from_secs(180);
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct Mode {
+        pub width: u32,
+        pub height: u32,
+        pub hz: u32,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Dpi {
+        pub current: u32,
+        pub recommended: u32,
+        pub supported: Vec<u32>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum VirtualProvider {
+        Foreign,
+        Farwing,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Target {
+        pub identity: String,
+        pub name: String,
+        pub source: String,
+        pub adapter: u64,
+        pub active: bool,
+        pub available: bool,
+        pub virtual_provider: Option<VirtualProvider>,
+        pub modes: Vec<Mode>,
+        pub preferred_mode: Option<(u32, u32)>,
+        pub dpi: Option<Dpi>,
+        pub hdr_supported: bool,
+    }
+
+    impl Target {
+        pub(crate) fn foreign(&self) -> bool {
+            self.virtual_provider == Some(VirtualProvider::Foreign)
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct SavedTopology {
+        pub active_identities: Vec<String>,
+    }
+
+    pub(crate) struct Topology {
+        screens: Vec<crate::media::capture::Screen>,
+    }
+
+    impl Topology {
+        pub(crate) fn query(_active_only: bool) -> Result<Self> {
+            Ok(Self {
+                screens: active_screens()?,
+            })
+        }
+
+        pub(crate) fn targets_within(&self, _max_age: Duration) -> Result<Vec<Target>> {
+            Ok(self
+                .screens
+                .iter()
+                .map(|s| {
+                    let dpi = s.dpi_scale.map(|current| Dpi {
+                        current,
+                        recommended: current,
+                        supported: vec![current],
+                    });
+                    Target {
+                        identity: s.identity.clone().unwrap_or_else(|| s.device_name.clone()),
+                        name: s.display_name.clone(),
+                        source: s.device_name.clone(),
+                        adapter: s.adapter,
+                        active: true,
+                        available: true,
+                        virtual_provider: None,
+                        modes: vec![Mode {
+                            width: s.width,
+                            height: s.height,
+                            hz: s.fps,
+                        }],
+                        preferred_mode: Some((s.width, s.height)),
+                        dpi,
+                        hdr_supported: false,
+                    }
+                })
+                .collect())
+        }
+
+        pub(crate) fn snapshot(&self) -> Result<SavedTopology> {
+            Ok(SavedTopology {
+                active_identities: self
+                    .screens
+                    .iter()
+                    .map(|s| s.identity.clone().unwrap_or_else(|| s.device_name.clone()))
+                    .collect(),
+            })
+        }
+    }
+
+    pub(crate) fn set_virtual_hdr(_identity: &str, _enabled: bool) -> Result<bool> {
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

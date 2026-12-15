@@ -1,9 +1,15 @@
 //! Authenticated controlled-session input ownership.
 use crate::i18n::t;
 mod backend;
+#[cfg(windows)]
 pub(crate) mod broker;
+#[cfg(windows)]
+mod engine;
+#[cfg(target_os = "macos")]
+#[path = "engine_macos.rs"]
 mod engine;
 mod locks;
+#[cfg(windows)]
 mod pointers;
 pub(crate) mod wire;
 

@@ -7,6 +7,7 @@
 //! token ([`take_control`]); the others wait until it is released — by its
 //! holder, by leaving, or by losing the `control` capability.
 
+#[cfg(windows)]
 mod overlay;
 
 use crate::protocol::participants::{
@@ -121,14 +122,18 @@ pub(crate) fn join(
     );
     drop(state);
     bump(&HUB.members);
-    // Runs until the last participant leaves.
-    overlay::start();
-    crate::platform::windows::host_lifecycle::start(lifecycle);
+    #[cfg(windows)]
+    {
+        // Runs until the last participant leaves.
+        overlay::start();
+        crate::platform::windows::host_lifecycle::start(lifecycle);
+    }
     Membership { key }
 }
 
 /// Tell participants about a suspend or session switch before it cuts them
 /// off; they wait for the host instead of failing (§10).
+#[cfg(windows)]
 fn lifecycle(event: crate::platform::windows::host_lifecycle::Event) {
     use crate::platform::windows::host_lifecycle::Event;
     use crate::protocol::host_event::kind;

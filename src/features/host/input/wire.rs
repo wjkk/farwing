@@ -4,7 +4,40 @@ use crate::i18n::t;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
 use crate::platform::windows::input::keyboard;
+
+fn key_supported(usage: u32) -> bool {
+    #[cfg(windows)]
+    {
+        keyboard::scan(usage).is_some()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if crate::platform::macos::input::hid_to_cg_keycode(usage).is_some() {
+            return true;
+        }
+        // Consumer control page (0x0C) media/browser usages recognized by Input v2.
+        if (usage >> 16) == 0x0C {
+            return matches!(
+                usage & 0xffff,
+                0xb5 | 0xb6
+                    | 0xb7
+                    | 0xcd
+                    | 0xe2
+                    | 0xe9
+                    | 0xea
+                    | 0x183
+                    | 0x18a
+                    | 0x194
+                    | 0x221
+                    | 0x223..=0x227
+                    | 0x22a
+            );
+        }
+        false
+    }
+}
 
 pub const MAX_MESSAGE: usize = 4 * 1024;
 
@@ -132,7 +165,7 @@ impl Event {
         match self {
             Self::Key { usage, .. } => {
                 ensure!(
-                    keyboard::scan(*usage).is_some(),
+                    key_supported(*usage),
                     "{}",
                     t().features.input_key_invalid
                 );
@@ -310,7 +343,7 @@ pub(crate) fn input(message: crate::protocol::input::InputMessage) -> Result<Opt
                 "{}",
                 t().features.input_key_invalid
             );
-            if keyboard::scan(k.usage).is_none() {
+            if !key_supported(k.usage) {
                 return Ok(None);
             }
             Event::Key {

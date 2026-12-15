@@ -5,9 +5,15 @@
 //! fetches a format or reads files only when a local application pastes.
 //! Contents above [`wire::INLINE`] stream as `TRANSFER` chunks on the bulk
 //! channel, paced by the requester's `FLOW` credits (§8).
+#[cfg(windows)]
 mod formats;
 pub(crate) mod memory;
+#[cfg(windows)]
 mod native;
+#[cfg(target_os = "macos")]
+#[path = "native_macos.rs"]
+mod native;
+#[cfg(windows)]
 pub(crate) mod system;
 pub(crate) mod wire;
 use crate::protocol::peer::{self, FrameType};

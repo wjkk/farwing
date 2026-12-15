@@ -7,12 +7,10 @@ pub(crate) mod codec_parameters;
 pub(crate) mod decoder;
 #[cfg(windows)]
 pub(crate) mod decoder_pool;
-#[cfg(windows)]
 pub(crate) mod decoder_result;
 pub(crate) mod dependency_descriptor;
 pub(crate) mod frame_crypto;
 pub(crate) mod frame_meta;
-#[cfg(windows)]
 pub(crate) mod microphone;
 pub(crate) mod video_color;
 pub(crate) mod video_format;
@@ -29,7 +27,6 @@ pub(crate) mod geometry;
 #[cfg(windows)]
 pub use crate::platform::display::detect_local_display;
 
-#[cfg(windows)]
 pub(crate) mod decode_api;
 
 /// Probe the local decoders in the background, before a viewer connects

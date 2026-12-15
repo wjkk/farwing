@@ -46,6 +46,7 @@ impl DataChannels {
                 workers.spawn(async move { mapping.bind(&channel).await });
             }
             stream_control.file_transfer().bind(channel);
+            #[cfg(windows)]
             stream_control.drag_drop().bind(channel);
             stream_control.diagnostics().bind(channel);
             Self::install_handlers(
@@ -144,9 +145,12 @@ impl DataChannels {
         channel.on_close(Box::new(move || {
             if matches!(label.as_str(), label::SESSION | label::BULK) {
                 close_stream_control.file_transfer().close();
+                #[cfg(windows)]
                 if let Some(channel) = closed_channel.upgrade() {
                     close_stream_control.drag_drop().close(&channel);
                 }
+                #[cfg(not(windows))]
+                let _ = &closed_channel;
             }
             // Forwarded connections live on the tunnel and dgram channels.
             if matches!(label.as_str(), label::TUNNEL | label::DGRAM) {
@@ -216,13 +220,23 @@ async fn route_message(
         }
     };
     let result = match header.frame_type() {
-        Some(FrameType::Drag) => match channel {
-            Some(channel) => stream_control
-                .drag_drop()
-                .receive(&channel, data, false)
-                .map_err(|error| ("native drag", error)),
-            None => Ok(()),
-        },
+        Some(FrameType::Drag) => {
+            #[cfg(windows)]
+            {
+                match channel {
+                    Some(channel) => stream_control
+                        .drag_drop()
+                        .receive(&channel, data, false)
+                        .map_err(|error| ("native drag", error)),
+                    None => Ok(()),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = &channel;
+                Ok(())
+            }
+        }
         Some(FrameType::Port) => mapping
             .receive(data)
             .map(drop)
@@ -242,13 +256,22 @@ async fn route_message(
                     .map(|_| ())
                     .map_err(|error| ("file transfer", error)),
                 Some(kind::CLIPBOARD) => receive_clipboard(stream_control, data),
-                Some(kind::DRAG) => match channel {
-                    Some(channel) => stream_control
-                        .drag_drop()
-                        .receive(&channel, data, true)
-                        .map_err(|error| ("native drag", error)),
-                    None => Ok(()),
-                },
+                Some(kind::DRAG) => {
+                    #[cfg(windows)]
+                    {
+                        match channel {
+                            Some(channel) => stream_control
+                                .drag_drop()
+                                .receive(&channel, data, true)
+                                .map_err(|error| ("native drag", error)),
+                            None => Ok(()),
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        Ok(())
+                    }
+                }
                 Some(kind::DIAGNOSTICS) => stream_control
                     .diagnostics()
                     .receive(data)

@@ -1,5 +1,17 @@
 //! Capture source identity; backend handles never enter this descriptor.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EncodingAdapter {
+    #[serde(default)]
+    pub id: Option<crate::media::selection::GpuId>,
+    pub luid: u64,
+    pub vendor: u32,
+    pub name: String,
+    /// User-mode driver version; 0 when unknown.
+    #[serde(default)]
+    pub driver: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Screen {
     pub id: i32,
     pub device_name: String,

@@ -233,6 +233,7 @@ async fn probe(
     tokio::task::spawn_blocking(move || {
         let started = std::time::Instant::now();
         ensure!(active(), "{}", t().features.host_media_cancelled);
+        #[cfg(windows)]
         let codecs = match probe_in_child(&screen, gpu_compatibility, &active) {
             Ok(codecs) => codecs,
             Err(error) => {
@@ -242,6 +243,12 @@ async fn probe(
                 let mut desktop = capture::Desktop::open_selected(&screen)?;
                 encoder::probe(&mut desktop, &active)?
             }
+        };
+        #[cfg(not(windows))]
+        let codecs = {
+            let _runtime = encoder::Runtime::with_gpu_compatibility(gpu_compatibility)?;
+            let mut desktop = capture::Desktop::open_selected(&screen)?;
+            encoder::probe(&mut desktop, &active)?
         };
         ensure!(active(), "{}", t().features.host_media_cancelled);
         tracing::info!(
@@ -260,6 +267,7 @@ async fn probe(
     .context(t().features.host_probe_interrupted)?
 }
 
+#[cfg(windows)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ProbeRequest {
     screen: capture::Screen,
@@ -267,11 +275,13 @@ struct ProbeRequest {
 }
 
 /// How long the probe process may take (every encoder is opened once).
+#[cfg(windows)]
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// The probe in a process of its own: the graphics drivers keep what every
 /// encoder opened (hundreds of MB) for as long as the process has a device,
 /// and a device centre or host keeps one for its whole life.
+#[cfg(windows)]
 fn probe_in_child(
     screen: &capture::Screen,
     gpu_compatibility: bool,
@@ -323,6 +333,7 @@ fn probe_in_child(
 }
 
 /// `encoder-probe`: the child side of [`probe_in_child`].
+#[cfg(windows)]
 pub(crate) fn probe_process() -> Result<()> {
     use std::io::{Read, Write};
     let mut input = Vec::new();

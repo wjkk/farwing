@@ -12,6 +12,10 @@ mod burst;
 pub(crate) mod clipboard;
 mod congestion;
 pub(crate) mod desktop;
+#[cfg(windows)]
+pub(crate) mod displays;
+#[cfg(target_os = "macos")]
+#[path = "displays/macos.rs"]
 pub(crate) mod displays;
 mod encoding_settings;
 mod fec;
@@ -21,6 +25,10 @@ pub(crate) mod format;
 pub(crate) mod hevc;
 pub(crate) mod input;
 mod keyframe;
+#[cfg(windows)]
+pub(crate) mod microphone;
+#[cfg(target_os = "macos")]
+#[path = "microphone_macos.rs"]
 pub(crate) mod microphone;
 pub(crate) mod parameters;
 pub(crate) mod participants;
@@ -33,6 +41,10 @@ pub(crate) use settings::HostSettings;
 mod track;
 mod link;
 mod transport;
+#[cfg(windows)]
+pub(crate) mod wol;
+#[cfg(target_os = "macos")]
+#[path = "wol_macos.rs"]
 pub(crate) mod wol;
 
 use std::sync::{Mutex, MutexGuard};

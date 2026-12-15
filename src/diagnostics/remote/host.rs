@@ -45,7 +45,7 @@ impl Host {
             changed: Notify::new(),
         }));
         let worker = host.clone();
-        let activity = crate::platform::windows::host_service::activity::Work::new();
+        let activity = crate::platform::activity::Work::new();
         tokio::spawn(async move {
             let _activity = activity;
             worker.run(lease, connected, stop, requests).await;

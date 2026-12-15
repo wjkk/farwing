@@ -159,7 +159,7 @@ pub(super) struct Reports {
     pub catalog: Mutex<Vec<ScreenInfo>>,
     pub current: AtomicI32,
     pub publications: Vec<Mutex<Option<watch::Receiver<Published>>>>,
-    pub pointers: Vec<Arc<Mutex<Option<crate::platform::windows::cursor_shape::Snapshot>>>>,
+    pub pointers: Vec<Arc<Mutex<Option<crate::platform::cursor_shape::Snapshot>>>>,
     pub changed: watch::Sender<u64>,
     /// `VideoFeedback` of this participant, by track SSRC.
     pub recovery: Arc<crate::features::host::recovery::Inbox>,

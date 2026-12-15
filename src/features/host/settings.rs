@@ -120,9 +120,10 @@ struct Code {
 
 /// The settings file, where it applies now (vault for the background host).
 fn location(name: &str) -> Result<std::path::PathBuf> {
-    use crate::platform::windows::host_service::vault;
+    use crate::platform::vault;
     if vault::applies()? {
         let path = vault::root()?.join("settings").join(name);
+        #[cfg(windows)]
         crate::platform::windows::components::files::reject_reparse(&path)?;
         Ok(path)
     } else {
@@ -161,7 +162,7 @@ impl Store {
     /// The background host takes this user's settings over.
     pub(super) fn enroll(&self) -> Result<()> {
         self.code.enroll()?;
-        let vault = crate::platform::windows::host_service::vault::root()?.join("settings").join(&self.name);
+        let vault = crate::platform::vault::root()?.join("settings").join(&self.name);
         match crate::storage::read_bytes(&portable(&self.name)?)? {
             Some(bytes) => crate::storage::write_bytes(&vault, &bytes),
             None => Ok(()),
@@ -170,7 +171,7 @@ impl Store {
     /// The portable host takes the background host's settings back.
     pub(super) fn restore_portable(&self) -> Result<()> {
         self.code.restore_portable()?;
-        let vault = crate::platform::windows::host_service::vault::root()?.join("settings").join(&self.name);
+        let vault = crate::platform::vault::root()?.join("settings").join(&self.name);
         let portable = portable(&self.name)?;
         match crate::storage::read_bytes(&vault)? {
             Some(bytes) => crate::storage::write_bytes(&portable, &bytes),

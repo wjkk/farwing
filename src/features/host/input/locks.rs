@@ -1,7 +1,14 @@
 //! Caps/Num/Scroll Lock reconciliation (`LockState`, §7). Lock keys travel as
 //! ordinary keys; a `LockState` corrects the host only for a difference that
 //! its own forwarded presses do not explain.
+#[cfg(windows)]
 use crate::platform::windows::input::keyboard::{LOCKS, lock_index};
+#[cfg(not(windows))]
+const LOCKS: [u32; 3] = [0x0007_0039, 0x0007_0053, 0x0007_0047];
+#[cfg(not(windows))]
+fn lock_index(usage: u32) -> Option<usize> {
+    LOCKS.iter().position(|&k| k == usage)
+}
 use std::time::{Duration, Instant};
 
 /// A lock key injected this recently may not be visible in the key state yet.

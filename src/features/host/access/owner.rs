@@ -161,16 +161,18 @@ impl Handle {
     }
     pub(crate) fn wol_setup_action(&self, action: super::super::wol::setup::Action) -> anyhow::Result<()> {
         anyhow::ensure!(!self.guest && lock(&self.ownership).active, "{}", t().common.signed_out);
-        use crate::platform::windows::host_service::resident;
-        if resident::managed() {
-            resident::call(resident::Request::WolSetup {
-                account: self.account.clone(),
-                action,
-            })
-            .map(|_| ())
-        } else {
-            self.wol_setup.act(action)
+        #[cfg(windows)]
+        {
+            use crate::platform::windows::host_service::resident;
+            if resident::managed() {
+                return resident::call(resident::Request::WolSetup {
+                    account: self.account.clone(),
+                    action,
+                })
+                .map(|_| ());
+            }
         }
+        self.wol_setup.act(action)
     }
     pub(crate) fn wol_permitted(&self) -> bool {
         let s = lock(&self.ownership);
@@ -363,7 +365,7 @@ impl Handle {
     pub(crate) async fn refresh_audio_devices(&self) {
         let result =
             tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<super::super::audio::Device>> {
-                let devices = crate::platform::windows::loopback::Devices::new()?;
+                let devices = crate::platform::loopback::Devices::new()?;
                 let mut result: Vec<_> = devices
                     .list()?
                     .into_iter()
@@ -501,23 +503,36 @@ impl Handle {
                 }
                 (state.settings_revision, state.settings(), self.assistance.settings())
             };
-            let result = if crate::platform::windows::host_service::resident::managed() {
-                crate::platform::windows::host_service::resident::request(
-                    crate::platform::windows::host_service::resident::Request::Settings {
-                        account: self.account.clone(),
-                        settings,
-                        assistance,
-                    },
-                )
-                .await
-                .map(|_| ())
-            } else if let Some(store) = self.store.clone() {
-                tokio::task::spawn_blocking(move || store.save(settings, assistance))
-                .await
-                .map_err(|_| anyhow::anyhow!(t().features.host_settings_save_interrupted))
-                .and_then(|r| r)
-            } else {
-                Err(anyhow::anyhow!(t().features.host_settings_unavailable))
+            let result = {
+                #[cfg(windows)]
+                let managed = crate::platform::windows::host_service::resident::managed();
+                #[cfg(not(windows))]
+                let managed = false;
+                if managed {
+                    #[cfg(windows)]
+                    {
+                        crate::platform::windows::host_service::resident::request(
+                            crate::platform::windows::host_service::resident::Request::Settings {
+                                account: self.account.clone(),
+                                settings,
+                                assistance,
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        unreachable!()
+                    }
+                } else if let Some(store) = self.store.clone() {
+                    tokio::task::spawn_blocking(move || store.save(settings, assistance))
+                        .await
+                        .map_err(|_| anyhow::anyhow!(t().features.host_settings_save_interrupted))
+                        .and_then(|r| r)
+                } else {
+                    Err(anyhow::anyhow!(t().features.host_settings_unavailable))
+                }
             };
             let mut state = lock(&self.ownership);
             if state.settings_revision != revision {

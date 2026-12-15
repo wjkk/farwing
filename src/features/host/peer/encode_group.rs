@@ -15,7 +15,7 @@
 use crate::features::host::encoder::Encoded;
 use crate::features::host::format::{Backend, Format};
 use crate::features::host::parameters::MIN_ENCODER_RATE;
-use crate::platform::windows::cursor_shape::Snapshot;
+use crate::platform::cursor_shape::Snapshot;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};

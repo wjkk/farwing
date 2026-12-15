@@ -731,4 +731,24 @@ void fw_macos_free_buffer(uint8_t* ptr) {
     std::free(ptr);
 }
 
+void* fw_cv_pixel_buffer_retain(void* cv_pixel_buffer) {
+    if (!cv_pixel_buffer) return nullptr;
+    CFRetain(cv_pixel_buffer);
+    return cv_pixel_buffer;
+}
+
+int fw_macos_session_locked() {
+    @autoreleasepool {
+        CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+        if (!dict) return -1;
+        int result = 0;
+        CFTypeRef val = CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
+        if (val && CFGetTypeID(val) == CFBooleanGetTypeID()) {
+            result = CFBooleanGetValue(static_cast<CFBooleanRef>(val)) ? 1 : 0;
+        }
+        CFRelease(dict);
+        return result;
+    }
+}
+
 } // extern "C"

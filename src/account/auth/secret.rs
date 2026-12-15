@@ -44,22 +44,30 @@ impl SecretEntry {
         }
         self.local.delete_credential()
     }
-    #[cfg(windows)]
     pub(crate) fn enroll(&self) -> anyhow::Result<()> {
-        match self.local.get_secret() {
-            Ok(bytes) => vault::write(&self.key, Some(&bytes)),
-            Err(Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.into()),
+        #[cfg(windows)]
+        {
+            match self.local.get_secret() {
+                Ok(bytes) => vault::write(&self.key, Some(&bytes)),
+                Err(Error::NoEntry) => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
         }
     }
-    #[cfg(windows)]
     pub(crate) fn restore_portable(&self) -> anyhow::Result<()> {
-        match vault::read(&self.key)? {
-            Some(bytes) => self.local.set_secret(&bytes)?,
-            None => match self.local.delete_credential() {
-                Ok(()) | Err(Error::NoEntry) => (),
-                Err(e) => return Err(e.into()),
-            },
+        #[cfg(windows)]
+        {
+            match vault::read(&self.key)? {
+                Some(bytes) => self.local.set_secret(&bytes)?,
+                None => match self.local.delete_credential() {
+                    Ok(()) | Err(Error::NoEntry) => (),
+                    Err(e) => return Err(e.into()),
+                },
+            }
         }
         Ok(())
     }

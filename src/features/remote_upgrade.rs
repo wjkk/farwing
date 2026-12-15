@@ -7,9 +7,12 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+#[cfg(windows)]
 use winit::window::WindowId;
 
+#[cfg(windows)]
 use crate::i18n::t;
+#[cfg(windows)]
 use crate::ui::{controls, theme};
 
 // Fallback for a connection that never ends after the announcement (for
@@ -76,6 +79,7 @@ impl RemoteUpgrade {
         self.state().started
     }
 
+    #[cfg(windows)]
     pub(crate) fn owns_input(&self, _window: WindowId) -> bool {
         self.state().started.is_some()
     }
@@ -107,6 +111,7 @@ impl RemoteUpgrade {
         }
     }
 
+    #[cfg(windows)]
     pub(crate) fn show(&self, ctx: &egui::Context) {
         if let Some(started) = self.state().started {
             if progress_prompt(ctx, started) {
@@ -117,6 +122,7 @@ impl RemoteUpgrade {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn progress_prompt(ctx: &egui::Context, started: Instant) -> bool {
     let mut close = false;
     egui::Modal::new(egui::Id::new("remote-upgrade-progress"))

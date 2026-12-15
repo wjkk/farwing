@@ -1,7 +1,12 @@
 //! Clipboard permission and channel ownership (CLIPBOARD v2 on the session
 //! channel, its `TRANSFER`/`FLOW` and native drag data on the bulk channel).
 //! Native work never runs on media/input threads.
+#[cfg(windows)]
 pub(crate) mod agent;
+#[cfg(target_os = "macos")]
+#[path = "clipboard/agent_macos.rs"]
+pub(crate) mod agent;
+#[cfg(windows)]
 mod frame;
 
 use crate::features::clipboard::Clipboard;
@@ -227,11 +232,22 @@ async fn binding(
             let (current_screens, viewing) = screens();
             let native = {
                 let s = super::lock(&receiver.0);
-                crate::features::drag_drop::HostPolicy {
-                    token: s.token,
-                    enabled: viewing && !native_failed && lease.file_access() && connected.load(Ordering::Acquire)
-                        && s.file.upgrade().is_some_and(|c| c.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open),
-                    screens: current_screens,
+                #[cfg(windows)]
+                {
+                    crate::features::drag_drop::HostPolicy {
+                        token: s.token,
+                        enabled: viewing && !native_failed && lease.file_access() && connected.load(Ordering::Acquire)
+                            && s.file.upgrade().is_some_and(|c| c.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open),
+                        screens: current_screens,
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    agent::HostPolicy {
+                        token: s.token,
+                        enabled: false,
+                        screens: current_screens,
+                    }
                 }
             };
             if native_permission != Some(native.enabled) {

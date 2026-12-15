@@ -139,10 +139,23 @@ impl Request {
         );
         self.claim()?;
         // The background host has the service do it.
+        #[cfg(windows)]
         let result = if crate::platform::windows::host_service::resident::is_owner() {
             crate::platform::windows::host_service::requests::power(self.command.action)
         } else {
             crate::platform::windows::system_power::execute(self.command.action)
+        };
+        #[cfg(target_os = "macos")]
+        let result: Result<()> = {
+            let arg = match self.command.action {
+                Action::Reboot => "-r",
+                Action::Shutdown => "-h",
+            };
+            let status = std::process::Command::new("/sbin/shutdown")
+                .args([arg, "now"])
+                .status()?;
+            ensure!(status.success(), "macOS shutdown command exited with {status}");
+            Ok(())
         };
         if result.is_err() {
             let mut s = super::lock(&self.owner.0);
@@ -211,10 +224,21 @@ async fn prepare(request: Request, client: &HostClient) -> Result<Request> {
         && client.is_active()
         && client.host.power_permitted();
     let ready = if permitted {
-        tokio::task::spawn_blocking(crate::platform::windows::system_power::probe)
-            .await
-            .map_err(|_| anyhow::anyhow!(t().features.power_privilege_read_failed))
-            .and_then(|r| r)
+        #[cfg(windows)]
+        {
+            tokio::task::spawn_blocking(crate::platform::windows::system_power::probe)
+                .await
+                .map_err(|_| anyhow::anyhow!(t().features.power_privilege_read_failed))
+                .and_then(|r| r)
+        }
+        #[cfg(not(windows))]
+        {
+            if unsafe { libc::geteuid() } == 0 {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("remote reboot/shutdown on macOS requires root privilege"))
+            }
+        }
     } else {
         Err(anyhow::anyhow!(t().features.power_not_allowed_here))
     };

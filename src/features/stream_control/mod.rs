@@ -259,6 +259,7 @@ pub struct StreamControlHandle {
     audio_quality: Arc<Mutex<audio_quality::State>>,
     microphone: crate::media::microphone::Microphone,
     clipboard: crate::features::clipboard::Clipboard,
+    #[cfg(windows)]
     drag_drop: crate::features::drag_drop::controller::Controller,
     files: Arc<crate::features::file_transfer::Transport>,
     diagnostics: crate::diagnostics::remote::Controller,
@@ -510,6 +511,7 @@ impl StreamControlHandle {
                 audio_quality: Arc::new(Mutex::new(audio_quality::State::new(profile.audio_only))),
                 microphone: crate::media::microphone::Microphone::new(),
                 clipboard: crate::features::clipboard::Clipboard::new(),
+                #[cfg(windows)]
                 drag_drop: Default::default(),
                 files: Arc::new(crate::features::file_transfer::Transport::default()),
                 diagnostics: Default::default(),
@@ -611,6 +613,7 @@ impl StreamControlHandle {
             .send(wire::push(wire::SessionBody::VideoFeedback(feedback)))
             .is_ok()
     }
+    #[cfg(windows)]
     pub(crate) fn drag_drop(&self) -> &crate::features::drag_drop::controller::Controller {
         &self.drag_drop
     }

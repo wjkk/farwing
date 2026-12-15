@@ -12,7 +12,22 @@ pub(crate) mod polling;
 mod recovery;
 pub(crate) use recovery::{InputRecovery, InputWork};
 
+#[cfg(windows)]
 use crate::platform::windows::input::keyboard;
+#[cfg(not(windows))]
+mod keyboard {
+    pub const KEYBOARD: u32 = 0x0007_0000;
+    pub const LOCKS: [u32; 3] = [0x0007_0039, 0x0007_0053, 0x0007_0047];
+    pub fn lock_index(usage: u32) -> Option<usize> {
+        LOCKS.iter().position(|&k| k == usage)
+    }
+    pub fn modifier(usage: u32) -> bool {
+        (0x0007_00E0..=0x0007_00E7).contains(&usage)
+    }
+    pub fn scan(usage: u32) -> Option<u16> {
+        crate::platform::macos::input::hid_to_cg_keycode(usage)
+    }
+}
 pub(crate) use crate::protocol::input::SystemCommand;
 
 const MAX_EVENTS: usize = 512;
@@ -306,6 +321,7 @@ struct State {
     transport_recovery: Option<recovery::RecoveryState>,
     throttle: Option<MouseThrottleRate>,
     next_motion_at: Option<Instant>,
+    #[cfg(windows)]
     deadline_timer: Option<crate::platform::windows::input::deadline::Timer>,
     polling_warning: Option<polling::Warning>,
     listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
@@ -333,19 +349,24 @@ impl RemoteInput {
         if s.throttle == throttle {
             return Ok(());
         }
-        if enabled && s.deadline_timer.is_none() {
-            s.deadline_timer = Some(crate::platform::windows::input::deadline::Timer::new(
-                self.wake.clone(),
-            )?);
-        }
-        if let Some(timer) = &mut s.deadline_timer {
-            timer.disarm();
-        }
-        let retired = if enabled {
-            None
-        } else {
-            s.deadline_timer.take()
+        #[cfg(windows)]
+        let retired = {
+            if enabled && s.deadline_timer.is_none() {
+                s.deadline_timer = Some(crate::platform::windows::input::deadline::Timer::new(
+                    self.wake.clone(),
+                )?);
+            }
+            if let Some(timer) = &mut s.deadline_timer {
+                timer.disarm();
+            }
+            if enabled {
+                None
+            } else {
+                s.deadline_timer.take()
+            }
         };
+        #[cfg(not(windows))]
+        let retired = ();
         s.throttle = throttle;
         s.next_motion_at = None;
         if enabled {
@@ -653,6 +674,7 @@ impl RemoteInput {
     fn advance_epoch(s: &mut State) {
         s.transport_recovery = None;
         s.next_motion_at = None;
+        #[cfg(windows)]
         if let Some(timer) = &mut s.deadline_timer {
             timer.disarm();
         }
@@ -1096,6 +1118,7 @@ impl RemoteInput {
                 }
                 let now = Instant::now();
                 deadline = Self::motion_deadline(&s, now);
+                #[cfg(windows)]
                 if let Some(timer) = &mut s.deadline_timer {
                     if let Some(deadline) = deadline {
                         if let Err(error) = timer.arm(deadline) {

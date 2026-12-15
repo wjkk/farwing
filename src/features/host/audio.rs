@@ -314,31 +314,39 @@ impl Audio {
     /// calls (§9.4): the device center's process tree where Windows
     /// captures per process and the capture follows the default output;
     /// otherwise the call sound the device center reports playing (§9.3).
-    fn leave(&self, follows_default: bool) -> crate::platform::windows::loopback::Leave {
-        use crate::platform::windows::{loopback::Leave, process_loopback};
-        if !self.0.lease.exclude_calls() {
-            return Leave::Nothing;
-        }
-        if follows_default
-            && process_loopback::supported()
-            && let Some(pid) = process_loopback::control_center()
+    fn leave(&self, follows_default: bool) -> crate::platform::loopback::Leave {
+        #[cfg(windows)]
         {
-            return Leave::Process(pid);
+            use crate::platform::windows::{loopback::Leave, process_loopback};
+            if !self.0.lease.exclude_calls() {
+                return Leave::Nothing;
+            }
+            if follows_default
+                && process_loopback::supported()
+                && let Some(pid) = process_loopback::control_center()
+            {
+                return Leave::Process(pid);
+            }
+            Leave::Calls
         }
-        Leave::Calls
+        #[cfg(not(windows))]
+        {
+            let _ = follows_default;
+            crate::platform::loopback::Leave::Nothing
+        }
     }
     fn open(
         &self,
-        endpoint: &crate::platform::windows::loopback::Endpoint,
-        leave: crate::platform::windows::loopback::Leave,
+        endpoint: &crate::platform::loopback::Endpoint,
+        leave: crate::platform::loopback::Leave,
         generation: u64,
         origin: Instant,
-    ) -> anyhow::Result<crate::platform::windows::loopback::Subscription> {
+    ) -> anyhow::Result<crate::platform::loopback::Subscription> {
         let source = self.clone();
         let clock = Mutex::new(None::<(Instant, u32)>);
         self.0.active.store(true, Ordering::Release);
         // One capture per endpoint serves every participant.
-        let capture = crate::platform::windows::loopback::subscribe(
+        let capture = crate::platform::loopback::subscribe(
             endpoint,
             leave,
             Arc::new(move |samples, at| {
@@ -377,13 +385,13 @@ impl Audio {
         Ok(capture)
     }
     pub fn run(&self) {
-        use crate::platform::windows::loopback::{Devices, Endpoint, Subscription as Capture};
+        use crate::platform::loopback::{Devices, Endpoint, Subscription as Capture};
         let origin = Instant::now();
         let mut choice = self.0.lease.audio_device_changes();
         let mut selected_device = choice.borrow_and_update().clone();
         let mut stream: Option<Capture> = None;
         // What the open stream leaves out.
-        let mut leave = crate::platform::windows::loopback::Leave::Nothing;
+        let mut leave = crate::platform::loopback::Leave::Nothing;
         let mut devices: Option<Devices> = None;
         let mut endpoint: Option<Endpoint> = None;
         let mut generation = self.0.generation.load(Ordering::Acquire);

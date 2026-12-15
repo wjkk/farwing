@@ -3,21 +3,7 @@ use crate::i18n::t;
 use anyhow::{Result, ensure};
 use windows::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Image {
-    pub width: u32,
-    pub height: u32,
-    pub hotspot: [u32; 2],
-    pub kind: i32,
-    pub png: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Snapshot {
-    pub showing: bool,
-    pub x: i32,
-    pub y: i32,
-    pub image: Option<Image>,
-}
+pub(crate) use crate::platform::cursor_shape::{Image, Snapshot};
 #[derive(Default)]
 pub(crate) struct Sampler {
     handle: usize,

@@ -1189,9 +1189,12 @@ impl Transport {
         // resolution, far coarser than a cluster's 2 ms steps: while a cluster
         // is out, wait on a high-resolution waitable timer instead.
         let wake = Arc::new(tokio::sync::Notify::new());
+        #[cfg(windows)]
         let mut precise = crate::platform::windows::input::deadline::Timer::new(wake.clone())
             .map_err(|error| tracing::debug!(%error, "probe pacing falls back to runtime timers"))
             .ok();
+        #[cfg(not(windows))]
+        let _ = &wake;
         while self.active() {
             // Follow the cluster's byte clock. Sleeping another 2ms on every
             // iteration accumulates timer rounding and write time, lowering
@@ -1205,6 +1208,7 @@ impl Transport {
                     })
                 })
                 .unwrap_or_else(|| Instant::now() + Duration::from_millis(2));
+            #[cfg(windows)]
             let armed = match precise.as_mut() {
                 Some(timer) if active.is_some() => timer.arm(deadline).is_ok(),
                 Some(timer) => {
@@ -1213,6 +1217,8 @@ impl Transport {
                 }
                 None => false,
             };
+            #[cfg(not(windows))]
+            let armed = false;
             if armed {
                 tokio::select! {_=self.0.cancel.cancelled()=>break,_=wake.notified()=>{}}
             } else {

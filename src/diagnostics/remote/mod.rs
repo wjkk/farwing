@@ -5,6 +5,7 @@
 //! bundle; no remote paths or arbitrary file requests are accepted.
 mod controller;
 mod host;
+#[cfg(windows)]
 pub(crate) mod service;
 use super::bundle;
 use crate::protocol::peer::{self, FrameType};

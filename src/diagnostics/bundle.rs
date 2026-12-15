@@ -146,7 +146,7 @@ impl Task {
         } else {
             None
         };
-        let activity = crate::platform::windows::host_service::activity::Work::new();
+        let activity = crate::platform::activity::Work::new();
         let progress = Arc::new(Mutex::new(Progress::default()));
         let worker_progress = progress.clone();
         let snapshot = super::logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
@@ -183,8 +183,15 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 fn regular(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+    }
 }
 fn compressed_entry(name: &str, data: &[u8]) -> Result<Vec<u8>> {
     let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -240,8 +247,8 @@ fn export(
             roots.push(path);
         }
     }
-    if crate::platform::windows::host_service::vault::applies().unwrap_or(false) {
-        if let Ok(root) = crate::platform::windows::host_service::vault::root() {
+    if crate::platform::vault::applies().unwrap_or(false) {
+        if let Ok(root) = crate::platform::vault::root() {
             roots.push(root.join("logs"));
         }
     }
@@ -251,10 +258,15 @@ fn export(
     let mut candidates = Vec::new();
     for root in roots {
         cancelled(cancel)?;
-        use std::os::windows::fs::MetadataExt;
-        if !fs::symlink_metadata(&root)
-            .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
-        {
+        #[cfg(windows)]
+        let is_plain_dir = {
+            use std::os::windows::fs::MetadataExt;
+            fs::symlink_metadata(&root)
+                .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
+        };
+        #[cfg(not(windows))]
+        let is_plain_dir = fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir());
+        if !is_plain_dir {
             continue;
         }
         let entries = match fs::read_dir(root) {
@@ -277,20 +289,34 @@ fn export(
             // Directory enumeration can retain a stale (even zero) length while
             // the logger keeps its write handle open. Capture length and identity
             // from a shared read handle, and keep it through rotation/deletion.
-            use std::os::windows::fs::OpenOptionsExt;
-            match OpenOptions::new()
-                .read(true)
-                .share_mode(1 | 2 | 4)
-                .custom_flags(0x00200000)
-                .open(&path)
-            {
-                Ok(file) => match file.metadata() {
-                    Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => {
-                        let stamp = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        candidates.push((stamp, path, m.len(), file));
+            #[cfg(windows)]
+            let opened = {
+                use std::os::windows::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(1 | 2 | 4)
+                    .custom_flags(0x00200000)
+                    .open(&path)
+            };
+            #[cfg(not(windows))]
+            let opened = OpenOptions::new().read(true).open(&path);
+            match opened {
+                Ok(file) => {
+                    #[cfg(windows)]
+                    let ok_meta = {
+                        use std::os::windows::fs::MetadataExt;
+                        file.metadata().ok().filter(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+                    };
+                    #[cfg(not(windows))]
+                    let ok_meta = file.metadata().ok().filter(|m| m.is_file());
+                    match ok_meta {
+                        Some(m) => {
+                            let stamp = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                            candidates.push((stamp, path, m.len(), file));
+                        }
+                        None => warnings.push("一个日志快照不可读取或是重解析目标".into()),
                     }
-                    _ => warnings.push("一个日志快照不可读取或是重解析目标".into()),
-                },
+                }
                 Err(_) => warnings.push("一个日志文件无法读取或已轮转删除".into()),
             }
         }
@@ -303,7 +329,7 @@ fn export(
         progress.step = Step::ReadingHardware;
     }
     // Hardware collection is read-only and does not enumerate windows or capture content.
-    if let Ok(h) = crate::platform::windows::device_profile::Hardware::read() {
+    if let Ok(h) = crate::platform::device_profile::Hardware::read() {
         input.private_values.push(h.name);
         input.summary["hardware"] =
             json!({"os":h.os,"cpu":h.cpu,"base_board":h.base_board,"memory_mib":h.memory});
@@ -311,9 +337,11 @@ fn export(
         warnings.push("硬件摘要读取失败".into());
     }
     cancelled(cancel)?;
-    use crate::platform::windows::components::{self, Kind};
-    let mut components = serde_json::Map::new();
-    for (label, kind) in [
+    #[cfg(windows)]
+    {
+        use crate::platform::windows::components::{self, Kind};
+        let mut components = serde_json::Map::new();
+        for (label, kind) in [
         ("service", Kind::HostService),
         ("input", Kind::InputDriver),
         ("display", Kind::DisplayDriver),
@@ -334,7 +362,8 @@ fn export(
             },
         );
     }
-    input.summary["components"] = components.into();
+        input.summary["components"] = components.into();
+    }
     input.summary["application"] = json!({"version":env!("CARGO_PKG_VERSION"),"architecture":std::env::consts::ARCH,"logging":snapshot.settings,"dropped_logs":snapshot.dropped});
     for key in ["USERNAME", "USERPROFILE"] {
         if let Ok(value) = std::env::var(key) {

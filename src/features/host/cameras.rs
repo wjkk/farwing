@@ -174,25 +174,32 @@ fn stop_all() {
 
 /// The corner notice on this computer: who watches a camera now.
 fn notice() {
-    if cfg!(test) || !crate::platform::windows::participant_overlay::capture_exclusion() {
+    #[cfg(not(windows))]
+    {
         return;
     }
-    let watching: Vec<String> = running()
-        .values()
-        .flat_map(|r| r.viewers.iter().map(|(_, name)| name.clone()))
-        .collect();
-    let listening: Vec<String> = listeners().iter().map(|(_, name)| name.clone()).collect();
-    let text = &crate::i18n::t().camera;
-    let mut names: Vec<String> = watching.iter().chain(&listening).cloned().collect();
-    names.sort();
-    names.dedup();
-    let text = match (watching.is_empty(), listening.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some((text.notice_watching)(&names)),
-        (true, false) => Some((text.notice_listening)(&names)),
-        (false, false) => Some((text.notice_both)(&names)),
-    };
-    crate::platform::windows::camera_notice::set(text, crate::i18n::t().camera.stop, stop_all);
+    #[cfg(windows)]
+    {
+        if cfg!(test) || !crate::platform::windows::participant_overlay::capture_exclusion() {
+            return;
+        }
+        let watching: Vec<String> = running()
+            .values()
+            .flat_map(|r| r.viewers.iter().map(|(_, name)| name.clone()))
+            .collect();
+        let listening: Vec<String> = listeners().iter().map(|(_, name)| name.clone()).collect();
+        let text = &crate::i18n::t().camera;
+        let mut names: Vec<String> = watching.iter().chain(&listening).cloned().collect();
+        names.sort();
+        names.dedup();
+        let text = match (watching.is_empty(), listening.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some((text.notice_watching)(&names)),
+            (true, false) => Some((text.notice_listening)(&names)),
+            (false, false) => Some((text.notice_both)(&names)),
+        };
+        crate::platform::windows::camera_notice::set(text, crate::i18n::t().camera.stop, stop_all);
+    }
 }
 
 /// `participant` watches `wanted.camera`: with `wanted` when nobody watches

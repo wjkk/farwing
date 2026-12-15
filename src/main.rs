@@ -13,7 +13,7 @@ fn main() -> anyhow::Result<()> {
     #[command(
         name = "Farwing",
         version,
-        about = "Farwing Client (macOS — Phase 1A core CLI)"
+        about = "Farwing Client (macOS — native host & CLI)"
     )]
     struct MacCli {
         /// 配置档名称，隔离身份、配置和凭据
@@ -21,6 +21,24 @@ fn main() -> anyhow::Result<()> {
         profile: Option<String>,
         #[command(subcommand)]
         command: Option<MacCommands>,
+    }
+
+    #[derive(Subcommand)]
+    enum MacTrustedAction {
+        /// 列出所有已信任的主控设备
+        List,
+        /// 添加信任的主控设备
+        Add {
+            device_id: String,
+            #[arg(long)]
+            key: String,
+            #[arg(long)]
+            name: Option<String>,
+            #[arg(long = "grant", value_delimiter = ',')]
+            grants: Vec<String>,
+        },
+        /// 移除已信任设备
+        Remove { device_id: String },
     }
 
     #[derive(Subcommand)]
@@ -68,6 +86,29 @@ fn main() -> anyhow::Result<()> {
             #[arg(long, default_value_t = 2)]
             seconds: u64,
         },
+        /// 作为 macOS 被控端运行（支持无服务器直连与 Farwing Server）
+        Host {
+            /// 强制无服务器纯直连模式（即使已登录服务器）
+            #[arg(long)]
+            serverless: bool,
+            /// 启动时自动开启「允许被控」
+            #[arg(long)]
+            allow: bool,
+            /// 指定直连监听端口（默认 21118）
+            #[arg(long)]
+            port: Option<u16>,
+            /// 启动前触发 macOS 录屏与辅助功能权限请求弹窗
+            #[arg(long)]
+            request_tcc: bool,
+            /// 运行指定秒数后自动退出（用于冒烟测试）
+            #[arg(long, hide = true)]
+            seconds: Option<u64>,
+        },
+        /// 管理直连信任设备列表
+        Trusted {
+            #[command(subcommand)]
+            action: MacTrustedAction,
+        },
     }
 
     let cli = MacCli::parse();
@@ -101,6 +142,29 @@ fn main() -> anyhow::Result<()> {
         MacCommands::Lan { seconds } => {
             tokio::runtime::Runtime::new()?.block_on(farwing::macos_cli::lan(seconds))
         }
+        MacCommands::Host {
+            serverless,
+            allow,
+            port,
+            request_tcc,
+            seconds,
+        } => tokio::runtime::Runtime::new()?.block_on(farwing::macos_cli::host(
+            serverless,
+            allow,
+            port,
+            request_tcc,
+            seconds,
+        )),
+        MacCommands::Trusted { action } => match action {
+            MacTrustedAction::List => farwing::macos_cli::trusted_list(),
+            MacTrustedAction::Add {
+                device_id,
+                key,
+                name,
+                grants,
+            } => farwing::macos_cli::trusted_add(&device_id, &key, name.as_deref(), grants),
+            MacTrustedAction::Remove { device_id } => farwing::macos_cli::trusted_remove(&device_id),
+        },
     }
 }
 

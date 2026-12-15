@@ -1,5 +1,26 @@
 //! Session-owned Draw execution. Network callbacks never paint or query Windows.
+#[cfg(windows)]
 pub(crate) mod agent;
+#[cfg(not(windows))]
+pub(crate) mod agent {
+    use super::{Context, Outcome, Refusal};
+    use crate::protocol::annotation::Op;
+    use anyhow::Result;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    pub(super) struct Backend;
+    impl Backend {
+        pub fn exchange(
+            &mut self,
+            _context: Context,
+            ops: &[&Op],
+            _cancel: &CancellationToken,
+        ) -> Result<Vec<Outcome>> {
+            Ok(vec![Err(Refusal::NotAllowed); ops.len().max(1)])
+        }
+    }
+}
 mod model;
 
 use crate::media::capture::Screen;
@@ -82,7 +103,7 @@ impl Receiver {
         }));
         let (input, incoming) = mpsc::sync_channel::<Work>(QUEUE);
         let state = binding.clone();
-        let activity = crate::platform::windows::host_service::activity::Work::new();
+        let activity = crate::platform::activity::Work::new();
         let worker = tokio::task::spawn_blocking(move || {
             let _activity = activity;
             let mut backend = agent::Backend::default();
