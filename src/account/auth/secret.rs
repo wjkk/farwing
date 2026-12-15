@@ -1,47 +1,63 @@
 //! Shared account records in portable and explicitly installed modes.
 use crate::platform::vault;
-use keyring::{Entry, Error};
+#[cfg(not(target_os = "macos"))]
+use keyring::Entry;
+use keyring::Error;
 
 pub(crate) struct SecretEntry {
+    #[cfg(not(target_os = "macos"))]
     local: Entry,
-    #[cfg(windows)]
     key: String,
 }
-#[cfg(windows)]
 fn failure(error: anyhow::Error) -> Error {
     Error::PlatformFailure(Box::new(std::io::Error::other(error.to_string())))
 }
 impl SecretEntry {
     pub fn new(service: &str, account: &str) -> Result<Self, Error> {
-        #[cfg(not(windows))]
-        let _ = vault::key(service, account);
         Ok(Self {
+            #[cfg(not(target_os = "macos"))]
             local: Entry::new(service, account)?,
-            #[cfg(windows)]
             key: vault::key(service, account),
         })
     }
     pub fn get_secret(&self) -> Result<Vec<u8>, Error> {
+        #[cfg(target_os = "macos")]
+        {
+            return vault::read(&self.key)
+                .map_err(failure)?
+                .ok_or(Error::NoEntry);
+        }
         #[cfg(windows)]
         if vault::applies().map_err(failure)? {
             return vault::read(&self.key)
                 .map_err(failure)?
                 .ok_or(Error::NoEntry);
         }
+        #[cfg(not(target_os = "macos"))]
         self.local.get_secret()
     }
     pub fn set_secret(&self, bytes: &[u8]) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            return vault::write(&self.key, Some(bytes)).map_err(failure);
+        }
         #[cfg(windows)]
         if vault::applies().map_err(failure)? {
             return vault::write(&self.key, Some(bytes)).map_err(failure);
         }
+        #[cfg(not(target_os = "macos"))]
         self.local.set_secret(bytes)
     }
     pub fn delete_credential(&self) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            return vault::write(&self.key, None).map_err(failure);
+        }
         #[cfg(windows)]
         if vault::applies().map_err(failure)? {
             return vault::write(&self.key, None).map_err(failure);
         }
+        #[cfg(not(target_os = "macos"))]
         self.local.delete_credential()
     }
     pub(crate) fn enroll(&self) -> anyhow::Result<()> {

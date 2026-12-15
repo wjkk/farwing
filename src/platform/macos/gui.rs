@@ -14,6 +14,7 @@ use super::{
 };
 use crate::account::{
     api::{DeviceInfo, ServerApi},
+    auth::{KeyringSessionStore, SessionStore as _},
     client::AuthenticatedClient,
     login::{self, Credentials},
     server::ServerConfig,
@@ -157,6 +158,16 @@ fn set_toast(shared: &Mutex<AsyncSharedState>, proxy: &EventLoopProxy<ViewerEven
     let _ = proxy.send_event(ViewerEvent::Wake);
 }
 
+/// Check whether a saved Farwing Server login session exists without starting a
+/// Tokio-backed [`AuthenticatedClient`] (safe to call on the AppKit main thread).
+fn has_saved_session() -> bool {
+    KeyringSessionStore::new()
+        .ok()
+        .and_then(|store| store.load().ok())
+        .flatten()
+        .is_some()
+}
+
 struct MacGuiApp {
     rt: Arc<tokio::runtime::Runtime>,
     proxy: EventLoopProxy<ViewerEvent>,
@@ -213,7 +224,7 @@ impl MacGuiApp {
         let known_hosts = direct::store::known_hosts();
         let service_status = service::status().ok();
         let server_config = ServerConfig::load().ok().flatten();
-        let logged_in = AuthenticatedClient::from_saved_session().is_ok();
+        let logged_in = has_saved_session();
         let server_addr_input = server_config
             .as_ref()
             .map(|c| c.origin().to_owned())
@@ -271,7 +282,7 @@ impl MacGuiApp {
         self.known_hosts = direct::store::known_hosts();
         self.service_status = service::status().ok();
         self.server_config = ServerConfig::load().ok().flatten();
-        self.logged_in = AuthenticatedClient::from_saved_session().is_ok();
+        self.logged_in = has_saved_session();
     }
 
     fn start_viewer(&mut self, target: ConnectTarget) {
@@ -1715,7 +1726,7 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
         match event {
             ViewerEvent::Wake => {
                 if self.viewer.is_none() {
-                    self.logged_in = AuthenticatedClient::from_saved_session().is_ok();
+                    self.logged_in = has_saved_session();
                 }
                 if let Some(win) = &self.window {
                     win.request_redraw();

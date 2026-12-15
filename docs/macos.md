@@ -12,7 +12,7 @@ Farwing 的 macOS 客户端采用与 Windows 端同源的协议栈与原生系�
 | 视频渲染与 HUD | `Metal` (`CAMetalLayer` + `CVMetalTextureCache`) + `egui` | NV12 Y/CbCr 零拷贝 BT.709 Shader 渲染 + 同渲染通道叠绘状态栏 |
 | 远程输入注入 | `CoreGraphics` (`CGEventPost` / `kCGHIDEventTap`) | 鼠标移动、点击、滚轮、HID 键码与修饰键、Consumer 媒体键 |
 | 剪贴板同步 | `NSPasteboard` | 接入 Farwing `CLIPBOARD v2`（`CF_UNICODETEXT` UTF-16LE 双向转换） |
-| 凭据与设备密钥 | macOS Keychain (`Security.framework`) | 通过 `keyring` 隔离存储各 `--profile` 凭据 |
+| 凭据与设备密钥 | 本机安全保险库（`0700/0600`） | 按 `--profile` 隔离存储在 `~/Library/Application Support/Farwing/vault/`，避免 ad-hoc 重编触发钥匙串弹窗 |
 | 后台常驻服务 | `launchd` Per-User LaunchAgent | `~/Library/LaunchAgents/io.farwing.host.plist`（Aqua GUI 会话 + `Interactive` 进程优先级） |
 
 ## 系统与构建要求
