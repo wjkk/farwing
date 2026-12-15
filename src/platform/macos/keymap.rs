@@ -4,6 +4,25 @@ use winit::keyboard::KeyCode;
 
 const K: u32 = 0x07 << 16;
 
+pub(crate) fn map_macos_key_for_remote(
+    code: KeyCode,
+    host_is_windows: bool,
+    swap_cmd_ctrl: bool,
+) -> Option<u32> {
+    let code = if host_is_windows && swap_cmd_ctrl {
+        match code {
+            KeyCode::SuperLeft => KeyCode::ControlLeft,
+            KeyCode::ControlLeft => KeyCode::SuperLeft,
+            KeyCode::SuperRight => KeyCode::ControlRight,
+            KeyCode::ControlRight => KeyCode::SuperRight,
+            other => other,
+        }
+    } else {
+        code
+    };
+    winit_keycode_to_hid(code)
+}
+
 pub(crate) fn winit_keycode_to_hid(code: KeyCode) -> Option<u32> {
     Some(match code {
         KeyCode::KeyA => K | 0x04,
@@ -117,6 +136,33 @@ pub(crate) fn winit_keycode_to_hid(code: KeyCode) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::features::host::input::wire::Event;
+
+    #[test]
+    fn command_and_control_swap_only_for_windows_when_enabled() {
+        for (key, original, swapped) in [
+            (KeyCode::SuperLeft, 0xe3, 0xe0),
+            (KeyCode::ControlLeft, 0xe0, 0xe3),
+            (KeyCode::SuperRight, 0xe7, 0xe4),
+            (KeyCode::ControlRight, 0xe4, 0xe7),
+            (KeyCode::ShiftRight, 0xe5, 0xe5),
+            (KeyCode::KeyC, 0x06, 0x06),
+            (KeyCode::Enter, 0x28, 0x28),
+        ] {
+            for (windows, swap, expected) in [
+                (true, true, swapped),
+                (true, false, original),
+                (false, true, original),
+                (false, false, original),
+            ] {
+                assert_eq!(
+                    map_macos_key_for_remote(key, windows, swap),
+                    Some(0x0007_0000 | expected),
+                    "{key:?}, windows={windows}, swap={swap}"
+                );
+            }
+        }
+        assert_eq!(map_macos_key_for_remote(KeyCode::Fn, true, true), None);
+    }
 
     #[test]
     fn mapped_winit_keycodes_are_valid_input_v2_hid_usages() {

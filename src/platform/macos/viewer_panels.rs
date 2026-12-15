@@ -1,0 +1,947 @@
+//! Viewer HUD, exclusive top drawers and performance overlay.
+use super::*;
+use crate::features::stream_control::{
+    DisplayChangeRequest, DisplayResolution, DisplayTopologyAction, MAX_CUSTOM_BITRATE_MBPS,
+    RemoteDisplayMode, RemoteScreen, StreamControlSnapshot, StreamQuality, wire::DisplayKind,
+};
+use crate::features::viewing_settings::WeakNetwork;
+use crate::media::{
+    CodecPreference, FrameRateChoice,
+    audio::{AudioSnapshot, MAX_VOLUME, encoder::Quality},
+};
+
+impl ActiveViewer {
+    pub(crate) fn draw_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        win: &Window,
+        embedded: bool,
+    ) -> ViewerAction {
+        let (frame, host_name, route, status_line, error_msg, sc_opt, hud_notice, generation, perf) = {
+            let mut s = lock_state(&self.state);
+            if s.hud_notice
+                .as_ref()
+                .is_some_and(|(_, until)| Instant::now() >= *until)
+            {
+                s.hud_notice = None;
+            }
+            (
+                s.latest.clone(),
+                s.host_name.clone(),
+                s.route_details.clone(),
+                s.status_line.clone(),
+                s.error.clone(),
+                s.stream_control.clone(),
+                s.hud_notice.as_ref().map(|(msg, _)| msg.clone()),
+                s.generation,
+                s.perf.clone(),
+            )
+        };
+        let sc = sc_opt.as_ref();
+        let windows = sc.is_some_and(|sc| sc.mouse().supports_system_commands());
+        if sc.is_some() && self.generation != generation {
+            if self.generation == 0 {
+                self.swap_cmd_ctrl = windows;
+            }
+            self.generation = generation;
+            self.auto_unlock_attempted = false;
+            self.unlock_in_progress = Arc::new(AtomicBool::new(false));
+            self.auto_control_pending = true;
+            self.pressed_keys.clear();
+            self.pressed_buttons = 0;
+            self.last_remote_notice_seq = 0;
+            self.last_mouse_error = None;
+            self.topology_sequence = None;
+            self.drawer = ViewerDrawer::None;
+        }
+        let streaming = frame.is_some() && error_msg.is_none();
+        self.maybe_auto_enable_control(streaming);
+        let controlling = self.sync_control_state();
+        let snap = sc.map(StreamControlHandle::snapshot);
+        if let Some(snap) = &snap {
+            if let Some((seq, notice, _)) = &snap.remote_notice
+                && *seq != self.last_remote_notice_seq
+            {
+                self.last_remote_notice_seq = *seq;
+                self.set_hud_notice(notice);
+            }
+            if snap.mouse_error != self.last_mouse_error {
+                if let Some(err) = &snap.mouse_error {
+                    self.set_hud_notice(format!("键鼠输入异常：{err}"));
+                }
+                self.last_mouse_error.clone_from(&snap.mouse_error);
+            }
+            // Creation and removal can both move the viewer to another track.
+            if snap.topology.reported
+                && snap.topology.sequence != self.topology_sequence
+                && let Some(id) = snap.topology.selected_screen
+            {
+                self.topology_sequence = snap.topology.sequence;
+                self.switch_screen(id);
+            }
+        }
+        self.maybe_auto_unlock(controlling, sc);
+        let saved_cred = if windows {
+            self.saved_unlock_cred()
+        } else {
+            None
+        };
+        let mut want_disconnect = false;
+        let mut want_retry = false;
+        let perf = perf
+            .filter(|_| self.hud_expanded || self.perf_overlay_open)
+            .map(|monitor| monitor.snapshot());
+        let audio = sc.map(|sc| sc.audio().snapshot());
+        let host = if host_name.is_empty() {
+            self.target.display_label()
+        } else {
+            host_name
+        };
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 235))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(host);
+                    if let (Some(sc), Some(snap), Some(audio)) = (sc, snap.as_ref(), audio.as_ref())
+                    {
+                        if ui
+                            .selectable_label(self.drawer == ViewerDrawer::Display, "显示/画质")
+                            .clicked()
+                        {
+                            self.toggle_drawer(ViewerDrawer::Display);
+                            self.custom_bitrate = snap.settings.custom_bitrate_mbps;
+                        }
+                        let label = if sc.audio().settings().muted {
+                            egui::RichText::new("声音 (静音)")
+                        } else if streaming && !audio.receiving {
+                            egui::RichText::new("声音")
+                                .color(egui::Color32::from_rgb(235, 192, 109))
+                        } else {
+                            egui::RichText::new("声音")
+                        };
+                        if ui
+                            .selectable_label(self.drawer == ViewerDrawer::Audio, label)
+                            .clicked()
+                        {
+                            self.toggle_drawer(ViewerDrawer::Audio);
+                            if self.drawer == ViewerDrawer::Audio {
+                                let _ = sc.audio().refresh_output_devices();
+                                if sc.microphone_available() {
+                                    let _ = sc.microphone().refresh_input_devices();
+                                }
+                            }
+                        }
+                        ui.toggle_value(&mut self.perf_overlay_open, "性能");
+                        if windows {
+                            self.unlock_buttons(ui, sc, saved_cred.as_ref());
+                        }
+                        let ctrl_label = if controlling {
+                            "控制中"
+                        } else {
+                            "仅观看"
+                        };
+                        if ui.selectable_label(controlling, ctrl_label).clicked() {
+                            self.toggle_control();
+                        }
+                        if ui
+                            .selectable_label(self.relative_mouse, "相对鼠标")
+                            .clicked()
+                        {
+                            self.toggle_relative();
+                        }
+                    }
+                    if ui
+                        .button(if self.hud_expanded {
+                            "精简"
+                        } else {
+                            "详情"
+                        })
+                        .clicked()
+                    {
+                        self.hud_expanded = !self.hud_expanded;
+                    }
+                    if ui.button("全屏").clicked() {
+                        win.set_fullscreen(
+                            win.fullscreen()
+                                .is_none()
+                                .then_some(Fullscreen::Borderless(None)),
+                        );
+                    }
+                    want_disconnect = ui
+                        .button(if embedded {
+                            "断开并返回"
+                        } else {
+                            "断开"
+                        })
+                        .clicked();
+                });
+                if let Some(notice) = hud_notice {
+                    ui.colored_label(egui::Color32::from_rgb(255, 210, 110), notice);
+                } else if self.hud_expanded
+                    && let Some(perf) = &perf
+                    && let Some(pb) = &frame
+                {
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} · {} · {}x{} · {:.0} FPS · 解码 {:.1} ms · {}",
+                            perf.video_codec,
+                            perf.decoder,
+                            pb.width,
+                            pb.height,
+                            perf.decode_fps,
+                            perf.decode_pipeline_delay_ms,
+                            route,
+                        ))
+                        .truncate(),
+                    );
+                }
+            });
+
+        if self.drawer != ViewerDrawer::None
+            && let (Some(sc), Some(snap), Some(audio)) = (sc, &snap, &audio)
+        {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(24, 30, 40, 245))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(ui.available_height() * 0.55)
+                        .id_salt(self.drawer)
+                        .show(ui, |ui| match self.drawer {
+                            ViewerDrawer::Display => self.display_drawer(ui, sc, snap),
+                            ViewerDrawer::Audio => self.audio_drawer(ui, sc, audio, streaming),
+                            ViewerDrawer::Unlock => {
+                                self.unlock_drawer(ui, saved_cred.as_ref(), sc.host_locked())
+                            }
+                            ViewerDrawer::None => {}
+                        });
+                });
+        }
+        // Measure after wrapping and scrolling so Metal and input share the same inset.
+        let canvas = ui.available_rect_before_wrap();
+        self.top_inset_px = (canvas.top() * ui.ctx().pixels_per_point()).ceil();
+        if self.perf_overlay_open
+            && let (Some(perf), Some(audio), Some(pb)) = (&perf, &audio, &frame)
+        {
+            performance_overlay(ui, win, self.top_inset_px, pb, perf, audio);
+        }
+
+        // Center status/error banner when no video frame has arrived yet
+        if frame.is_none() || error_msg.is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.36).max(32.0));
+                        if let Some(err) = &error_msg {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .size(16.0)
+                                    .color(egui::Color32::from_rgb(255, 110, 110)),
+                            );
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0));
+                                if ui.button("重试连接").clicked() {
+                                    want_retry = true;
+                                }
+                                ui.add_space(8.0);
+                                let back_label = if embedded {
+                                    "返回主界面"
+                                } else {
+                                    "关闭窗口"
+                                };
+                                if ui.button(back_label).clicked() {
+                                    want_disconnect = true;
+                                }
+                            });
+                        } else {
+                            ui.label(
+                                egui::RichText::new(if status_line.is_empty() {
+                                    "等待首帧画面…"
+                                } else {
+                                    &status_line
+                                })
+                                .size(16.0)
+                                .color(egui::Color32::LIGHT_GRAY),
+                            );
+                        }
+                    });
+                });
+        }
+
+        if streaming && !self.drawer.accepts_text() {
+            ui.ctx().memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+        }
+        if want_retry {
+            ViewerAction::Retry
+        } else if want_disconnect {
+            self.cancel.cancel();
+            ViewerAction::Disconnect
+        } else {
+            ViewerAction::None
+        }
+    }
+
+    fn toggle_drawer(&mut self, drawer: ViewerDrawer) {
+        self.drawer = if self.drawer == drawer {
+            ViewerDrawer::None
+        } else {
+            drawer
+        };
+    }
+
+    fn toggle_relative(&mut self) {
+        self.relative_mouse = !self.relative_mouse;
+        if self.controlling {
+            let mode = if self.relative_mouse {
+                MouseMode::Remote
+            } else {
+                MouseMode::Local
+            };
+            if let Some((sc, _)) = self.current_screen_id()
+                && let Err(error) = sc.set_mouse_mode(mode)
+            {
+                self.relative_mouse = !self.relative_mouse;
+                self.set_hud_notice(format!("鼠标模式切换失败：{error:#}"));
+            }
+        }
+    }
+
+    fn unlock_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        sc: &StreamControlHandle,
+        saved: Option<&UnlockCredential>,
+    ) {
+        let busy = self.unlock_in_progress.load(Ordering::Acquire);
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(if busy { "解锁中…" } else { "一键解锁" }),
+            )
+            .clicked()
+        {
+            if let Some(cred) = saved {
+                self.drawer = ViewerDrawer::None;
+                self.trigger_unlock(cred.password.clone(), false);
+            } else {
+                self.drawer = ViewerDrawer::Unlock;
+                self.set_hud_notice("请先输入并保存此 Windows 主机的登录密码");
+            }
+        }
+        let label = if saved.is_some() {
+            "锁屏密码(已存)"
+        } else {
+            "锁屏密码"
+        };
+        if ui
+            .selectable_label(self.drawer == ViewerDrawer::Unlock, label)
+            .clicked()
+        {
+            self.toggle_drawer(ViewerDrawer::Unlock);
+        }
+        let sas_available = sc.peer_supports(crate::protocol::peer::feature::INPUT_SAS);
+        if ui
+            .add_enabled(sas_available, egui::Button::new("Ctrl+Alt+Del"))
+            .on_disabled_hover_text("被控未安装后台服务或输入驱动，无法发送 Ctrl+Alt+Del")
+            .clicked()
+        {
+            self.send_ctrl_alt_del();
+        }
+    }
+
+    fn unlock_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        saved_cred: Option<&UnlockCredential>,
+        host_locked: Option<bool>,
+    ) {
+        let mut want_save_only = false;
+        let mut want_save_and_unlock = false;
+        let mut want_clear_pwd = false;
+        let mut want_close_drawer = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Windows 登录密码：").color(egui::Color32::WHITE));
+            let hint = if saved_cred.is_some() {
+                "已保存（留空沿用旧密码，输入则更新）"
+            } else {
+                "输入 Windows 登录密码（仅存本机 0600 保险库）"
+            };
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.unlock_password_input)
+                    .password(true)
+                    .hint_text(hint)
+                    .desired_width(240.0),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                want_save_and_unlock = true;
+            }
+            ui.checkbox(&mut self.unlock_auto_enabled, "下次锁屏自动解锁");
+            if ui.button("保存并解锁").clicked() {
+                want_save_and_unlock = true;
+            }
+            if ui.button("仅保存").clicked() {
+                want_save_only = true;
+            }
+            if saved_cred.is_some() && ui.button("清除").clicked() {
+                want_clear_pwd = true;
+            }
+            if ui.button("收起").clicked() {
+                want_close_drawer = true;
+            }
+            let lock_tag = match host_locked {
+                Some(true) => "状态：远端已锁屏",
+                Some(false) => "状态：远端已解锁",
+                None => "状态：旧版被控端（仅支持手动一键解锁）",
+            };
+            ui.label(
+                egui::RichText::new(lock_tag)
+                    .size(12.0)
+                    .color(egui::Color32::from_rgb(155, 168, 186)),
+            );
+        });
+
+        if want_clear_pwd {
+            self.clear_unlock_cred();
+            self.set_hud_notice("已清除本机保存的解锁密码");
+        }
+        if want_save_only || want_save_and_unlock {
+            let effective_pwd = if !self.unlock_password_input.is_empty() {
+                Some(self.unlock_password_input.clone())
+            } else {
+                saved_cred.as_ref().map(|c| c.password.clone())
+            };
+            match effective_pwd {
+                Some(pwd) => match self.save_unlock_cred(&pwd, self.unlock_auto_enabled) {
+                    Ok(()) => {
+                        self.unlock_password_input.clear();
+                        self.drawer = ViewerDrawer::None;
+                        if want_save_and_unlock {
+                            self.trigger_unlock(pwd, false);
+                        } else {
+                            self.set_hud_notice("已保存 Windows 解锁密码到本机保险库");
+                        }
+                    }
+                    Err(error) => {
+                        self.set_hud_notice(format!("保存失败：{error:#}"));
+                    }
+                },
+                None => {
+                    self.set_hud_notice("请先输入 Windows 登录密码");
+                }
+            }
+        }
+        if want_close_drawer {
+            self.drawer = ViewerDrawer::None;
+        }
+    }
+
+    fn report_error<T>(&mut self, result: Result<T>) {
+        if let Err(error) = result {
+            self.set_hud_notice(format!("{error:#}"));
+        }
+    }
+
+    fn switch_screen(&mut self, id: i32) {
+        let sender = lock_state(&self.state).commands.clone();
+        if sender.is_none_or(|tx| tx.send(ViewerCommand::SwitchScreen(id)).is_err()) {
+            self.set_hud_notice("视频连接尚未就绪");
+        }
+    }
+
+    fn display_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        sc: &StreamControlHandle,
+        snap: &StreamControlSnapshot,
+    ) {
+        let selected = snap.remote_display.map(|d| d.screen_id);
+        if snap.screens.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("屏幕");
+                for screen in &snap.screens {
+                    let name = if screen.name.is_empty() {
+                        format!("#{}", screen.id)
+                    } else {
+                        screen.name.clone()
+                    };
+                    let primary = if screen.primary { " [主]" } else { "" };
+                    let label = format!("{name} {}x{}{primary}", screen.width, screen.height);
+                    let active = Some(screen.id) == selected;
+                    if ui.selectable_label(active, label).clicked() && !active {
+                        self.switch_screen(screen.id);
+                    }
+                }
+            });
+        }
+        if let Some(screen) = snap
+            .screens
+            .iter()
+            .find(|screen| Some(screen.id) == selected)
+        {
+            if snap.display_settings_supported {
+                self.resolution_controls(ui, sc, snap, screen);
+            }
+            let screen_id = screen.id;
+            if snap.topology_support.create || screen.display.kind == DisplayKind::Virtual {
+                ui.horizontal_wrapped(|ui| {
+                    if snap.topology_support.create && ui.button("新增虚拟屏").clicked() {
+                        self.report_error(sc.apply_display_topology(
+                            screen_id,
+                            DisplayTopologyAction::Create {
+                                width: 1920,
+                                height: 1080,
+                            },
+                        ));
+                    }
+                    if screen.display.kind == DisplayKind::Virtual
+                        && ui.button("移除当前虚拟屏").clicked()
+                    {
+                        self.report_error(sc.apply_display_topology(
+                            screen_id,
+                            DisplayTopologyAction::Remove { screen_id },
+                        ));
+                    }
+                });
+            }
+            if let Some(status) = snap.display_changes.get(&screen_id) {
+                status_line(ui, &status.message, status.error);
+            }
+        }
+        status_line(ui, &snap.topology.message, snap.topology.error);
+        self.quality_controls(ui, sc, snap);
+        self.transport_controls(ui, sc, snap);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("输入");
+            ui.checkbox(&mut self.swap_cmd_ctrl, "Cmd ↔ Ctrl 智能映射 (连 Windows)");
+            ui.checkbox(&mut self.invert_scroll, "反转滚轮方向");
+        });
+        if let Some(error) = &snap.last_error {
+            status_line(ui, error, true);
+        }
+    }
+
+    fn resolution_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        sc: &StreamControlHandle,
+        snap: &StreamControlSnapshot,
+        screen: &RemoteScreen,
+    ) {
+        let display = &screen.display;
+        let mut resolution = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "分辨率 {} · DPI {}%",
+                display.current.label(),
+                display.current_dpi
+            ));
+            if ui.button("跟随本机比例").clicked() {
+                resolution = Some(DisplayResolution::FollowLocal {
+                    width: snap.local_display.width,
+                    height: snap.local_display.height,
+                });
+            }
+            if display.initial.is_some() && ui.button("恢复初始").clicked() {
+                resolution = Some(DisplayResolution::Initial);
+            }
+            if display.resizable() {
+                let (width, height) = &mut self.custom_resolution;
+                ui.add(
+                    egui::TextEdit::singleline(width)
+                        .hint_text("宽")
+                        .desired_width(56.0),
+                );
+                ui.label("×");
+                ui.add(
+                    egui::TextEdit::singleline(height)
+                        .hint_text("高")
+                        .desired_width(56.0),
+                );
+                if ui.button("应用").clicked() {
+                    match (width.trim().parse::<u32>(), height.trim().parse::<u32>()) {
+                        (Ok(width @ 2..=16384), Ok(height @ 2..=16384)) => {
+                            resolution =
+                                Some(DisplayResolution::Mode(RemoteDisplayMode { width, height }));
+                        }
+                        _ => self.set_hud_notice("宽度和高度须在 2 至 16384 之间"),
+                    }
+                }
+            }
+        });
+        if !display.modes.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for &mode in &display.modes {
+                    if ui
+                        .selectable_label(mode == display.current, mode.label())
+                        .clicked()
+                    {
+                        resolution = Some(DisplayResolution::Mode(mode));
+                    }
+                }
+            });
+        }
+        if resolution.is_some() {
+            self.report_error(sc.apply_display_change(
+                screen.id,
+                DisplayChangeRequest {
+                    resolution,
+                    dpi: None,
+                },
+            ));
+        }
+        if snap.dpi_settings_supported && !display.dpis.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("DPI");
+                for &dpi in &display.dpis {
+                    if ui
+                        .selectable_label(dpi == display.current_dpi, format!("{dpi}%"))
+                        .clicked()
+                    {
+                        self.report_error(sc.apply_display_change(
+                            screen.id,
+                            DisplayChangeRequest {
+                                resolution: None,
+                                dpi: Some(dpi),
+                            },
+                        ));
+                    }
+                }
+            });
+        }
+    }
+
+    fn quality_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        sc: &StreamControlHandle,
+        snap: &StreamControlSnapshot,
+    ) {
+        let mut settings = snap.settings;
+        let mut apply_custom = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("画质");
+            for (tier, label) in [
+                (StreamQuality::Auto, snap.auto_quality_label.as_str()),
+                (StreamQuality::Fast, "流畅"),
+                (StreamQuality::Clear, "高清"),
+                (StreamQuality::High, "超清"),
+                (StreamQuality::Original, "原画"),
+            ] {
+                ui.selectable_value(&mut settings.quality, tier, label);
+            }
+            if snap.lossless_supported && snap.lan {
+                ui.selectable_value(&mut settings.quality, StreamQuality::Lossless, "无损");
+            }
+            if snap.custom_bitrate_supported {
+                ui.selectable_value(&mut settings.quality, StreamQuality::Custom, "自定义码率");
+                ui.add(
+                    egui::Slider::new(&mut self.custom_bitrate, 1..=MAX_CUSTOM_BITRATE_MBPS)
+                        .suffix(" Mbps"),
+                );
+                apply_custom = ui.button("应用").clicked();
+                if apply_custom
+                    || settings.quality == StreamQuality::Custom
+                        && settings.quality != snap.settings.quality
+                {
+                    settings.quality = StreamQuality::Custom;
+                    settings.custom_bitrate_mbps = self.custom_bitrate;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("帧率");
+            for choice in FrameRateChoice::available(snap.local_display) {
+                ui.selectable_value(
+                    &mut settings.frame_rate,
+                    choice,
+                    choice.label(snap.local_display),
+                );
+            }
+        });
+        if apply_custom || settings != snap.settings {
+            self.report_error(sc.apply(settings));
+        }
+    }
+
+    fn transport_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        sc: &StreamControlHandle,
+        snap: &StreamControlSnapshot,
+    ) {
+        let prefs = sc.device_preferences();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("编码");
+            for (codec, label) in [
+                (None, "跟随默认"),
+                (Some(CodecPreference::PreferH264), "H.264"),
+                (Some(CodecPreference::PreferH265), "HEVC"),
+            ] {
+                if ui.selectable_label(prefs.codec == codec, label).clicked() {
+                    self.report_error(sc.set_codec_preference(codec));
+                }
+            }
+            ui.separator();
+            ui.strong("弱网");
+            let mut policy = prefs.weak_network;
+            let mut cinema = prefs.cinema;
+            ui.selectable_value(&mut policy, WeakNetwork::Bitrate, "优先降码率");
+            ui.selectable_value(&mut policy, WeakNetwork::FrameRate, "优先降帧率");
+            ui.checkbox(&mut cinema, "影院模式");
+            if policy != prefs.weak_network || cinema != prefs.cinema {
+                self.report_error(sc.set_playback(policy, cinema));
+            }
+            let mut relay = snap.network.relay_enabled;
+            if snap.network.available && ui.checkbox(&mut relay, "允许中继").changed() {
+                self.report_error(sc.set_relay_enabled(relay));
+            }
+        });
+        if let Some(error) = &snap.network.error {
+            status_line(ui, error, true);
+        }
+    }
+
+    fn audio_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        sc: &StreamControlHandle,
+        snap: &AudioSnapshot,
+        streaming: bool,
+    ) {
+        let audio = sc.audio();
+        let mut settings = audio.settings();
+        ui.horizontal_wrapped(|ui| {
+            let mute = if settings.muted {
+                "取消静音"
+            } else {
+                "静音"
+            };
+            let toggled = ui.toggle_value(&mut settings.muted, mute).changed();
+            ui.label(format!("音量 {}%", settings.volume));
+            let volume =
+                ui.add(egui::Slider::new(&mut settings.volume, 0..=MAX_VOLUME).show_value(false));
+            if toggled || volume.changed() {
+                audio.set_settings(settings);
+            }
+            ui.label(audio_diagnostic_status(snap, streaming));
+            if snap.receiving {
+                ui.vertical(|ui| {
+                    for level in audio.output_levels() {
+                        ui.add(
+                            egui::ProgressBar::new(level)
+                                .desired_width(84.0)
+                                .desired_height(5.0)
+                                .fill(egui::Color32::from_rgb(89, 212, 176)),
+                        );
+                    }
+                });
+            }
+        });
+        if let Some(error) = &snap.error {
+            ui.horizontal_wrapped(|ui| {
+                status_line(ui, error, true);
+                if ui.button("重试音频输出").clicked() {
+                    audio.retry();
+                }
+            });
+        }
+        let outputs = audio.output_devices();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("输出设备");
+            let selected = audio.selected_output();
+            if ui
+                .selectable_label(selected.is_none(), "跟随系统默认")
+                .clicked()
+            {
+                audio.set_output_device(None);
+            }
+            for device in outputs.devices {
+                if ui
+                    .selectable_label(selected.as_ref() == Some(&device.id), device.name)
+                    .clicked()
+                {
+                    audio.set_output_device(Some(device.id));
+                }
+            }
+        });
+        if let Some(error) = outputs.error {
+            status_line(ui, &error, true);
+        }
+        let quality = sc.audio_quality_snapshot();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("远端音质");
+            ui.add_enabled_ui(quality.available && !quality.pending, |ui| {
+                for kbps in [64, 128, 192, 256] {
+                    if ui
+                        .selectable_label(quality.quality.kbps == kbps, format!("{kbps} kbps"))
+                        .clicked()
+                    {
+                        self.report_error(sc.set_audio_quality(Quality { kbps }));
+                    }
+                }
+            });
+        });
+        if let Some(error) = quality.error {
+            status_line(ui, &error, true);
+        }
+        if sc.microphone_available() {
+            self.microphone_controls(ui, sc);
+        }
+    }
+
+    fn microphone_controls(&mut self, ui: &mut egui::Ui, sc: &StreamControlHandle) {
+        let microphone = sc.microphone();
+        let mic = microphone.snapshot();
+        ui.horizontal_wrapped(|ui| {
+            let label = if mic.enabled {
+                "关闭本机麦克风"
+            } else {
+                "开启本机麦克风"
+            };
+            if ui.button(label).clicked() {
+                self.report_error(sc.set_microphone_enabled(!mic.enabled));
+            }
+            let status = if mic.pending {
+                "等待远端确认"
+            } else if mic.capturing {
+                "正在采集"
+            } else if mic.remote_active {
+                "远端已连接"
+            } else if mic.enabled {
+                "等待连接"
+            } else {
+                "已关闭"
+            };
+            ui.label(format!("{status} {}", mic.device));
+            if let Some(error) = &mic.error {
+                status_line(ui, error, true);
+                if ui.button("重试麦克风").clicked() {
+                    microphone.retry();
+                }
+            }
+        });
+        let inputs = microphone.input_devices();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("输入设备");
+            let selected = microphone.selected_input();
+            if ui
+                .selectable_label(selected.is_none(), "跟随系统默认")
+                .clicked()
+            {
+                microphone.set_input_device(None);
+            }
+            for device in inputs.devices {
+                if ui
+                    .selectable_label(selected.as_ref() == Some(&device.id), device.name)
+                    .clicked()
+                {
+                    microphone.set_input_device(Some(device.id));
+                }
+            }
+            if ui.button("刷新设备").clicked() {
+                self.report_error(microphone.refresh_input_devices());
+            }
+        });
+        if let Some(error) = inputs.error {
+            status_line(ui, &error, true);
+        }
+    }
+}
+
+fn status_line(ui: &mut egui::Ui, message: &str, error: bool) {
+    if !message.is_empty() {
+        let color = if error {
+            egui::Color32::LIGHT_RED
+        } else {
+            egui::Color32::LIGHT_BLUE
+        };
+        ui.colored_label(color, message);
+    }
+}
+
+pub(super) fn audio_diagnostic_status(audio: &AudioSnapshot, streaming: bool) -> String {
+    if audio.receiving {
+        format!("正在播放 · {}", audio.device)
+    } else if streaming {
+        "未收到远端音频流（远端无播放声卡或未开启音频输出）".into()
+    } else {
+        "等待远端音频流…".into()
+    }
+}
+
+fn performance_overlay(
+    ui: &mut egui::Ui,
+    win: &Window,
+    inset: f32,
+    frame: &CvPixelBuffer,
+    perf: &crate::diagnostics::performance::PerformanceSnapshot,
+    audio: &AudioSnapshot,
+) {
+    let size = win.inner_size();
+    let (rect, _) = super::super::metal_view::compute_video_rect(
+        size.width,
+        size.height,
+        frame.width,
+        frame.height,
+        inset,
+    );
+    let points = egui::vec2(size.width as f32, size.height as f32) / ui.ctx().pixels_per_point();
+    let canvas = egui::Rect::from_min_max(
+        egui::pos2(rect[0] * points.x, rect[1] * points.y),
+        egui::pos2(rect[2] * points.x, rect[3] * points.y),
+    );
+    let rtt = perf
+        .current_delay_ms
+        .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
+    let (width, height) = perf
+        .decoded_resolution
+        .unwrap_or((frame.width, frame.height));
+    egui::Area::new("macos_viewer_performance".into())
+        .interactable(false)
+        .constrain_to(canvas)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(canvas.left_bottom() + egui::vec2(12.0, -12.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(12, 18, 28, 210))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_max_width(320.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(126, 224, 213),
+                        format!(
+                            "{} · {width}×{height} · {}",
+                            perf.video_codec, perf.connection
+                        ),
+                    );
+                    ui.label(format!(
+                        "接收 {:.1} · 解码 {:.1} · 渲染 {:.1} FPS",
+                        perf.receive_fps, perf.decode_fps, perf.render_fps
+                    ));
+                    ui.label(format!(
+                        "解码 {:.1} ms · RTT {rtt}",
+                        perf.decode_pipeline_delay_ms
+                    ));
+                    ui.label(format!(
+                        "丢包 {:.2}% · {:.0} kbps",
+                        perf.packet_loss_percent,
+                        perf.bitrate_mbps * 1000.0
+                    ));
+                    ui.label(if audio.receiving {
+                        format!("音频 · {}", audio.device)
+                    } else {
+                        "音频 · 未收到远端音频流".into()
+                    });
+                });
+        });
+}

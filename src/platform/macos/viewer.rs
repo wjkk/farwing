@@ -3,26 +3,31 @@
 //! - Dedicated Apple VideoToolbox hardware H.264 / HEVC decode thread
 //! - Zero-copy `CVPixelBuffer` (NV12) -> `CVMetalTextureCache` -> `CAMetalLayer` presenter
 //! - `winit` + `egui-winit` HUD & physical HID keyboard / mouse / wheel input capture
+#[path = "viewer_panels.rs"]
+mod viewer_panels;
+
 use super::{
     capture::CvPixelBuffer,
     decoder::VideoToolboxDecoder,
-    keymap::winit_keycode_to_hid,
+    keymap::map_macos_key_for_remote,
     metal_view::MetalPresenter,
     unlock::{self, UnlockCredential},
 };
 use crate::account::api::Purpose;
 use crate::account::client::AuthenticatedClient;
-use crate::features::remote_input::{BUTTONS, MouseMode, SystemCommand};
+use crate::diagnostics::performance::{PerformanceMonitor, RenderedFrameTiming};
+use crate::features::remote_input::{BUTTONS, MouseMode, RemoteInput, SystemCommand};
 use crate::features::stream_control::StreamControlHandle;
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, VideoCodec};
 use crate::transport::direct::{self, Target, client::Auth};
 use crate::transport::rtc::{
-    EncodedVideoFrame, IceServer, MediaKind, NativePeer, RtpForwardConfig, VideoFrameSink,
-    VideoReceiverFeedback,
+    EncodedVideoFrame, FrameSenderTiming, IceServer, MediaKind, NativePeer, RtpForwardConfig,
+    RtpForwarder, VideoFrameSink, VideoReceiverFeedback, VideoTrackSource,
 };
 use crate::transport::signal::{NegotiationEvent, SignalRole, SignalSession};
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::{
@@ -37,9 +42,9 @@ use winit::{
     dpi::LogicalSize,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    keyboard::PhysicalKey,
+    keyboard::{KeyCode, PhysicalKey},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::{Fullscreen, Window, WindowAttributes, WindowId},
+    window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId},
 };
 
 const INPUT_OWNER: u64 = 1;
@@ -72,15 +77,30 @@ pub(crate) enum ViewerAction {
     Retry,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ViewerDrawer {
+    None,
+    Display,
+    Audio,
+    Unlock,
+}
+
+impl ViewerDrawer {
+    fn accepts_text(self) -> bool {
+        matches!(self, Self::Display | Self::Unlock)
+    }
+}
+
+enum ViewerCommand {
+    SwitchScreen(i32),
+}
+
 pub(crate) struct SharedVideoState {
+    generation: u64,
+    commands: Option<mpsc::UnboundedSender<ViewerCommand>>,
+    perf: Option<PerformanceMonitor>,
     latest: Option<CvPixelBuffer>,
-    codec_label: String,
-    hardware_decode: bool,
     frames_decoded: u64,
-    last_decode_ms: f32,
-    fps_window_start: Instant,
-    fps_window_frames: u32,
-    measured_fps: f32,
     status_line: String,
     error: Option<String>,
     host_name: String,
@@ -94,14 +114,11 @@ pub(crate) struct SharedVideoState {
 impl Default for SharedVideoState {
     fn default() -> Self {
         Self {
+            generation: 0,
+            commands: None,
+            perf: None,
             latest: None,
-            codec_label: String::new(),
-            hardware_decode: false,
             frames_decoded: 0,
-            last_decode_ms: 0.0,
-            fps_window_start: Instant::now(),
-            fps_window_frames: 0,
-            measured_fps: 0.0,
             status_line: "正在连接…".to_owned(),
             error: None,
             host_name: String::new(),
@@ -401,6 +418,8 @@ pub(crate) async fn establish_controller_session(
     {
         let mut s = lock_state(&state);
         s.route_details = route.clone();
+        s.generation += 1;
+        s.perf = Some(peer.performance_monitor());
         s.stream_control = Some(sc);
     }
     set_status(
@@ -425,73 +444,158 @@ pub(crate) async fn establish_controller_session(
     Ok((peer, forwarder, signal_shutdown, signal_task, account_guard))
 }
 
-fn spawn_decode_worker(
-    codec: VideoCodec,
-    mut rx: mpsc::UnboundedReceiver<EncodedVideoFrame>,
-    feedback: mpsc::UnboundedSender<VideoReceiverFeedback>,
+// The macOS viewer publishes the decoded surface directly to the Metal presenter.
+fn record_frame_timing(
+    perf: &PerformanceMonitor,
+    decoded_at: Instant,
+    (width, height): (u32, u32),
+    keyframe: bool,
+    elapsed: Duration,
+    sender: FrameSenderTiming,
+) {
+    perf.record_decoded_frame(decoded_at, width, height, keyframe, elapsed);
+    perf.record_rendered_frame(RenderedFrameTiming {
+        width,
+        height,
+        decoded_at,
+        is_new_picture: Some(true),
+        local: elapsed,
+        assembly: Duration::ZERO,
+        input_queue: Duration::ZERO,
+        decode_pipeline: elapsed,
+        surface_transfer: Duration::ZERO,
+        present_wait: Duration::ZERO,
+        render_queue: Duration::ZERO,
+        sender_capture_at: sender.capture_at,
+        sender_capture: sender.capture_delay,
+        sender_encode: sender.encode_delay,
+        sender_pacer: sender.pacer_delay,
+        sender_total: sender.sending_delay,
+        transport: sender.transport_delay,
+    });
+}
+
+struct DecodeWorker {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    finished: oneshot::Receiver<Result<()>>,
+}
+
+impl Drop for DecodeWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
+async fn spawn_decode_worker(
+    track: &VideoTrackSource,
     state: Arc<Mutex<SharedVideoState>>,
     proxy: EventLoopProxy<ViewerEvent>,
-    stop: Arc<AtomicBool>,
-) -> Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
+) -> Result<DecodeWorker> {
+    let (sender, mut rx) = mpsc::unbounded_channel::<EncodedVideoFrame>();
+    let (done, finished) = oneshot::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let feedback = track.feedback.clone();
+    // The peer's session snapshot delegates media counters to its active track.
+    let perf = track.performance.clone();
+    let handle = std::thread::Builder::new()
         .name("macos-vt-decode".into())
         .spawn(move || {
-            let mut decoder = match VideoToolboxDecoder::new(codec) {
-                Ok(d) => d,
-                Err(error) => {
-                    lock_state(&state).error = Some(format!("VideoToolbox 解码器初始化失败：{error:#}"));
-                    let _ = proxy.send_event(ViewerEvent::Wake);
-                    return;
-                }
-            };
-            while !stop.load(Ordering::Acquire) {
-                match rx.try_recv() {
-                    Ok(frame) => {
-                        let started = Instant::now();
-                        match decoder.decode_annex_b(&frame.data, i64::from(frame.rtp_timestamp)) {
-                            Ok(Some(pb)) => {
-                                let elapsed = started.elapsed();
-                                frame.completion.complete(VideoDecodeResult::Decoded);
-                                let _ = feedback.send(VideoReceiverFeedback::DecodeTiming {
-                                    duration: elapsed,
-                                    finished_at: Instant::now(),
-                                });
-                                {
-                                    let mut s = lock_state(&state);
-                                    s.latest = Some(pb);
-                                    s.hardware_decode = decoder.is_hardware();
-                                    s.frames_decoded += 1;
-                                    s.last_decode_ms = elapsed.as_secs_f32() * 1000.0;
-                                    s.fps_window_frames += 1;
-                                    let win = s.fps_window_start.elapsed().as_secs_f32();
-                                    if win >= 1.0 {
-                                        s.measured_fps = s.fps_window_frames as f32 / win;
-                                        s.fps_window_frames = 0;
-                                        s.fps_window_start = Instant::now();
-                                    }
-                                    s.status_line = String::new();
-                                }
-                                let _ = proxy.send_event(ViewerEvent::Wake);
-                            }
-                            Ok(None) => {
-                                frame.completion.complete(VideoDecodeResult::Decoded);
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "VideoToolbox decode error; requesting keyframe");
-                                frame
-                                    .completion
-                                    .complete(VideoDecodeResult::RequestKeyframe);
-                            }
-                        }
-                    }
+            let mut decoder = None::<VideoToolboxDecoder>;
+            let mut first_picture = true;
+            while !stopping.load(Ordering::Acquire) {
+                let frame = match rx.try_recv() {
+                    Ok(frame) => frame,
                     Err(mpsc::error::TryRecvError::Empty) => {
-                        std::thread::park_timeout(Duration::from_millis(8));
+                        // VideoFrameSink unparks this thread on every enqueue.
+                        std::thread::park();
+                        continue;
                     }
                     Err(mpsc::error::TryRecvError::Disconnected) => break,
+                };
+                // A codec preference change can take effect on the same RTP track.
+                if decoder.as_ref().is_none_or(|d| d.codec() != frame.codec) {
+                    match VideoToolboxDecoder::new(frame.codec) {
+                        Ok(next) => decoder = Some(next),
+                        Err(err) => {
+                            let _ = done.send(Err(err.context("VideoToolbox 解码器初始化失败")));
+                            return;
+                        }
+                    }
+                    first_picture = true;
+                    perf.set_video_codec(match frame.codec {
+                        VideoCodec::H264 => "H.264",
+                        VideoCodec::H265 => "HEVC",
+                        VideoCodec::Av1 => "AV1",
+                    });
+                }
+                let decoder = decoder.as_mut().expect("initialized above");
+                let started = Instant::now();
+                match decoder.decode_annex_b(&frame.data, i64::from(frame.rtp_timestamp)) {
+                    Ok(Some(pb)) => {
+                        let decoded_at = Instant::now();
+                        let elapsed = decoded_at.duration_since(started);
+                        if first_picture {
+                            perf.set_decoder(if decoder.is_hardware() {
+                                "Apple VideoToolbox 硬件"
+                            } else {
+                                "Apple VideoToolbox 软件"
+                            });
+                            first_picture = false;
+                        }
+                        record_frame_timing(
+                            &perf,
+                            decoded_at,
+                            (pb.width, pb.height),
+                            frame.keyframe,
+                            elapsed,
+                            frame.sender_timing,
+                        );
+                        frame.completion.complete(VideoDecodeResult::Decoded);
+                        let _ = feedback.send(VideoReceiverFeedback::DecodeTiming {
+                            duration: elapsed,
+                            finished_at: decoded_at,
+                        });
+                        {
+                            let mut s = lock_state(&state);
+                            s.latest = Some(pb);
+                            s.frames_decoded += 1;
+                            s.status_line.clear();
+                            if let Some(sc) = &s.stream_control
+                                && let Some((id, _, _)) = sc.mouse_screen(s.track_index)
+                            {
+                                sc.topology_frame_presented(id, frame.received_at);
+                            }
+                        }
+                        let _ = proxy.send_event(ViewerEvent::Wake);
+                    }
+                    Ok(None) => frame.completion.complete(VideoDecodeResult::Decoded),
+                    Err(error) => {
+                        tracing::warn!(%error, "VideoToolbox decode error; requesting keyframe");
+                        frame
+                            .completion
+                            .complete(VideoDecodeResult::RequestKeyframe);
+                    }
                 }
             }
+            let _ = done.send(Ok(()));
         })
-        .context("spawn macOS VideoToolbox decode thread")
+        .context("spawn macOS VideoToolbox decode thread")?;
+    let wake = handle.thread().clone();
+    let worker = DecodeWorker {
+        stop,
+        handle: Some(handle),
+        finished,
+    };
+    track
+        .add_sink(VideoFrameSink::Unbounded { sender, wake })
+        .await;
+    Ok(worker)
 }
 
 /// Active remote desktop viewer session, usable both standalone (`Farwing connect`)
@@ -510,13 +614,20 @@ pub(crate) struct ActiveViewer {
     window_focused: bool,
     relative_mouse: bool,
     pressed_buttons: u32,
-    pressed_keys: std::collections::HashSet<u32>,
-    surrender_egui_focus_next_frame: bool,
+    pressed_keys: HashMap<KeyCode, u32>,
+    pointer: Option<(f64, f64)>,
+    swap_cmd_ctrl: bool,
+    invert_scroll: bool,
+    generation: u64,
+    topology_sequence: Option<i64>,
     last_remote_notice_seq: u64,
     last_mouse_error: Option<String>,
     auto_unlock_attempted: bool,
     unlock_in_progress: Arc<AtomicBool>,
-    unlock_drawer_open: bool,
+    drawer: ViewerDrawer,
+    perf_overlay_open: bool,
+    custom_resolution: (String, String),
+    custom_bitrate: u32,
     unlock_password_input: String,
     unlock_auto_enabled: bool,
     unlock_cache: Option<(String, Option<UnlockCredential>)>,
@@ -578,13 +689,20 @@ impl ActiveViewer {
             window_focused: true,
             relative_mouse: false,
             pressed_buttons: 0,
-            pressed_keys: std::collections::HashSet::new(),
-            surrender_egui_focus_next_frame: false,
+            pressed_keys: HashMap::new(),
+            pointer: None,
+            swap_cmd_ctrl: false,
+            invert_scroll: false,
+            generation: 0,
+            topology_sequence: None,
             last_remote_notice_seq: 0,
             last_mouse_error: None,
             auto_unlock_attempted: false,
             unlock_in_progress: Arc::new(AtomicBool::new(false)),
-            unlock_drawer_open: false,
+            drawer: ViewerDrawer::None,
+            perf_overlay_open: false,
+            custom_resolution: Default::default(),
+            custom_bitrate: 1,
             unlock_password_input: String::new(),
             unlock_auto_enabled: true,
             unlock_cache: None,
@@ -621,8 +739,10 @@ impl ActiveViewer {
         lock_state(&self.state).latest.clone()
     }
 
-    pub(crate) fn set_video_norm_rect(&mut self, rect: [f32; 4]) {
+    pub(crate) fn set_video_norm_rect(&mut self, win: &Window, rect: [f32; 4]) {
         self.video_norm_rect = rect;
+        // egui-winit may have set the cursor while handling platform output.
+        self.sync_cursor(win);
     }
 
     pub(crate) fn top_inset_px(&self) -> f32 {
@@ -639,6 +759,48 @@ impl ActiveViewer {
         }
     }
 
+    pub(crate) fn skip_pointer_repaint(&self, event: &WindowEvent, consumed: bool) -> bool {
+        !consumed
+            && matches!(event, WindowEvent::CursorMoved { position, .. } if position.y > f64::from(self.top_inset_px))
+            && self.is_streaming()
+    }
+
+    pub(crate) fn refresh_interval(&self) -> Duration {
+        if self.drawer == ViewerDrawer::Audio
+            || self.perf_overlay_open
+            || lock_state(&self.state).hud_notice.is_some()
+        {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(500)
+        }
+    }
+
+    fn pointer_over_video(&self, win: &Window) -> bool {
+        self.window_focused
+            && self
+                .pointer
+                .is_some_and(|(x, y)| self.map_cursor_to_remote(win, x, y).is_some())
+    }
+
+    fn sync_cursor(&self, win: &Window) {
+        let mut icon = CursorIcon::Default;
+        let mut visible = true;
+        if self.controlling
+            && self.pointer_over_video(win)
+            && self.is_streaming()
+            && let Some((sc, _)) = self.current_screen_id()
+            && sc.mouse().mode() == MouseMode::Local
+        {
+            if let Some(cursor) = sc.remote_cursor() {
+                icon = map_remote_cursor_icon(cursor.image.system_type);
+            }
+            visible = !sc.remote_cursor_hidden();
+        }
+        win.set_cursor(icon);
+        win.set_cursor_visible(visible);
+    }
+
     fn map_cursor_to_remote(&self, win: &Window, px_x: f64, px_y: f64) -> Option<(f64, f64)> {
         let size = win.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -649,7 +811,10 @@ impl ActiveViewer {
         let [left, top, right, bottom] = self.video_norm_rect;
         let rw = f64::from(right - left);
         let rh = f64::from(bottom - top);
-        if rw <= 0.0 || rh <= 0.0 {
+        if px_y <= f64::from(self.top_inset_px)
+            || !(f64::from(left)..f64::from(right)).contains(&nx)
+            || !(f64::from(top)..f64::from(bottom)).contains(&ny)
+        {
             return None;
         }
         let ux = ((nx - f64::from(left)) / rw).clamp(0.0, 1.0 - 1e-6);
@@ -766,6 +931,7 @@ impl ActiveViewer {
         let state = Arc::clone(&self.state);
         let proxy = self.proxy.clone();
         let cancel = self.cancel.clone();
+        let generation = self.generation;
         let spawn = std::thread::Builder::new()
             .name("macos-win-unlock".into())
             .spawn(move || {
@@ -781,8 +947,11 @@ impl ActiveViewer {
                     }
                     Err(error) => format!("解锁失败：{error:#}"),
                 };
-                lock_state(&state).hud_notice =
-                    Some((notice, Instant::now() + Duration::from_secs(5)));
+                let mut state = lock_state(&state);
+                if state.generation != generation || state.stream_control.is_none() {
+                    return;
+                }
+                state.hud_notice = Some((notice, Instant::now() + Duration::from_secs(5)));
                 let _ = proxy.send_event(ViewerEvent::Wake);
             });
         if let Err(error) = spawn {
@@ -792,7 +961,7 @@ impl ActiveViewer {
     }
 
     fn maybe_auto_unlock(&mut self, controlling: bool, sc: Option<&StreamControlHandle>) {
-        if self.auto_unlock_attempted || !controlling || self.unlock_drawer_open {
+        if self.auto_unlock_attempted || !controlling || self.drawer == ViewerDrawer::Unlock {
             return;
         }
         let Some(sc) = sc else {
@@ -881,6 +1050,7 @@ impl ActiveViewer {
             let state = Arc::clone(&self.state);
             let proxy = self.proxy.clone();
             let cancel = self.cancel.clone();
+            let generation = self.generation;
             let _ = std::thread::Builder::new()
                 .name("macos-send-sas".into())
                 .spawn(move || {
@@ -901,8 +1071,11 @@ impl ActiveViewer {
                         Ok(()) => "已发送 Ctrl+Alt+Del".to_owned(),
                         Err(error) => format!("发送 Ctrl+Alt+Del 失败：{error:#}"),
                     };
-                    lock_state(&state).hud_notice =
-                        Some((notice, Instant::now() + Duration::from_secs(4)));
+                    let mut state = lock_state(&state);
+                    if state.generation != generation || state.stream_control.is_none() {
+                        return;
+                    }
+                    state.hud_notice = Some((notice, Instant::now() + Duration::from_secs(4)));
                     let _ = proxy.send_event(ViewerEvent::Wake);
                 });
             return;
@@ -949,405 +1122,21 @@ impl ActiveViewer {
         }
     }
 
-    pub(crate) fn draw_ui(
+    pub(crate) fn handle_window_event(
         &mut self,
-        ui: &mut egui::Ui,
         win: &Window,
-        embedded: bool,
-    ) -> ViewerAction {
-        let (frame, host_name, codec_label, hw_dec, fps, dec_ms, route, status_line, error_msg, sc_opt, hud_notice) = {
-            let mut s = lock_state(&self.state);
-            if s.hud_notice
-                .as_ref()
-                .is_some_and(|(_, until)| Instant::now() >= *until)
-            {
-                s.hud_notice = None;
-            }
-            (
-                s.latest.clone(),
-                s.host_name.clone(),
-                s.codec_label.clone(),
-                s.hardware_decode,
-                s.measured_fps,
-                s.last_decode_ms,
-                s.route_details.clone(),
-                s.status_line.clone(),
-                s.error.clone(),
-                s.stream_control.clone(),
-                s.hud_notice.as_ref().map(|(msg, _)| msg.clone()),
-            )
-        };
-        let has_sc = sc_opt.is_some();
-        let supports_sys_cmd = sc_opt
-            .as_ref()
-            .is_some_and(|sc| sc.mouse().supports_system_commands());
-        let sas_available = sc_opt
-            .as_ref()
-            .is_some_and(|sc| sc.peer_supports(crate::protocol::peer::feature::INPUT_SAS));
-        let host_locked = sc_opt.as_ref().and_then(|sc| sc.host_locked());
-
-        self.maybe_auto_enable_control(frame.is_some() && error_msg.is_none());
-        let controlling = self.sync_control_state();
-        if let Some(sc) = sc_opt.as_ref() {
-            let snap = sc.snapshot();
-            if let Some((seq, notice, _)) = snap.remote_notice
-                && seq != self.last_remote_notice_seq
-            {
-                self.last_remote_notice_seq = seq;
-                self.set_hud_notice(notice);
-            }
-            let mouse_err = sc.mouse().error();
-            if mouse_err != self.last_mouse_error {
-                if let Some(err) = &mouse_err {
-                    self.set_hud_notice(format!("键鼠输入异常：{err}"));
-                }
-                self.last_mouse_error = mouse_err;
-            }
-        }
-        self.maybe_auto_unlock(controlling, sc_opt.as_ref());
-        let saved_cred = if supports_sys_cmd {
-            self.saved_unlock_cred()
-        } else {
-            None
-        };
-        let unlock_busy = self.unlock_in_progress.load(Ordering::Acquire);
-
-        let mut want_toggle_control = false;
-        let mut want_toggle_relative = false;
-        let mut want_send_sas = false;
-        let mut want_one_click_unlock = false;
-        let mut want_toggle_unlock_drawer = false;
-        let mut want_toggle_fullscreen = false;
-        let mut want_disconnect = false;
-        let mut want_retry = false;
-        let mut want_toggle_hud = false;
-
-        let relative = self.relative_mouse;
-        let hud_expanded = self.hud_expanded;
-        let resolution_label = frame
-            .as_ref()
-            .map(|pb| format!("{}x{}", pb.width, pb.height))
-            .unwrap_or_else(|| "—".to_owned());
-
-        // Top compact floating HUD bar (right-aligned actions first so route text never overlaps)
-        egui::Panel::top("farwing_macos_hud")
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 225))
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
-            )
-            .show(ui, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let disc_label = if embedded { "断开并返回" } else { "断开" };
-                    if ui.button(disc_label).clicked() {
-                        want_disconnect = true;
-                    }
-                    if ui.button("全屏").clicked() {
-                        want_toggle_fullscreen = true;
-                    }
-                    if has_sc {
-                        if ui.selectable_label(relative, "相对鼠标").clicked() {
-                            want_toggle_relative = true;
-                        }
-                        let ctrl_label = if controlling { "控制中" } else { "仅观看" };
-                        if ui.selectable_label(controlling, ctrl_label).clicked() {
-                            want_toggle_control = true;
-                        }
-                        if supports_sys_cmd {
-                            let btn = ui
-                                .add_enabled(sas_available, egui::Button::new("Ctrl+Alt+Del"))
-                                .on_disabled_hover_text(
-                                    "被控未安装后台服务或输入驱动，无法发送 Ctrl+Alt+Del",
-                                );
-                            if btn.clicked() {
-                                want_send_sas = true;
-                            }
-                            let pwd_label = if saved_cred.is_some() {
-                                "锁屏密码✓"
-                            } else {
-                                "锁屏密码"
-                            };
-                            if ui
-                                .selectable_label(self.unlock_drawer_open, pwd_label)
-                                .clicked()
-                            {
-                                want_toggle_unlock_drawer = true;
-                            }
-                            let unlock_label = if unlock_busy { "解锁中…" } else { "一键解锁" };
-                            let unlock_btn = ui
-                                .add_enabled(!unlock_busy, egui::Button::new(unlock_label))
-                                .on_hover_text(if saved_cred.is_some() {
-                                    "使用已保存的 Windows 密码发送 Ctrl+Alt+Del 并自动输入解锁"
-                                } else {
-                                    "尚未保存此主机的 Windows 密码，点击打开设置"
-                                });
-                            if unlock_btn.clicked() {
-                                want_one_click_unlock = true;
-                            }
-                        }
-                    }
-                    if ui
-                        .button(if hud_expanded { "精简" } else { "详情" })
-                        .clicked()
-                    {
-                        want_toggle_hud = true;
-                    }
-
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.strong(
-                            egui::RichText::new(if host_name.is_empty() {
-                                self.target.display_label()
-                            } else {
-                                host_name.clone()
-                            })
-                            .color(egui::Color32::WHITE),
-                        );
-                        ui.separator();
-                        if let Some(notice) = &hud_notice {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(notice)
-                                        .color(egui::Color32::from_rgb(255, 210, 110)),
-                                )
-                                .truncate(),
-                            );
-                        } else if hud_expanded {
-                            let dec_tag = if codec_label.is_empty() {
-                                "等待视频".to_owned()
-                            } else if hw_dec {
-                                format!("{codec_label} · VT硬件 · {resolution_label}")
-                            } else {
-                                format!("{codec_label} · {resolution_label}")
-                            };
-                            let summary = if route.is_empty() {
-                                format!("{dec_tag} · {fps:.0} FPS · 解码 {dec_ms:.1} ms")
-                            } else {
-                                format!("{dec_tag} · {fps:.0} FPS · {dec_ms:.1} ms · {route}")
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(summary).color(egui::Color32::LIGHT_GRAY),
-                                )
-                                .truncate(),
-                            );
-                        }
-                    });
-                });
-            });
-
-        // Inline unlock password drawer right below HUD bar (local-only keyboard input)
-        if supports_sys_cmd && self.unlock_drawer_open {
-            let mut want_save_only = false;
-            let mut want_save_and_unlock = false;
-            let mut want_clear_pwd = false;
-            let mut want_close_drawer = false;
-            egui::Panel::top("farwing_macos_unlock_drawer")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(24, 30, 40, 240))
-                        .inner_margin(egui::Margin::symmetric(12, 8)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Windows 登录密码：")
-                                .color(egui::Color32::WHITE),
-                        );
-                        let hint = if saved_cred.is_some() {
-                            "已保存（留空沿用旧密码，输入则更新）"
-                        } else {
-                            "输入 Windows 登录密码（仅存本机 0600 保险库）"
-                        };
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.unlock_password_input)
-                                .password(true)
-                                .hint_text(hint)
-                                .desired_width(240.0),
-                        );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            want_save_and_unlock = true;
-                        }
-                        ui.checkbox(&mut self.unlock_auto_enabled, "下次锁屏自动解锁");
-                        if ui.button("保存并解锁").clicked() {
-                            want_save_and_unlock = true;
-                        }
-                        if ui.button("仅保存").clicked() {
-                            want_save_only = true;
-                        }
-                        if saved_cred.is_some() && ui.button("清除").clicked() {
-                            want_clear_pwd = true;
-                        }
-                        if ui.button("收起").clicked() {
-                            want_close_drawer = true;
-                        }
-                        let lock_tag = match host_locked {
-                            Some(true) => "状态：远端已锁屏",
-                            Some(false) => "状态：远端已解锁",
-                            None => "状态：旧版被控端（仅支持手动一键解锁）",
-                        };
-                        ui.label(
-                            egui::RichText::new(lock_tag)
-                                .size(12.0)
-                                .color(egui::Color32::from_rgb(155, 168, 186)),
-                        );
-                    });
-                });
-
-            if want_clear_pwd {
-                self.clear_unlock_cred();
-                self.set_hud_notice("已清除本机保存的解锁密码");
-            }
-            if want_save_only || want_save_and_unlock {
-                let effective_pwd = if !self.unlock_password_input.is_empty() {
-                    Some(self.unlock_password_input.clone())
-                } else {
-                    saved_cred.as_ref().map(|c| c.password.clone())
-                };
-                match effective_pwd {
-                    Some(pwd) => match self.save_unlock_cred(&pwd, self.unlock_auto_enabled) {
-                        Ok(()) => {
-                            self.unlock_password_input.clear();
-                            self.unlock_drawer_open = false;
-                            if want_save_and_unlock {
-                                self.trigger_unlock(pwd, false);
-                            } else {
-                                self.set_hud_notice("已保存 Windows 解锁密码到本机保险库");
-                            }
-                        }
-                        Err(error) => {
-                            self.set_hud_notice(format!("保存失败：{error:#}"));
-                        }
-                    },
-                    None => {
-                        self.set_hud_notice("请先输入 Windows 登录密码");
-                    }
-                }
-            }
-            if want_close_drawer {
-                self.unlock_drawer_open = false;
-            }
-        }
-
-        // Record the exact pixel bottom of the top HUD + optional unlock drawer so
-        // MetalPresenter fits the remote video strictly underneath (no overlap, exact mouse coords).
-        self.top_inset_px = ui.available_rect_before_wrap().min.y * ui.ctx().pixels_per_point();
-
-        // Center status/error banner when no video frame has arrived yet
-        if frame.is_none() || error_msg.is_some() {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.36).max(32.0));
-                        if let Some(err) = &error_msg {
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .size(16.0)
-                                    .color(egui::Color32::from_rgb(255, 110, 110)),
-                            );
-                            ui.add_space(16.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0));
-                                if ui.button("重试连接").clicked() {
-                                    want_retry = true;
-                                }
-                                ui.add_space(8.0);
-                                let back_label = if embedded { "返回主界面" } else { "关闭窗口" };
-                                if ui.button(back_label).clicked() {
-                                    want_disconnect = true;
-                                }
-                            });
-                        } else {
-                            ui.label(
-                                egui::RichText::new(if status_line.is_empty() {
-                                    "等待首帧画面…"
-                                } else {
-                                    &status_line
-                                })
-                                .size(16.0)
-                                .color(egui::Color32::LIGHT_GRAY),
-                            );
-                        }
-                    });
-                });
-        }
-
-        if want_toggle_hud {
-            self.hud_expanded = !self.hud_expanded;
-        }
-        if want_send_sas {
-            self.send_ctrl_alt_del();
-        }
-        if want_toggle_unlock_drawer {
-            self.unlock_drawer_open = !self.unlock_drawer_open;
-        }
-        if want_one_click_unlock {
-            if let Some(cred) = self.saved_unlock_cred() {
-                self.unlock_drawer_open = false;
-                self.trigger_unlock(cred.password, false);
-            } else {
-                self.unlock_drawer_open = true;
-                self.set_hud_notice("请先输入并保存此 Windows 主机的登录密码");
-            }
-        }
-        if want_toggle_control {
-            self.toggle_control();
-        }
-        if want_toggle_relative {
-            self.relative_mouse = !self.relative_mouse;
-            if self.controlling {
-                let mode = if self.relative_mouse {
-                    MouseMode::Remote
-                } else {
-                    MouseMode::Local
-                };
-                if let Some((sc, _)) = self.current_screen_id() {
-                    let _ = sc.set_mouse_mode(mode);
-                }
-            }
-        }
-        if want_toggle_fullscreen {
-            if win.fullscreen().is_some() {
-                win.set_fullscreen(None);
-            } else {
-                win.set_fullscreen(Some(Fullscreen::Borderless(None)));
-            }
-        }
-        // Keep keyboard focus off HUD buttons while streaming so Space/Enter/Tab
-        // always reach the remote desktop instead of re-triggering toolbar buttons.
-        let surrender_from_click = std::mem::take(&mut self.surrender_egui_focus_next_frame);
-        if frame.is_some()
-            && error_msg.is_none()
-            && !self.unlock_drawer_open
-            && (surrender_from_click
-                || want_toggle_hud
-                || want_send_sas
-                || want_one_click_unlock
-                || want_toggle_control
-                || want_toggle_relative
-                || want_toggle_fullscreen)
-        {
-            ui.ctx().memory_mut(|m| {
-                if let Some(id) = m.focused() {
-                    m.surrender_focus(id);
-                }
-            });
-        }
-
-        if want_retry {
-            ViewerAction::Retry
-        } else if want_disconnect {
-            self.cancel.cancel();
-            ViewerAction::Disconnect
-        } else {
-            ViewerAction::None
-        }
-    }
-
-    pub(crate) fn handle_window_event(&mut self, win: &Window, event: &WindowEvent, consumed: bool) {
+        event: &WindowEvent,
+        consumed: bool,
+    ) {
         match event {
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer = None;
+                self.sync_cursor(win);
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                if !consumed && self.sync_control_state() {
+                self.pointer = Some((position.x, position.y));
+                self.sync_cursor(win);
+                if !consumed && self.window_focused && self.sync_control_state() {
                     if let (Some((ux, uy)), Some((sc, screen_id))) = (
                         self.map_cursor_to_remote(win, position.x, position.y),
                         self.current_screen_id(),
@@ -1372,25 +1161,20 @@ impl ActiveViewer {
                     // first click after control activates is never dropped.
                     let active = self.sync_control_state();
                     if pressed {
-                        if !consumed {
-                            self.pressed_buttons |= mask;
-                            if !self.unlock_drawer_open {
-                                self.surrender_egui_focus_next_frame = true;
-                            }
+                        if consumed || !self.pointer_over_video(win) {
+                            return;
                         }
+                        self.pressed_buttons |= mask;
                     } else {
                         self.pressed_buttons &= !mask;
                     }
-                    if (!consumed || !pressed)
-                        && active
-                        && let Some((sc, _)) = self.current_screen_id()
-                    {
+                    if active && let Some((sc, _)) = self.current_screen_id() {
                         sc.mouse().button(INPUT_OWNER, mask, pressed);
                     }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !consumed && self.sync_control_state() {
+                if !consumed && self.pointer_over_video(win) && self.sync_control_state() {
                     let (dx, dy) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => {
                             ((x * 120.0).round() as i32, (y * 120.0).round() as i32)
@@ -1398,6 +1182,11 @@ impl ActiveViewer {
                         MouseScrollDelta::PixelDelta(pos) => {
                             ((pos.x * 3.0).round() as i32, (pos.y * 3.0).round() as i32)
                         }
+                    };
+                    let (dx, dy) = if self.invert_scroll {
+                        (dx.saturating_neg(), dy.saturating_neg())
+                    } else {
+                        (dx, dy)
                     };
                     if (dx != 0 || dy != 0)
                         && let Some((sc, _)) = self.current_screen_id()
@@ -1407,31 +1196,30 @@ impl ActiveViewer {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(code) = event.physical_key
-                    && let Some(usage) = winit_keycode_to_hid(code)
-                {
-                    let pressed = event.state == ElementState::Pressed;
-                    let forward_allowed = !self.unlock_drawer_open && (self.is_streaming() || !consumed);
-                    // Confirm neutral BEFORE recording the new key press so the
-                    // very first key after control activates is never dropped.
-                    let active = self.sync_control_state();
-                    if pressed {
-                        if forward_allowed {
-                            self.pressed_keys.insert(usage);
-                        }
-                    } else {
-                        self.pressed_keys.remove(&usage);
-                    }
-                    if (forward_allowed || !pressed)
-                        && active
-                        && let Some((sc, _)) = self.current_screen_id()
-                    {
-                        sc.mouse().key(INPUT_OWNER, usage, pressed);
-                    }
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                // Confirm neutral before recording the first key. Releases always use
+                // the original press, even across drawer and mapping changes.
+                let forward_allowed = self.sync_control_state()
+                    && self.window_focused
+                    && !self.drawer.accepts_text()
+                    && (self.is_streaming() || !consumed)
+                    && (!event.repeat || self.pressed_keys.contains_key(&code));
+                if let Some((sc, _)) = self.current_screen_id() {
+                    forward_key(
+                        &mut self.pressed_keys,
+                        sc.mouse(),
+                        code,
+                        event.state,
+                        forward_allowed,
+                        self.swap_cmd_ctrl,
+                    );
                 }
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = *focused;
+                self.sync_cursor(win);
                 if !*focused {
                     self.pressed_buttons = 0;
                     self.pressed_keys.clear();
@@ -1446,6 +1234,10 @@ impl ActiveViewer {
 
     pub(crate) fn handle_device_event(&mut self, event: &DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.window_focused
+            && self
+                .pointer
+                .is_some_and(|(_, y)| y > f64::from(self.top_inset_px))
             && self.sync_control_state()
             && let Some((sc, _)) = self.current_screen_id()
             && sc.mouse().relative_mode()
@@ -1453,6 +1245,48 @@ impl ActiveViewer {
             sc.mouse()
                 .relative(INPUT_OWNER, dx.round() as i32, dy.round() as i32);
         }
+    }
+}
+
+fn forward_key(
+    pressed_keys: &mut HashMap<KeyCode, u32>,
+    input: &RemoteInput,
+    code: KeyCode,
+    state: ElementState,
+    forward_allowed: bool,
+    swap_cmd_ctrl: bool,
+) {
+    if state == ElementState::Released {
+        if let Some(usage) = pressed_keys.remove(&code) {
+            input.key(INPUT_OWNER, usage, false);
+        }
+    } else if forward_allowed {
+        let usage = pressed_keys.get(&code).copied().or_else(|| {
+            map_macos_key_for_remote(code, input.supports_system_commands(), swap_cmd_ctrl)
+        });
+        if let Some(usage) = usage
+            && input.key(INPUT_OWNER, usage, true)
+        {
+            pressed_keys.insert(code, usage);
+        }
+    }
+}
+
+pub(crate) fn map_remote_cursor_icon(system_type: i32) -> CursorIcon {
+    match system_type {
+        32513 => CursorIcon::Text,
+        32514 => CursorIcon::Wait,
+        32515 => CursorIcon::Crosshair,
+        32642 => CursorIcon::NwseResize,
+        32643 => CursorIcon::NeswResize,
+        32644 => CursorIcon::EwResize,
+        32645 => CursorIcon::NsResize,
+        32646 => CursorIcon::Move,
+        32648 => CursorIcon::NotAllowed,
+        32649 => CursorIcon::Pointer,
+        32650 => CursorIcon::Progress,
+        32651 => CursorIcon::Help,
+        _ => CursorIcon::Default,
     }
 }
 
@@ -1499,7 +1333,7 @@ impl MacViewerApp {
         let norm_rect = presenter.render(frame.as_ref(), &primitives, top_inset_px);
         presenter.free_textures(&full_output.textures_delta.free);
         if let Some(viewer) = self.viewer.as_mut() {
-            viewer.set_video_norm_rect(norm_rect);
+            viewer.set_video_norm_rect(&win, norm_rect);
         }
 
         if action == ViewerAction::Retry {
@@ -1585,7 +1419,13 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
             (self.window.as_ref(), self.egui_state.as_mut())
         {
             let resp = egui_state.on_window_event(win, &event);
-            if resp.repaint {
+            // egui-winit also marks RedrawRequested itself as needing repaint.
+            if resp.repaint
+                && !matches!(event, WindowEvent::RedrawRequested)
+                && !self.viewer.as_ref().is_some_and(|viewer| {
+                    viewer.skip_pointer_repaint(&event, resp.consumed)
+                })
+            {
                 win.request_redraw();
             }
             resp.consumed
@@ -1639,23 +1479,18 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.viewer.as_ref().is_none_or(ActiveViewer::is_cancelled) {
+        let Some(viewer) = self.viewer.as_mut().filter(|v| !v.is_cancelled()) else {
             event_loop.exit();
             return;
-        }
-        let has_new = self
-            .viewer
-            .as_mut()
-            .is_some_and(ActiveViewer::poll_new_frame);
-        if has_new || self.last_hud_refresh.elapsed() >= Duration::from_millis(250) {
+        };
+        let refresh = viewer.refresh_interval();
+        if viewer.poll_new_frame() || self.last_hud_refresh.elapsed() >= refresh {
             self.last_hud_refresh = Instant::now();
             if let Some(win) = &self.window {
                 win.request_redraw();
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(16),
-        ));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + refresh));
     }
 }
 
@@ -1693,107 +1528,219 @@ pub fn run_viewer_window(target: ConnectTarget) -> Result<()> {
     run_result.context("macOS viewer event loop failed")
 }
 
+const RECONNECT_SECONDS: [u64; 5] = [1, 2, 3, 5, 5];
+
+pub(crate) fn should_auto_reconnect(
+    ever_connected: bool,
+    err_msg: Option<&str>,
+    attempt: u32,
+) -> bool {
+    if !ever_connected || attempt >= RECONNECT_SECONDS.len() as u32 {
+        return false;
+    }
+    let message = err_msg.unwrap_or_default().to_ascii_lowercase();
+    ![
+        "拒绝",
+        "密码",
+        "访问码",
+        "未授权",
+        "未同意",
+        "认证失败",
+        "denied",
+        "declined",
+        "didn't authorize",
+        "unauthorized",
+        "rejected",
+        "forbidden",
+        "not authorized",
+        "authentication failed",
+        "password",
+        "access code",
+    ]
+    .iter()
+    .any(|reason| message.contains(reason))
+}
+
 async fn run_viewer_session(
     target: ConnectTarget,
     cancel: CancellationToken,
     state: Arc<Mutex<SharedVideoState>>,
     proxy: EventLoopProxy<ViewerEvent>,
 ) -> Result<()> {
-    let (peer, mut forwarder, signal_shutdown, signal_task, _account_guard) =
-        establish_controller_session(target, cancel.clone(), Arc::clone(&state), proxy.clone())
-            .await?;
+    let mut ever_connected = false;
+    let mut attempt = 0;
+    loop {
+        let session = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            session = establish_controller_session(
+                target.clone(), cancel.clone(), state.clone(), proxy.clone(),
+            ) => session,
+        };
+        let result = match session {
+            Ok((peer, mut forwarder, shutdown, mut signal_task, _account_guard)) => {
+                ever_connected = true;
+                // Dropping run_video stops and joins its decoder, including during a switch.
+                let (result, signaling_ended) = tokio::select! {
+                    _ = cancel.cancelled() => (Ok(()), false),
+                    result = run_video(&peer, &mut forwarder, &state, &proxy) => (result, false),
+                    result = &mut signal_task => (result.context("信令任务异常").and_then(|r| r), true),
+                };
+                drop(forwarder);
+                // keep_alive closes the peer before returning. Never poll a completed task twice.
+                if !signaling_ended {
+                    let _ = shutdown.send(());
+                    let _ = signal_task.await;
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
+        let streamed_frames = {
+            let mut s = lock_state(&state);
+            let decoded = s.frames_decoded;
+            *s = SharedVideoState {
+                generation: s.generation,
+                ..Default::default()
+            };
+            decoded
+        };
+        if streamed_frames > 0 {
+            attempt = 0;
+        }
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let message = result.as_ref().err().map(|error| format!("{error:#}"));
+        if !should_auto_reconnect(ever_connected, message.as_deref(), attempt) {
+            result?;
+            bail!("远端连接已断开");
+        }
+        let delay = Duration::from_secs(RECONNECT_SECONDS[attempt as usize]);
+        attempt += 1;
+        set_status(
+            &state,
+            &proxy,
+            format!("远端会话切换或断开，正在自动重连 ({attempt}/5)…"),
+        );
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
 
-    // Wait for first video track announcement from the host (check already-registered track first).
+async fn capture_screen(
+    sc: &StreamControlHandle,
+    peer: &NativePeer,
+    screen_id: i32,
+) -> Result<Arc<VideoTrackSource>> {
+    sc.set_screen_capture(screen_id, true).await?;
+    // Capture answers update the display map. RTP registration can arrive later.
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let snapshot = sc.snapshot();
+            let screen = snapshot
+                .screens
+                .iter()
+                .find(|screen| screen.id == screen_id)
+                .context("远端屏幕已断开")?;
+            if screen.video_track_index >= 0
+                && let Some(track) = peer.video_tracks().get(screen.video_track_index)
+            {
+                return Ok(track);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .context("等待远端屏幕视频超时")?
+}
+
+async fn run_video(
+    peer: &NativePeer,
+    forwarder: &mut RtpForwarder,
+    state: &Arc<Mutex<SharedVideoState>>,
+    proxy: &EventLoopProxy<ViewerEvent>,
+) -> Result<()> {
+    let sc = peer.stream_control_handle();
+    let (sender, mut commands) = mpsc::unbounded_channel();
+    lock_state(state).commands = Some(sender);
     let video = if let Some(track) = forwarder.selected_metadata() {
         track
     } else {
         loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    let _ = signal_shutdown.send(());
-                    let _ = peer.close().await;
-                    return Ok(());
-                }
-                next = forwarder.next_track() => {
-                    let Some(track) = next else {
-                        bail!("主机未提供视频轨道即关闭了连接");
-                    };
-                    if track.kind == MediaKind::Video {
-                        break track;
-                    }
-                }
+            let track = forwarder
+                .next_track()
+                .await
+                .context("主机未提供视频轨道即关闭了连接")?;
+            if track.kind == MediaKind::Video {
+                break track;
             }
         }
     };
-    eprintln!("[viewer] 收到视频轨 id={} codec={} ssrc={}", video.id, video.codec, video.ssrc);
-
-    let codec = if video.codec.to_ascii_lowercase().contains("h265")
-        || video.codec.to_ascii_lowercase().contains("hevc")
-    {
-        VideoCodec::H265
-    } else if video.codec.to_ascii_lowercase().contains("h264")
-        || video.codec.to_ascii_lowercase().contains("avc")
-    {
-        VideoCodec::H264
-    } else {
-        bail!("暂不支持的视频编码：{}", video.codec);
-    };
-
-    let track_index: i32 = video
+    let index = video
         .id
         .strip_prefix("video_")
         .and_then(|id| id.parse().ok())
         .unwrap_or(0);
-    peer.set_stream_video_stream(codec, track_index);
-    {
-        let mut s = lock_state(&state);
-        s.track_index = track_index;
-        s.codec_label = match codec {
-            VideoCodec::H264 => "H.264".to_owned(),
-            VideoCodec::H265 => "HEVC".to_owned(),
-            VideoCodec::Av1 => "AV1".to_owned(),
-        };
-    }
-
-    let (frame_tx, frame_rx) = mpsc::unbounded_channel::<EncodedVideoFrame>();
-    let feedback = forwarder.video_receiver_feedback();
-    let decode_stop = Arc::new(AtomicBool::new(false));
-    let decode_handle = spawn_decode_worker(
-        codec,
-        frame_rx,
-        feedback,
-        Arc::clone(&state),
-        proxy.clone(),
-        Arc::clone(&decode_stop),
-    )?;
-    let sink = VideoFrameSink::Unbounded {
-        sender: frame_tx,
-        wake: decode_handle.thread().clone(),
-    };
-    forwarder.add_video_sink(sink).await;
-    forwarder.start();
-
-    if let Err(error) = peer.stream_control_handle().audio().start() {
+    let mut track = peer
+        .video_tracks()
+        .get(index)
+        .context("未找到已注册的视频轨道")?;
+    let mut worker = spawn_decode_worker(&track, state.clone(), proxy.clone()).await?;
+    let mut retire_screen = None;
+    forwarder.start_audio();
+    if let Err(error) = sc.audio().start() {
         tracing::warn!(%error, "macOS CoreAudio playback did not start; continuing video-only");
     }
-    let _ = peer.request_keyframe(video.ssrc).await;
-    let _ = proxy.send_event(ViewerEvent::Wake);
+    loop {
+        let codec = match track.metadata.codec.to_ascii_lowercase() {
+            value if value.contains("h265") || value.contains("hevc") => VideoCodec::H265,
+            value if value.contains("h264") || value.contains("avc") => VideoCodec::H264,
+            _ => bail!("暂不支持的视频编码：{}", track.metadata.codec),
+        };
+        peer.set_stream_video_stream(codec, track.index);
+        lock_state(state).track_index = track.index;
+        track.start();
+        let _ = peer.request_keyframe(track.metadata.ssrc).await;
+        let _ = proxy.send_event(ViewerEvent::Wake);
 
-    // Keep alive until user closes the window or the signaling/WebRTC session ends.
-    tokio::select! {
-        _ = cancel.cancelled() => {}
-        _ = signal_task => {
-            lock_state(&state).status_line = "远端连接已断开".to_owned();
-            let _ = proxy.send_event(ViewerEvent::Wake);
+        // Return the previous capture slot to the host after the switch succeeds.
+        if let Some(id) = retire_screen.take()
+            && let Err(error) = sc.set_screen_capture(id, false).await
+        {
+            tracing::warn!(%error, id, "failed to retire previous screen capture");
+        }
+        let next = loop {
+            tokio::select! {
+                result = &mut worker.finished => {
+                    result.context("视频解码线程异常退出")??;
+                    bail!("远端视频轨道已关闭");
+                }
+                command = commands.recv() => {
+                    let Some(ViewerCommand::SwitchScreen(screen_id)) = command else { return Ok(()) };
+                    match capture_screen(&sc, peer, screen_id).await {
+                        Ok(next) => break next,
+                        Err(error) => {
+                            lock_state(state).hud_notice = Some((
+                                format!("切换屏幕失败：{error:#}"), Instant::now() + Duration::from_secs(4),
+                            ));
+                            let _ = proxy.send_event(ViewerEvent::Wake);
+                        }
+                    }
+                }
+            }
+        };
+        if !Arc::ptr_eq(&track, &next) {
+            let previous_screen = sc.mouse_screen(track.index);
+            track.pause();
+            drop(worker);
+            lock_state(state).latest = None;
+            worker = spawn_decode_worker(&next, state.clone(), proxy.clone()).await?;
+            track = next;
+            retire_screen = previous_screen.map(|(id, _, _)| id);
         }
     }
-
-    decode_stop.store(true, Ordering::Release);
-    decode_handle.thread().unpark();
-    let _ = signal_shutdown.send(());
-    let _ = peer.close().await;
-    let _ = decode_handle.join();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1801,7 +1748,199 @@ mod tests {
     use super::*;
     use crate::features::host::{EncodingSettings, format::Negotiated};
     use crate::media::encoding::{Backend, Codec};
-    use crate::platform::macos::{capture, decoder, encoder};
+    use crate::platform::macos::{capture, decoder, encoder, keymap::winit_keycode_to_hid};
+
+    #[tokio::test]
+    async fn held_command_releases_original_hid_even_in_a_local_drawer() {
+        use crate::features::remote_input::{InputEvent, InputWork, KeyInput};
+        let input = RemoteInput::default();
+        input.set_keyboard_platform(farwing_protocol::Platform::Windows);
+        input.set_ready(true);
+        input.enable(MouseMode::Local, false).unwrap();
+        input.confirm_neutral(input.activation_generation());
+        let mut held = HashMap::new();
+        let key = KeyCode::SuperRight;
+        forward_key(&mut held, &input, key, ElementState::Pressed, true, true);
+        forward_key(&mut held, &input, key, ElementState::Pressed, true, false);
+        forward_key(
+            &mut held,
+            &input,
+            KeyCode::KeyP,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(held.len(), 1);
+        forward_key(&mut held, &input, key, ElementState::Released, false, false);
+        assert!(held.is_empty());
+        for (down, repeat) in [(true, false), (true, true), (false, false)] {
+            let InputWork::Event(event) =
+                tokio::time::timeout(Duration::from_secs(1), input.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a key event");
+            };
+            let InputEvent::Key {
+                key,
+                down: actual_down,
+            } = event.event
+            else {
+                panic!("expected keyboard input");
+            };
+            assert_eq!(actual_down, down);
+            assert_eq!(
+                key,
+                KeyInput::Usage {
+                    usage: 0x0007_00e4,
+                    repeat
+                }
+            );
+            input.complete(&event, Ok(()));
+        }
+    }
+
+    #[test]
+    fn selected_track_reports_decode_and_render_fps_to_the_host() {
+        use crate::features::stream_control::wire::{self, SessionBody};
+        use crate::protocol::peer::{self, FrameType, flags};
+
+        let monitor = PerformanceMonitor::new("test");
+        let track = monitor.for_video_track(2);
+        monitor.set_active_video_track(2);
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let (sc, _messages, _echo) = StreamControlHandle::new(profile, monitor.clone());
+        sc.set_viewing_enabled(true);
+        let hello =
+            farwing_protocol::peer::Hello::new(env!("CARGO_PKG_VERSION"), Default::default());
+        sc.handle_protocol_message(&peer::framed(FrameType::Hello, flags::RESPONSE, 1, &hello))
+            .unwrap();
+
+        let now = Instant::now();
+        track.record_received_frame(Duration::ZERO, 90_000, now, true, None, Duration::ZERO);
+        record_frame_timing(
+            &track,
+            now,
+            (1280, 720),
+            true,
+            Duration::from_millis(4),
+            FrameSenderTiming::default(),
+        );
+        // PerformanceMonitor samples rates over a one-second window.
+        std::thread::sleep(Duration::from_millis(1010));
+        let bytes = sc
+            .receiver_stats_frame()
+            .expect("selected track has a receive rate");
+        let Some(SessionBody::ReceiverStats(stats)) = wire::decode(&bytes).unwrap().unwrap().body
+        else {
+            panic!("expected ReceiverStats");
+        };
+        assert!(stats.decode_fps > 0.0 && stats.render_fps > 0.0);
+        assert_eq!(stats.decode_fps, stats.receive_fps);
+        assert_eq!(stats.render_fps, stats.receive_fps);
+        assert_eq!(stats.decode_delay_ms, 4.0);
+        assert_eq!(monitor.snapshot().decoded_resolution, Some((1280, 720)));
+    }
+
+    #[test]
+    fn reconnect_only_after_connection_and_within_retry_budget() {
+        assert!(!should_auto_reconnect(false, None, 0));
+        assert!(!should_auto_reconnect(false, Some("SESSION_SWITCH"), 1));
+        for error in [
+            None,
+            Some("SESSION_SWITCH"),
+            Some("ICE connection failed"),
+            Some(""),
+        ] {
+            for attempt in 0..5 {
+                assert!(should_auto_reconnect(true, error, attempt));
+            }
+            assert!(!should_auto_reconnect(true, error, 5));
+            assert!(!should_auto_reconnect(true, error, u32::MAX));
+        }
+        for error in [
+            "主机拒绝了连接",
+            "密码错误",
+            "请输入访问码",
+            "Permission DENIED",
+            "401 Unauthorized",
+            "Rejected by host",
+            "403 Forbidden",
+            "The remote device declined the connection",
+            "authentication failed",
+        ] {
+            assert!(!should_auto_reconnect(true, Some(error), 0), "{error}");
+        }
+    }
+
+    #[test]
+    fn remote_cursor_uses_windows_system_ids_and_safe_fallbacks() {
+        for (id, expected) in [
+            (32512, CursorIcon::Default),
+            (32513, CursorIcon::Text),
+            (32514, CursorIcon::Wait),
+            (32515, CursorIcon::Crosshair),
+            (32642, CursorIcon::NwseResize),
+            (32643, CursorIcon::NeswResize),
+            (32644, CursorIcon::EwResize),
+            (32645, CursorIcon::NsResize),
+            (32646, CursorIcon::Move),
+            (32648, CursorIcon::NotAllowed),
+            (32649, CursorIcon::Pointer),
+            (32650, CursorIcon::Progress),
+            (32651, CursorIcon::Help),
+            (-1, CursorIcon::Default),
+            (0, CursorIcon::Default),
+        ] {
+            assert_eq!(map_remote_cursor_icon(id), expected, "IDC {id}");
+        }
+    }
+
+    #[test]
+    fn audio_diagnostics_distinguish_startup_missing_stream_and_playback() {
+        use crate::media::audio::AudioSnapshot;
+        use viewer_panels::audio_diagnostic_status;
+        let mut audio = AudioSnapshot::default();
+        assert_eq!(audio_diagnostic_status(&audio, false), "等待远端音频流…");
+        assert_eq!(
+            audio_diagnostic_status(&audio, true),
+            "未收到远端音频流（远端无播放声卡或未开启音频输出）"
+        );
+        audio.receiving = true;
+        audio.device = "MacBook Pro".into();
+        for streaming in [false, true] {
+            assert_eq!(
+                audio_diagnostic_status(&audio, streaming),
+                "正在播放 · MacBook Pro"
+            );
+        }
+    }
+
+    #[test]
+    fn local_text_drawers_block_keyboard_forwarding() {
+        assert!(ViewerDrawer::Unlock.accepts_text());
+        assert!(ViewerDrawer::Display.accepts_text());
+        assert!(!ViewerDrawer::Audio.accepts_text());
+        assert!(!ViewerDrawer::None.accepts_text());
+    }
+
+    #[test]
+    fn video_and_metal_coordinates_clear_the_full_drawer_inset() {
+        use crate::platform::macos::metal_view::compute_video_rect;
+        for (w, h, inset) in [(2560, 1520, 552.0), (900, 1440, 340.0), (1280, 720, 216.0)] {
+            let (norm, ndc) = compute_video_rect(w, h, 1920, 1080, inset);
+            let width = w as f32;
+            let height = h as f32;
+            assert!(norm[1] * height >= inset - 0.001);
+            assert!(ndc[3] <= 1.0 - 2.0 * inset / height + 1e-6);
+            let video_width = (norm[2] - norm[0]) * width;
+            let video_height = (norm[3] - norm[1]) * height;
+            assert!((video_width / video_height - 16.0 / 9.0).abs() < 1e-5);
+            assert!(((norm[1] + norm[3]) * height - height - inset).abs() < 0.001);
+        }
+    }
 
     #[test]
     fn macos_controller_and_host_negotiate_videotoolbox_h265_and_h264() {

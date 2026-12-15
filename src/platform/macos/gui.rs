@@ -325,6 +325,8 @@ impl MacGuiApp {
             if win.fullscreen().is_some() {
                 win.set_fullscreen(None);
             }
+            win.set_cursor(winit::window::CursorIcon::Default);
+            win.set_cursor_visible(true);
             win.set_title("Farwing");
             win.request_redraw();
         }
@@ -1787,7 +1789,7 @@ impl MacGuiApp {
         presenter.free_textures(&full_output.textures_delta.free);
 
         if let Some(viewer) = self.viewer.as_mut() {
-            viewer.set_video_norm_rect(norm_rect);
+            viewer.set_video_norm_rect(&win, norm_rect);
         }
 
         self.presenter = Some(presenter);
@@ -1878,7 +1880,13 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
             (self.window.as_ref(), self.egui_state.as_mut())
         {
             let resp = egui_state.on_window_event(win, &event);
-            if resp.repaint {
+            // egui-winit also marks RedrawRequested itself as needing repaint.
+            if resp.repaint
+                && !matches!(event, WindowEvent::RedrawRequested)
+                && !self.viewer.as_ref().is_some_and(|viewer| {
+                    viewer.skip_pointer_repaint(&event, resp.consumed)
+                })
+            {
                 win.request_redraw();
             }
             resp.consumed
@@ -1935,16 +1943,17 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(viewer) = self.viewer.as_mut() {
+            let refresh = viewer.refresh_interval();
             if viewer.is_cancelled() {
                 self.stop_viewer_and_return();
-            } else if viewer.poll_new_frame() || self.last_refresh.elapsed() >= Duration::from_millis(250) {
+            } else if viewer.poll_new_frame() || self.last_refresh.elapsed() >= refresh {
                 self.last_refresh = Instant::now();
                 if let Some(win) = &self.window {
                     win.request_redraw();
                 }
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
+                Instant::now() + refresh,
             ));
         } else {
             if self.last_refresh.elapsed() >= Duration::from_millis(500) {
