@@ -1,7 +1,9 @@
 //! macOS active display enumeration via CoreGraphics.
 use crate::media::capture::Screen;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -38,11 +40,99 @@ unsafe extern "C" {
     fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
     fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+    fn CGDisplayModeRetain(mode: *const c_void) -> *mut c_void;
     fn CGDisplayModeRelease(mode: *const c_void);
     fn CGDisplayIsBuiltin(display: u32) -> u32;
     fn CGDisplayVendorNumber(display: u32) -> u32;
     fn CGDisplayModelNumber(display: u32) -> u32;
     fn CGDisplaySerialNumber(display: u32) -> u32;
+}
+
+unsafe extern "C" {
+    fn fw_macos_display_modes(
+        display: u32,
+        context: *mut c_void,
+        visit: unsafe extern "C" fn(*mut c_void, *const c_void),
+    );
+    fn fw_macos_display_apply(display: u32, mode: *const c_void) -> i32;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ModeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    pub scale: u32,
+}
+
+pub(crate) struct DisplayMode(NonNull<c_void>);
+// Immutable CGDisplayModeRefs can be retained and released on different threads.
+unsafe impl Send for DisplayMode {}
+
+impl DisplayMode {
+    unsafe fn retain(raw: *const c_void) -> Self {
+        let retained = unsafe { CGDisplayModeRetain(raw) };
+        Self(NonNull::new(retained).expect("retaining a valid display mode"))
+    }
+
+    pub(crate) fn retained(&self) -> Self {
+        unsafe { Self::retain(self.0.as_ptr()) }
+    }
+
+    pub(crate) fn current(display: u32) -> Result<Self> {
+        let raw = unsafe { CGDisplayCopyDisplayMode(display) };
+        Ok(Self(
+            NonNull::new(raw.cast_mut()).context("missing current display mode")?,
+        ))
+    }
+
+    pub(crate) fn info(&self) -> ModeInfo {
+        let mode = self.0.as_ptr();
+        let width = unsafe { CGDisplayModeGetPixelWidth(mode) } as u32;
+        let logical = unsafe { CGDisplayModeGetWidth(mode) } as u32;
+        let hz = unsafe { CGDisplayModeGetRefreshRate(mode) };
+        ModeInfo {
+            width,
+            height: unsafe { CGDisplayModeGetPixelHeight(mode) } as u32,
+            hz: if hz.is_finite() && hz >= 1.0 {
+                hz.round() as u32
+            } else {
+                60
+            },
+            scale: if logical > 0 && width > logical {
+                200
+            } else {
+                100
+            },
+        }
+    }
+
+    pub(crate) fn apply(&self, display: u32) -> Result<()> {
+        let status = unsafe { fw_macos_display_apply(display, self.0.as_ptr()) };
+        ensure!(
+            status == 0,
+            "display {display} mode change failed (status={status})"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for DisplayMode {
+    fn drop(&mut self) {
+        unsafe { CGDisplayModeRelease(self.0.as_ptr()) };
+    }
+}
+
+pub(crate) fn modes(display: u32) -> BTreeMap<ModeInfo, DisplayMode> {
+    unsafe extern "C" fn visit(ctx: *mut c_void, raw: *const c_void) {
+        // The array owns raw only during this synchronous visit.
+        let modes = unsafe { &mut *ctx.cast::<BTreeMap<ModeInfo, DisplayMode>>() };
+        let mode = unsafe { DisplayMode::retain(raw) };
+        modes.entry(mode.info()).or_insert(mode);
+    }
+    let mut modes = BTreeMap::new();
+    unsafe { fw_macos_display_modes(display, std::ptr::from_mut(&mut modes).cast(), visit) };
+    modes
 }
 
 /// Enumerate all active macOS displays as Farwing [`Screen`] descriptors.
@@ -58,44 +148,17 @@ pub(crate) fn active_screens() -> Result<Vec<Screen>> {
     for (idx, &cg_id) in ids[..count as usize].iter().enumerate() {
         // SAFETY: cg_id is an active CGDirectDisplayID returned above.
         let bounds = unsafe { CGDisplayBounds(cg_id) };
-        let mode = unsafe { CGDisplayCopyDisplayMode(cg_id) };
-        let (pixel_w, pixel_h, logical_w, refresh) = if !mode.is_null() {
-            let pw = unsafe { CGDisplayModeGetPixelWidth(mode) } as u32;
-            let ph = unsafe { CGDisplayModeGetPixelHeight(mode) } as u32;
-            let lw = unsafe { CGDisplayModeGetWidth(mode) } as u32;
-            let hz = unsafe { CGDisplayModeGetRefreshRate(mode) };
-            unsafe { CGDisplayModeRelease(mode) };
-            (pw, ph, lw, hz)
-        } else {
-            (
-                bounds.size.width.round().max(1.0) as u32,
-                bounds.size.height.round().max(1.0) as u32,
-                bounds.size.width.round().max(1.0) as u32,
-                60.0,
-            )
-        };
-
-        let width = pixel_w.max(1);
-        let height = pixel_h.max(1);
-        let scale_pct = if logical_w > 0 {
-            let ratio = f64::from(width) / f64::from(logical_w);
-            if ratio.is_finite() && (0.5..=10.0).contains(&ratio) {
-                Some((ratio * 100.0).round() as u32)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let fps = if refresh.is_finite() && refresh >= 1.0 && refresh <= 240.0 {
-            refresh.round() as u32
-        } else {
-            60
-        };
+        let mode = DisplayMode::current(cg_id)
+            .map(|mode| mode.info())
+            .unwrap_or(ModeInfo {
+                width: bounds.size.width.round().max(1.0) as u32,
+                height: bounds.size.height.round().max(1.0) as u32,
+                hz: 60,
+                scale: 100,
+            });
         let builtin = unsafe { CGDisplayIsBuiltin(cg_id) != 0 };
         let vendor = unsafe { CGDisplayVendorNumber(cg_id) };
         let model = unsafe { CGDisplayModelNumber(cg_id) };
-        let serial = unsafe { CGDisplaySerialNumber(cg_id) };
         let display_name = if builtin {
             "Built-in Display".to_owned()
         } else {
@@ -106,17 +169,17 @@ pub(crate) fn active_screens() -> Result<Vec<Screen>> {
             id: idx as i32,
             device_name: format!("cg:{cg_id}"),
             display_name,
-            width,
-            height,
+            width: mode.width.max(1),
+            height: mode.height.max(1),
             left: bounds.origin.x.round() as i32,
             top: bounds.origin.y.round() as i32,
             primary: cg_id == main_id,
-            fps,
-            dpi_scale: scale_pct,
-            hdr: false,
+            fps: mode.hz,
+            dpi_scale: Some(mode.scale),
+            hdr: super::display_hdr::is_hdr(cg_id),
             adapter: 1,
             render_adapter: None,
-            identity: Some(format!("cg:{cg_id}:{vendor:04x}:{model:04x}:{serial:08x}")),
+            identity: Some(identity(cg_id)),
         });
     }
     Ok(screens)
@@ -125,6 +188,13 @@ pub(crate) fn active_screens() -> Result<Vec<Screen>> {
 /// Extract the `CGDirectDisplayID` from a macOS [`Screen::device_name`] (`"cg:<id>"`).
 pub(crate) fn cg_display_id(screen: &Screen) -> Option<u32> {
     screen.device_name.strip_prefix("cg:")?.parse().ok()
+}
+
+pub(crate) fn identity(id: u32) -> String {
+    let vendor = unsafe { CGDisplayVendorNumber(id) };
+    let model = unsafe { CGDisplayModelNumber(id) };
+    let serial = unsafe { CGDisplaySerialNumber(id) };
+    format!("cg:{id}:{vendor:04x}:{model:04x}:{serial:08x}")
 }
 
 pub fn detect_local_display() -> Result<crate::media::LocalDisplayInfo> {
@@ -214,10 +284,21 @@ pub(crate) mod topology {
                 .screens
                 .iter()
                 .map(|s| {
+                    let available = super::cg_display_id(s)
+                        .map(super::modes)
+                        .unwrap_or_default();
+                    let mut sizes = vec![(s.width, s.height, s.fps)];
+                    sizes.extend(available.keys().map(|m| (m.width, m.height, m.hz)));
+                    sizes.sort_unstable();
+                    sizes.dedup();
+                    let mut supported: Vec<_> = available.keys().map(|m| m.scale).collect();
+                    supported.extend(s.dpi_scale);
+                    supported.sort_unstable();
+                    supported.dedup();
                     let dpi = s.dpi_scale.map(|current| Dpi {
                         current,
                         recommended: current,
-                        supported: vec![current],
+                        supported,
                     });
                     Target {
                         identity: s.identity.clone().unwrap_or_else(|| s.device_name.clone()),
@@ -227,14 +308,13 @@ pub(crate) mod topology {
                         active: true,
                         available: true,
                         virtual_provider: None,
-                        modes: vec![Mode {
-                            width: s.width,
-                            height: s.height,
-                            hz: s.fps,
-                        }],
+                        modes: sizes
+                            .into_iter()
+                            .map(|(width, height, hz)| Mode { width, height, hz })
+                            .collect(),
                         preferred_mode: Some((s.width, s.height)),
                         dpi,
-                        hdr_supported: false,
+                        hdr_supported: s.hdr,
                     }
                 })
                 .collect())

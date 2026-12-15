@@ -467,11 +467,17 @@ pub async fn host(
         });
     }
 
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    // The CLI and LaunchAgent run this future on the main thread via block_on.
+    // Service Cocoa's queue here since these hosts have no GUI event loop.
+    unsafe extern "C" {
+        fn fw_macos_host_pump() -> bool;
+    }
     loop {
+        let drawing = unsafe { fw_macos_host_pump() };
+        let delay = Duration::from_millis(if drawing { 16 } else { 200 });
         tokio::select! {
             _ = stop.cancelled() => break,
-            _ = tick.tick() => {
+            _ = tokio::time::sleep(delay) => {
                 while let Ok(ev) = presence.events.try_recv() {
                     match ev {
                         PresenceEvent::State(PresenceState::Online) => println!("[presence] 已连接服务器在线"),
@@ -492,6 +498,7 @@ pub async fn host(
 
     println!("正在停止 Farwing macOS Host…");
     presence.close().await;
+    unsafe { fw_macos_host_pump() };
     Ok(())
 }
 

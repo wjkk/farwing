@@ -19,11 +19,13 @@ unsafe extern "C" {
         fps: u32,
         show_cursor: bool,
         capture_audio: bool,
+        format: CaptureFormat,
         video_cb: VideoCb,
         audio_cb: Option<AudioCb>,
         user_ctx: *mut c_void,
     ) -> *mut c_void;
     fn fw_sc_capture_stop_and_destroy(handle: *mut c_void);
+    fn fw_sc_capture_failed(handle: *mut c_void) -> bool;
     fn fw_cv_pixel_buffer_retain(cv_pixel_buffer: *mut c_void) -> *mut c_void;
     fn fw_cv_pixel_buffer_release(cv_pixel_buffer: *mut c_void);
     fn fw_macos_session_locked() -> i32;
@@ -126,6 +128,15 @@ unsafe extern "C" fn on_audio_samples(
     }
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureFormat {
+    Nv12 = 0,
+    P010 = 1,
+    Bgra = 2,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct CaptureConfig {
     pub display_id: u32,
     pub width: u32,
@@ -133,6 +144,7 @@ pub(crate) struct CaptureConfig {
     pub fps: u32,
     pub show_cursor: bool,
     pub capture_audio: bool,
+    format: CaptureFormat,
 }
 
 pub(crate) struct ScreenCapture {
@@ -177,6 +189,7 @@ impl ScreenCapture {
                 config.fps,
                 config.show_cursor,
                 want_audio,
+                config.format,
                 on_video_frame,
                 want_audio.then_some(on_audio_samples as AudioCb),
                 ctx_ptr,
@@ -262,6 +275,7 @@ pub(crate) struct Desktop {
     display_id: u32,
     cursor_shown: bool,
     capture_size: (u32, u32),
+    format: CaptureFormat,
     stream: Option<ScreenCapture>,
     last_refresh: Instant,
 }
@@ -284,6 +298,7 @@ impl Desktop {
                 fps: current.fps.clamp(30, 120),
                 show_cursor: true,
                 capture_audio: true,
+                format: CaptureFormat::Nv12,
             })?)
         } else {
             None
@@ -296,13 +311,14 @@ impl Desktop {
             display_id,
             cursor_shown: true,
             capture_size: cap_size,
+            format: CaptureFormat::Nv12,
             stream,
             last_refresh: Instant::now(),
         })
     }
 
     pub(crate) fn hdr_available(&self) -> bool {
-        false
+        self.format != CaptureFormat::Bgra && super::display_hdr::is_hdr(self.display_id)
     }
 
     pub(crate) fn backend_name(&self) -> &'static str {
@@ -314,7 +330,7 @@ impl Desktop {
         timeout_ms: u32,
         _tier: crate::media::geometry::Tier,
         cursor: bool,
-        _hdr: bool,
+        hdr: bool,
         maximum: (u32, u32),
     ) -> Result<Option<Frame>> {
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
@@ -324,34 +340,64 @@ impl Desktop {
                 .into_iter()
                 .find(|s| super::display::cg_display_id(s) == Some(self.display_id))
                 .ok_or(SourceGone)?;
-            if current.width != self.screen.width || current.height != self.screen.height {
-                self.screen = current;
+            if current.width != self.screen.width
+                || current.height != self.screen.height
+                || current.hdr != self.screen.hdr
+            {
                 self.stream = None;
+                self.format = CaptureFormat::Nv12;
                 self.generation = self.generation.wrapping_add(1);
-            } else {
-                self.screen = current;
             }
+            self.screen = current;
         }
 
         let target_size = (
             self.screen.width.min(maximum.0.max(2)),
             self.screen.height.min(maximum.1.max(2)),
         );
-        if self.stream.is_none() || self.cursor_shown != cursor || self.capture_size != target_size {
+        if let Some(stream) = &self.stream
+            && unsafe { fw_sc_capture_failed(stream.raw.as_ptr()) }
+        {
+            self.stream = None;
+            if self.format == CaptureFormat::P010 {
+                self.format = CaptureFormat::Bgra;
+            }
+        }
+        let format = if self.format == CaptureFormat::Bgra {
+            CaptureFormat::Bgra
+        } else if hdr && self.hdr_available() {
+            CaptureFormat::P010
+        } else {
+            CaptureFormat::Nv12
+        };
+        if self.stream.is_none()
+            || self.cursor_shown != cursor
+            || self.capture_size != target_size
+            || self.format != format
+        {
             if !super::tcc::preflight().screen_recording {
                 self.available = false;
                 std::thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(50))));
                 return Ok(None);
             }
             self.stream = None;
-            let started = ScreenCapture::start_with_loopback(CaptureConfig {
+            let mut config = CaptureConfig {
                 display_id: self.display_id,
                 width: target_size.0,
                 height: target_size.1,
                 fps: self.screen.fps.clamp(30, 120),
                 show_cursor: cursor,
                 capture_audio: true,
-            })?;
+                format,
+            };
+            let started = match ScreenCapture::start_with_loopback(config) {
+                Err(_) if format == CaptureFormat::P010 => {
+                    config.format = CaptureFormat::Bgra;
+                    ScreenCapture::start_with_loopback(config)?
+                }
+                result => result?,
+            };
+            self.format = config.format;
             self.stream = Some(started);
             self.cursor_shown = cursor;
             self.capture_size = target_size;

@@ -1,7 +1,10 @@
 //! Session-owned Draw execution. Network callbacks never paint or query Windows.
 #[cfg(windows)]
 pub(crate) mod agent;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "annotation/agent_macos.rs"]
+pub(crate) mod agent;
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) mod agent {
     use super::{Context, Outcome, Refusal};
     use crate::protocol::annotation::Op;

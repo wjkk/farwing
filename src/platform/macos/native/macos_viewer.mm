@@ -12,7 +12,6 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -422,6 +421,159 @@ struct FwMetalView {
 
 } // namespace
 
+// ---- Click-through host annotations ----
+extern "C" bool fw_macos_host_pump() {
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return false;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
+        [NSApp updateWindows];
+        for (NSWindow* window in NSApp.windows) {
+            if (window.visible) return true;
+        }
+        return false;
+    }
+}
+
+struct FwLine { uint32_t color; float width; size_t count; };
+struct FwPoint { float x, y; };
+
+@interface FwInkScene : NSObject
+@property(nonatomic) uint32_t board;
+@property(nonatomic, strong) NSData* lines;
+@property(nonatomic, strong) NSData* points;
+@end
+@implementation FwInkScene
+@end
+
+static NSColor* inkColor(uint32_t argb) {
+    return [NSColor colorWithSRGBRed:((argb >> 16) & 255) / 255.0
+                               green:((argb >> 8) & 255) / 255.0
+                                blue:(argb & 255) / 255.0 alpha:(argb >> 24) / 255.0];
+}
+
+@interface FwInkView : NSView
+@property(nonatomic, strong) FwInkScene* scene;
+@end
+
+@implementation FwInkView
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)rect {
+    NSRectFillUsingOperation(rect, NSCompositingOperationClear);
+    if (self.scene.board) {
+        [inkColor(self.scene.board) setFill];
+        NSRectFill(rect);
+    }
+    const auto* lines = static_cast<const FwLine*>(self.scene.lines.bytes);
+    const auto* points = static_cast<const FwPoint*>(self.scene.points.bytes);
+    const size_t total_points = self.scene.points.length / sizeof(FwPoint);
+    size_t offset = 0;
+    const auto size = self.bounds.size;
+    auto position = [size](FwPoint p) { return NSMakePoint(p.x * size.width, p.y * size.height); };
+    for (size_t i = 0; i < self.scene.lines.length / sizeof(FwLine); ++i) {
+        const auto& line = lines[i];
+        if (line.count == 0) continue;
+        if (line.count > total_points - offset) break;
+        const FwPoint* stroke_points = points + offset;
+        [inkColor(line.color) set];
+        NSPoint start = position(stroke_points[0]);
+        if (line.count == 1) {
+            NSRect dot = NSMakeRect(start.x - line.width / 2, start.y - line.width / 2, line.width, line.width);
+            [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
+        } else {
+            NSBezierPath* path = [NSBezierPath bezierPath];
+            path.lineWidth = line.width;
+            path.lineCapStyle = NSLineCapStyleRound;
+            path.lineJoinStyle = NSLineJoinStyleRound;
+            [path moveToPoint:start];
+            for (size_t j = 1; j < line.count; ++j) [path lineToPoint:position(stroke_points[j])];
+            [path stroke];
+        }
+        offset += line.count;
+    }
+}
+@end
+
+@interface FwOverlay : NSObject
+@property(nonatomic, strong) NSWindow* window;
+@property(nonatomic, strong) FwInkScene* pending;
+@end
+@implementation FwOverlay
+@end
+
+extern "C" void* fw_macos_overlay_create() {
+    return (__bridge_retained void*)[FwOverlay new];
+}
+
+extern "C" void fw_macos_overlay_update(void* handle, uint32_t display, uint32_t board,
+                                       const FwLine* lines, size_t count,
+                                       const FwPoint* points, size_t point_count) {
+    @autoreleasepool {
+        FwOverlay* overlay = (__bridge FwOverlay*)handle;
+        FwInkScene* scene = [FwInkScene new];
+        scene.board = board;
+        scene.lines = [NSData dataWithBytes:lines length:count * sizeof(FwLine)];
+        scene.points = [NSData dataWithBytes:points length:point_count * sizeof(FwPoint)];
+        // Coalesce queued snapshots while the main thread is busy.
+        @synchronized (overlay) {
+            BOOL queued = overlay.pending != nil;
+            overlay.pending = scene;
+            if (queued) return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FwInkScene* latest;
+            @synchronized (overlay) {
+                latest = overlay.pending;
+                overlay.pending = nil;
+            }
+            if (!latest) return;
+            NSScreen* target = nil;
+            for (NSScreen* screen in NSScreen.screens) {
+                if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == display) {
+                    target = screen;
+                    break;
+                }
+            }
+            if (!target) {
+                [overlay.window orderOut:nil];
+                return;
+            }
+            if (!overlay.window) {
+                if (!NSApp) {
+                    [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                }
+                NSWindow* window = [[NSWindow alloc] initWithContentRect:target.frame
+                    styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+                window.releasedWhenClosed = NO;
+                window.backgroundColor = NSColor.clearColor;
+                window.opaque = NO;
+                window.hasShadow = NO;
+                window.ignoresMouseEvents = YES;
+                window.level = NSScreenSaverWindowLevel;
+                window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                    NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+                window.contentView = [[FwInkView alloc] initWithFrame:NSMakeRect(0, 0,
+                    target.frame.size.width, target.frame.size.height)];
+                overlay.window = window;
+            }
+            [overlay.window setFrame:target.frame display:NO];
+            FwInkView* view = (FwInkView*)overlay.window.contentView;
+            view.scene = latest;
+            view.needsDisplay = YES;
+            [overlay.window orderFrontRegardless];
+            [overlay.window displayIfNeeded];
+        });
+    }
+}
+
+extern "C" void fw_macos_overlay_destroy(void* handle) {
+    FwOverlay* overlay = (__bridge_transfer FwOverlay*)handle;
+    @synchronized (overlay) { overlay.pending = nil; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [overlay.window close];
+        overlay.window = nil;
+    });
+}
+
 struct FwEguiVertexC {
     float x;
     float y;
@@ -445,25 +597,7 @@ struct FwEguiMeshC {
     size_t index_count;
 };
 
-// Negotiation also runs on background threads. Keep AppKit access on the UI thread.
-static std::atomic<bool> anyEDR{false};
-
-static void updateEDRDisplays() {
-    bool supported = false;
-    for (NSScreen* screen in NSScreen.screens) {
-        if (screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0) {
-            supported = true;
-            break;
-        }
-    }
-    anyEDR.store(supported);
-}
-
 extern "C" {
-
-bool fw_macos_any_edr() {
-    return anyEDR.load();
-}
 
 // ---- VideoToolbox decoder FFI ----
 
@@ -737,15 +871,6 @@ void* fw_metal_view_create(void* ns_view_ptr, uint32_t width_px, uint32_t height
         };
         if (!build(sdr, MTLPixelFormatBGRA8Unorm, @"egui_fs") ||
             !build(edr, MTLPixelFormatRGBA16Float, @"egui_edr_fs")) return nullptr;
-
-        static dispatch_once_t observeScreens;
-        dispatch_once(&observeScreens, ^{
-            updateEDRDisplays();
-            [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) {
-                    updateEDRDisplays();
-                }];
-        });
 
         MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
         sdesc.minFilter = MTLSamplerMinMagFilterLinear;

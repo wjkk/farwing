@@ -38,6 +38,10 @@
     <string>Farwing needs Accessibility permission to inject remote keyboard and mouse input when acting as a controlled host.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Farwing needs Microphone permission when you explicitly enable microphone forwarding.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Farwing uses your camera to stream video to remote viewers you authorize.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key>
+    <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Farwing uses the local network to discover and connect directly to Farwing devices on your LAN.</string>
 </dict>

@@ -6,8 +6,10 @@ use crate::features::stream_control::{
     wire::{DisplayKind, display_reason},
 };
 use crate::platform::display::topology::{SavedTopology, Target};
+use crate::platform::display::{self, DisplayMode, ModeInfo};
 use anyhow::{Context, Result, bail, ensure};
 use farwing_protocol::peer::error_code;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,11 +17,38 @@ pub(crate) fn transfer_preferences(_to_service: bool) -> Result<()> {
     Ok(())
 }
 
+enum Change {
+    Resolution(u32, u32),
+    Scale(u32),
+}
+
+impl Change {
+    fn matches(&self, mode: ModeInfo) -> bool {
+        match *self {
+            Self::Resolution(w, h) => (mode.width, mode.height) == (w, h),
+            Self::Scale(scale) => mode.scale == scale,
+        }
+    }
+
+    fn select(&self, current: ModeInfo, modes: impl Iterator<Item = ModeInfo>) -> Option<ModeInfo> {
+        modes.filter(|m| self.matches(*m)).min_by_key(|m| {
+            let distance = u64::from(m.width.abs_diff(current.width))
+                + u64::from(m.height.abs_diff(current.height));
+            (
+                m.scale != current.scale,
+                distance,
+                m.hz.abs_diff(current.hz),
+            )
+        })
+    }
+}
+
 pub(crate) struct Session {
     lease: Lease,
     closed: AtomicBool,
     users: AtomicUsize,
     prepared: Mutex<Option<capture::Screen>>,
+    originals: Mutex<BTreeMap<String, (u32, DisplayMode)>>,
 }
 
 impl Session {
@@ -39,6 +68,7 @@ impl Session {
             closed: AtomicBool::new(false),
             users: AtomicUsize::new(1),
             prepared: Mutex::new(None),
+            originals: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -63,6 +93,10 @@ impl Session {
     }
 
     pub(crate) fn initial_size(&self, screen: &capture::Screen) -> Option<(u32, u32)> {
+        if let Some((_, original)) = super::lock(&self.originals).get(screen.identity.as_ref()?) {
+            let mode = original.info();
+            return Some((mode.width, mode.height));
+        }
         Some((screen.width, screen.height))
     }
 
@@ -136,19 +170,77 @@ impl Session {
         width: u32,
         height: u32,
     ) -> Result<capture::Screen> {
-        let screens = capture::screens()?;
-        if let Some(current) = screens.into_iter().find(|s| {
-            s.identity.as_deref() == Some(target.identity.as_str())
-                || s.device_name == target.source
-        }) && (current.width, current.height) == (width, height)
-        {
-            return Ok(current);
-        }
-        bail!("changing physical display resolution is not supported on macOS yet")
+        self.change_mode(target, Change::Resolution(width, height))
     }
 
-    pub(crate) async fn set_dpi(&self, _target: Target, _dpi: u32) -> Result<()> {
-        bail!("changing display scaling is not supported on macOS yet")
+    pub(crate) async fn set_dpi(&self, target: Target, dpi: u32) -> Result<()> {
+        self.change_mode(target, Change::Scale(dpi)).map(drop)
+    }
+
+    fn change_mode(&self, target: Target, change: Change) -> Result<capture::Screen> {
+        // Serialize changes with final release, including the original snapshot.
+        let mut originals = super::lock(&self.originals);
+        ensure!(
+            self.is_open() && self.lease.requested(),
+            "display lease expired"
+        );
+        let find = || {
+            capture::screens()?
+                .into_iter()
+                .find(|s| s.identity.as_deref() == Some(&target.identity))
+                .context("display disconnected")
+        };
+        let screen = find()?;
+        let id = display::cg_display_id(&screen).context("invalid display ID")?;
+        let current = DisplayMode::current(id)?;
+        if change.matches(current.info()) {
+            return Ok(screen);
+        }
+        let modes = display::modes(id);
+        let selected = change
+            .select(current.info(), modes.keys().copied())
+            .ok_or_else(|| refuse(error_code::BAD_REQUEST, display_reason::UNSUPPORTED_MODE))?;
+        let first = !originals.contains_key(&target.identity);
+        if first {
+            originals.insert(target.identity.clone(), (id, current.retained()));
+        }
+        if let Err(error) = modes[&selected].apply(id) {
+            if first {
+                originals.remove(&target.identity);
+            }
+            return Err(error);
+        }
+        let updated = find()?;
+        let mut prepared = super::lock(&self.prepared);
+        if prepared
+            .as_ref()
+            .is_some_and(|s| s.identity == updated.identity)
+        {
+            *prepared = Some(updated.clone());
+        }
+        Ok(updated)
+    }
+
+    fn restore(&self) -> Result<()> {
+        let mut originals = super::lock(&self.originals);
+        let mut failures = Vec::new();
+        originals.retain(|identity, (id, mode)| {
+            if display::identity(*id) != *identity {
+                failures.push(format!("{identity} disconnected"));
+                return true;
+            }
+            if let Err(error) = mode.apply(*id) {
+                failures.push(error.to_string());
+                return true;
+            }
+            false
+        });
+        ensure!(
+            failures.is_empty(),
+            "could not restore displays: {}",
+            failures.join(", ")
+        );
+        Ok(())
     }
 
     pub(crate) fn attach(self: &Arc<Self>) -> Option<Arc<Self>> {
@@ -174,8 +266,13 @@ impl Session {
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
-        if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self
+            .users
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            == Ok(1)
+        {
             self.closed.store(true, Ordering::Release);
+            self.restore()?;
             super::lock(&self.prepared).take();
         }
         Ok(())
@@ -184,5 +281,77 @@ impl Session {
     pub(crate) async fn rollback_preparation(&self) -> Result<()> {
         super::lock(&self.prepared).take();
         Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Successful restores were removed by close; retry any that failed.
+        if let Err(error) = self.restore() {
+            tracing::warn!(%error, "macOS display restoration failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod macos {
+    use super::*;
+
+    const CURRENT: ModeInfo = ModeInfo {
+        width: 3840,
+        height: 2160,
+        hz: 60,
+        scale: 200,
+    };
+
+    #[test]
+    fn resolution_prefers_same_scale_then_refresh() {
+        let best = ModeInfo {
+            width: 2560,
+            height: 1440,
+            ..CURRENT
+        };
+        let modes = [
+            CURRENT,
+            ModeInfo { scale: 100, ..best },
+            ModeInfo { hz: 120, ..best },
+            best,
+        ];
+        assert_eq!(
+            Change::Resolution(2560, 1440).select(CURRENT, modes.into_iter()),
+            Some(best)
+        );
+        assert_eq!(
+            Change::Resolution(1920, 1080).select(CURRENT, modes.into_iter()),
+            None
+        );
+    }
+
+    #[test]
+    fn scale_prefers_same_pixel_size_then_nearest_available() {
+        let exact = ModeInfo {
+            scale: 100,
+            ..CURRENT
+        };
+        let near = ModeInfo {
+            width: 3200,
+            height: 1800,
+            ..exact
+        };
+        let small = ModeInfo {
+            width: 1920,
+            height: 1080,
+            ..exact
+        };
+        let modes = [CURRENT, small, near, exact];
+        assert_eq!(
+            Change::Scale(100).select(CURRENT, modes.into_iter()),
+            Some(exact)
+        );
+        assert_eq!(
+            Change::Scale(100).select(CURRENT, modes[..3].iter().copied()),
+            Some(near)
+        );
+        assert_eq!(Change::Scale(150).select(CURRENT, modes.into_iter()), None);
     }
 }

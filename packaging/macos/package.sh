@@ -151,7 +151,8 @@ if [[ "${SIGN_IDENTITY}" == "-" ]]; then
     echo "note: ad-hoc signed ('-'). For stable Keychain ACL & TCC grants across rebuilds,"
     echo "      set FARWING_CODESIGN_IDENTITY to a Developer ID or local code-signing cert."
 else
-    codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_STAGE}"
+    codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" \
+        --entitlements "${ROOT_DIR}/packaging/macos/Farwing.entitlements" "${APP_STAGE}"
 fi
 codesign --verify --deep --strict --verbose=2 "${APP_STAGE}"
 

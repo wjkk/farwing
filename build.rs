@@ -65,6 +65,8 @@ fn build_macos_native() {
         "QuartzCore",
         "VideoToolbox",
         "ScreenCaptureKit",
+        "SystemConfiguration",
+        "AVFoundation",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

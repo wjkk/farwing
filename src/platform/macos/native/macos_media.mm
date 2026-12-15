@@ -3,18 +3,22 @@
 
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <AVFoundation/AVFoundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <vector>
 
 namespace {
@@ -261,13 +265,37 @@ typedef void (*FwScAudioCallback)(
     size_t frame_count
 );
 
-@interface FwScDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface FwScDelegate : NSObject <SCStreamOutput, SCStreamDelegate> {
+    VTPixelTransferSessionRef _transfer;
+    CVPixelBufferPoolRef _pool;
+}
+@property (atomic) BOOL failed;
+- (BOOL)prepareP010:(size_t)width height:(size_t)height;
 @property (nonatomic, assign) FwScVideoCallback videoCb;
 @property (nonatomic, assign) FwScAudioCallback audioCb;
 @property (nonatomic, assign) void* userCtx;
 @end
 
 @implementation FwScDelegate
+
+- (BOOL)prepareP010:(size_t)width height:(size_t)height {
+    NSDictionary* attrs = @{
+        (NSString*)kCVPixelBufferWidthKey: @(width),
+        (NSString*)kCVPixelBufferHeightKey: @(height),
+        (NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+        (NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    return VTPixelTransferSessionCreate(nullptr, &_transfer) == noErr &&
+        CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attrs, &_pool) == kCVReturnSuccess;
+}
+
+- (void)dealloc {
+    if (_transfer) {
+        VTPixelTransferSessionInvalidate(_transfer);
+        CFRelease(_transfer);
+    }
+    if (_pool) CFRelease(_pool);
+}
 
 - (void)stream:(SCStream*)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
@@ -291,7 +319,22 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         int64_t pts_100ns = CMTIME_IS_VALID(pts) ? static_cast<int64_t>(CMTimeGetSeconds(pts) * 10'000'000.0) : 0;
         uint32_t w = static_cast<uint32_t>(CVPixelBufferGetWidth(img));
         uint32_t h = static_cast<uint32_t>(CVPixelBufferGetHeight(img));
-        CFRetain(img);
+        // ScreenCaptureKit supports xf44 for HDR. Downsample chroma at 10 bits
+        // into the P010 layout expected by the video pipeline.
+        if (_transfer) {
+            CVPixelBufferRef p010 = nullptr;
+            if (CVPixelBufferGetPixelFormatType(img) != kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+                CVPixelBufferPoolCreatePixelBuffer(nullptr, _pool, &p010) != kCVReturnSuccess ||
+                VTPixelTransferSessionTransferImage(_transfer, img, p010) != noErr) {
+                if (p010) CFRelease(p010);
+                self.failed = YES;
+                return;
+            }
+            CVBufferPropagateAttachments(img, p010);
+            img = p010;
+        } else {
+            CFRetain(img);
+        }
         self.videoCb(self.userCtx, (void*)img, pts_100ns, w, h);
     } else if (type == SCStreamOutputTypeAudio) {
         if (!self.audioCb) return;
@@ -355,10 +398,226 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
     (void)stream;
-    (void)error;
+    self.failed = YES;
 }
 
 @end
+
+// ---- AVFoundation camera capture ----
+// Keep only the newest frame. The delegate never calls back into Rust.
+@interface FwCamera : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate> {
+    CVPixelBufferRef _latest;
+    CMTime _timestamp;
+}
+@property(nonatomic, strong) AVCaptureSession* session;
+@property(nonatomic, strong) AVCaptureDevice* device;
+@property(nonatomic, strong) NSCondition* condition;
+- (CVPixelBufferRef)takeFrame:(uint32_t)timeout timestamp:(int64_t*)timestamp;
+@end
+
+@implementation FwCamera
+- (void)captureOutput:(AVCaptureOutput*)output didOutputSampleBuffer:(CMSampleBufferRef)sample
+       fromConnection:(AVCaptureConnection*)connection {
+    CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
+    if (!image) return;
+    [self.condition lock];
+    if (_latest) CFRelease(_latest);
+    _latest = CVPixelBufferRetain(image);
+    _timestamp = CMSampleBufferGetPresentationTimeStamp(sample);
+    [self.condition signal];
+    [self.condition unlock];
+}
+- (CVPixelBufferRef)takeFrame:(uint32_t)timeout timestamp:(int64_t*)timestamp {
+    [self.condition lock];
+    if (!_latest && timeout) {
+        [self.condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:timeout / 1000.0]];
+    }
+    auto image = _latest;
+    _latest = nullptr;
+    if (image) *timestamp = CMTimeConvertScale(_timestamp, 10000000, kCMTimeRoundingMethod_Default).value;
+    [self.condition unlock];
+    return image;
+}
+- (void)dealloc {
+    if (_latest) CFRelease(_latest);
+}
+@end
+
+static CMTime fastestFrame(AVCaptureDeviceFormat* format) {
+    CMTime duration = kCMTimeInvalid;
+    for (AVFrameRateRange* range in format.videoSupportedFrameRateRanges) {
+        CMTime candidate = range.minFrameDuration;
+        if (CMTIME_IS_NUMERIC(candidate) && candidate.value > 0 && candidate.timescale > 0 &&
+            candidate.value <= UINT32_MAX &&
+            (!CMTIME_IS_VALID(duration) || CMTimeCompare(candidate, duration) < 0)) {
+            duration = candidate;
+        }
+    }
+    return duration;
+}
+
+static bool cameraAuthorized() {
+    auto status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (status == AVAuthorizationStatusNotDetermined &&
+        [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSCameraUsageDescription"]) {
+        // Only opening a user-selected camera may initiate a permission prompt.
+        auto ready = dispatch_semaphore_create(0);
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL) {
+            dispatch_semaphore_signal(ready);
+        }];
+        if (![NSThread isMainThread]) {
+            dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+        }
+        status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    }
+    return status == AVAuthorizationStatusAuthorized;
+}
+
+extern "C" void fw_macos_camera_list(void* ctx, void (*visit)(void*, const char*, const char*,
+                                       uint32_t, uint32_t, uint32_t, uint32_t)) {
+    @autoreleasepool {
+        @try {
+            auto status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) return;
+            NSMutableArray* types = [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+            if (@available(macOS 14.0, *)) {
+                [types addObject:AVCaptureDeviceTypeExternal];
+                [types addObject:AVCaptureDeviceTypeContinuityCamera];
+            } else
+#endif
+            {
+                [types addObject:AVCaptureDeviceTypeExternalUnknown];
+            }
+            auto discovery = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified];
+            for (AVCaptureDevice* device in discovery.devices) {
+                if (!device.uniqueID.length || !device.connected) continue;
+                for (AVCaptureDeviceFormat* format in device.formats) {
+                    if (![format.mediaType isEqual:AVMediaTypeVideo]) continue;
+                    auto size = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
+                    auto duration = fastestFrame(format);
+                    if (!CMTIME_IS_VALID(duration) || size.width <= 0 || size.height <= 0) continue;
+                    visit(ctx, device.uniqueID.UTF8String, device.localizedName.UTF8String,
+                          size.width, size.height, duration.timescale, (uint32_t)duration.value);
+                }
+            }
+        } @catch (NSException*) { return; }
+    }
+}
+
+// These macOS APIs expose locked/continuous modes, not manual lens, ISO or gain values.
+extern "C" bool fw_macos_camera_control(const char* uid, uint32_t kind, bool write, bool* automatic) {
+    @autoreleasepool {
+        @try {
+            if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] != AVAuthorizationStatusAuthorized)
+                return false;
+            auto device = [AVCaptureDevice deviceWithUniqueID:[NSString stringWithUTF8String:uid]];
+            if (!device || (write && ![device lockForConfiguration:nil])) return false;
+            @try {
+                switch (kind) {
+                    case 0:
+                        if (![device isFocusModeSupported:AVCaptureFocusModeLocked] ||
+                            ![device isFocusModeSupported:AVCaptureFocusModeContinuousAutoFocus]) return false;
+                        if (write) device.focusMode = *automatic ? AVCaptureFocusModeContinuousAutoFocus : AVCaptureFocusModeLocked;
+                        *automatic = device.focusMode != AVCaptureFocusModeLocked;
+                        break;
+                    case 1:
+                        if (![device isExposureModeSupported:AVCaptureExposureModeLocked] ||
+                            ![device isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) return false;
+                        if (write) device.exposureMode = *automatic ? AVCaptureExposureModeContinuousAutoExposure : AVCaptureExposureModeLocked;
+                        *automatic = device.exposureMode != AVCaptureExposureModeLocked;
+                        break;
+                    case 2:
+                        if (![device isWhiteBalanceModeSupported:AVCaptureWhiteBalanceModeLocked] ||
+                            ![device isWhiteBalanceModeSupported:AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance]) return false;
+                        if (write) device.whiteBalanceMode = *automatic ? AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance : AVCaptureWhiteBalanceModeLocked;
+                        *automatic = device.whiteBalanceMode != AVCaptureWhiteBalanceModeLocked;
+                        break;
+                    default: return false;
+                }
+                return true;
+            } @finally {
+                if (write) [device unlockForConfiguration];
+            }
+        } @catch (NSException*) { return false; }
+    }
+}
+
+extern "C" void* fw_macos_camera_open(const char* uid, uint32_t width, uint32_t height,
+                                      int32_t numerator, uint32_t denominator, bool fullRange) {
+    @autoreleasepool {
+        @try {
+            if (!cameraAuthorized()) return nullptr;
+            auto device = [AVCaptureDevice deviceWithUniqueID:[NSString stringWithUTF8String:uid]];
+            if (!device || !device.connected) return nullptr;
+            CMTime duration = CMTimeMake(denominator, numerator);
+            AVCaptureDeviceFormat* selected = nil;
+            for (AVCaptureDeviceFormat* format in device.formats) {
+                if (![format.mediaType isEqual:AVMediaTypeVideo]) continue;
+                auto size = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
+                if (size.width == width && size.height == height && CMTimeCompare(fastestFrame(format), duration) == 0) {
+                    selected = format;
+                    break;
+                }
+            }
+            if (!selected) return nullptr;
+            auto input = [AVCaptureDeviceInput deviceInputWithDevice:device error:nil];
+            auto output = [AVCaptureVideoDataOutput new];
+            auto session = [AVCaptureSession new];
+            if (!input || ![session canAddInput:input]) return nullptr;
+            [session addInput:input];
+            if (![session canAddOutput:output]) return nullptr;
+            [session addOutput:output];
+            if (![device lockForConfiguration:nil]) return nullptr;
+            @try {
+                device.activeFormat = selected;
+                device.activeVideoMinFrameDuration = duration;
+                device.activeVideoMaxFrameDuration = duration;
+            } @finally {
+                [device unlockForConfiguration];
+            }
+            auto pixel = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                   : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            output.videoSettings = @{(NSString*)kCVPixelBufferPixelFormatTypeKey: @(pixel)};
+            output.alwaysDiscardsLateVideoFrames = YES;
+            auto camera = [FwCamera new];
+            camera.device = device;
+            camera.session = session;
+            camera.condition = [NSCondition new];
+            [output setSampleBufferDelegate:camera queue:dispatch_queue_create("com.farwing.camera", DISPATCH_QUEUE_SERIAL)];
+            [session startRunning];
+            if (!session.running) {
+                [output setSampleBufferDelegate:nil queue:nil];
+                return nullptr;
+            }
+            return (__bridge_retained void*)camera;
+        } @catch (NSException*) { return nullptr; }
+    }
+}
+
+extern "C" void* fw_macos_camera_next(void* handle, uint32_t timeout, uint32_t* width,
+                                      uint32_t* height, int64_t* timestamp, bool* available) {
+    @autoreleasepool {
+        FwCamera* camera = (__bridge FwCamera*)handle;
+        *available = camera.device.connected && camera.session.running;
+        if (!*available) return nullptr;
+        auto image = [camera takeFrame:timeout timestamp:timestamp];
+        if (!image) return nullptr;
+        *width = (uint32_t)CVPixelBufferGetWidth(image);
+        *height = (uint32_t)CVPixelBufferGetHeight(image);
+        return image;
+    }
+}
+
+extern "C" void fw_macos_camera_close(void* handle) {
+    @autoreleasepool {
+        FwCamera* camera = (__bridge_transfer FwCamera*)handle;
+        [camera.session stopRunning];
+        AVCaptureVideoDataOutput* output = (AVCaptureVideoDataOutput*)camera.session.outputs.firstObject;
+        [output setSampleBufferDelegate:nil queue:nil];
+    }
+}
 
 struct FwScCapture {
     SCStream* stream = nil;
@@ -367,6 +626,130 @@ struct FwScCapture {
 };
 
 extern "C" {
+
+// The Rust worker owns both callback contexts until the source is detached.
+int fw_macos_network_run(void* changes, void (*notify)(void*),
+                         void* sender, void (*ready)(void*, CFRunLoopRef), bool local_source) {
+    @autoreleasepool {
+        struct Callback { void* changes; void (*notify)(void*); } callback{changes, notify};
+        SCDynamicStoreContext context{0, &callback, nullptr, nullptr, nullptr};
+        auto store = local_source ? nullptr : SCDynamicStoreCreate(nullptr, CFSTR("Farwing network watcher"),
+            [](SCDynamicStoreRef, CFArrayRef, void* info) {
+                auto* cb = static_cast<Callback*>(info);
+                cb->notify(cb->changes);
+            }, &context);
+        if (!local_source && !store) return SCError();
+        NSArray* keys = @[@"State:/Network/Global/IPv4", @"State:/Network/Global/IPv6",
+                          @"State:/Network/Global/DNS"];
+        NSArray* patterns = @[@"State:/Network/Interface/.*/IPv4", @"State:/Network/Interface/.*/IPv6",
+                              @"State:/Network/Interface/.*/Link"];
+        CFRunLoopSourceRef source = nullptr;
+        if (local_source) {
+            // Exercise the same lifecycle in tests without access to configd.
+            CFRunLoopSourceContext local{};
+            local.perform = [](void*) {};
+            source = CFRunLoopSourceCreate(nullptr, 0, &local);
+        } else if (SCDynamicStoreSetNotificationKeys(store, (__bridge CFArrayRef)keys, (__bridge CFArrayRef)patterns)) {
+            source = SCDynamicStoreCreateRunLoopSource(nullptr, store, 0);
+        }
+        int status = source ? 0 : SCError();
+        if (source) {
+            auto loop = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(loop, source, kCFRunLoopDefaultMode);
+            CFRetain(loop);
+            ready(sender, loop);
+            CFRunLoopRun();
+            CFRunLoopRemoveSource(loop, source, kCFRunLoopDefaultMode);
+            CFRunLoopSourceInvalidate(source);
+            CFRelease(source);
+        }
+        if (store) CFRelease(store);
+        return status;
+    }
+}
+
+void fw_macos_network_stop(CFRunLoopRef loop) {
+    // A synchronous stop could arrive between ready() and CFRunLoopRun().
+    CFRunLoopPerformBlock(loop, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
+    CFRunLoopWakeUp(loop);
+    CFRelease(loop);
+}
+
+// ---- Physical displays ----
+
+// The capture thread checks this every frame. Only the main queue touches NSScreen.
+static std::mutex hdrMutex;
+static std::set<uint32_t> hdrDisplays;
+
+static void updateEDRDisplays() {
+    std::set<uint32_t> displays;
+    for (NSScreen* screen in NSScreen.screens) {
+        NSNumber* number = screen.deviceDescription[@"NSScreenNumber"];
+        if (number && screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0) {
+            displays.insert(number.unsignedIntValue);
+        }
+    }
+    std::lock_guard<std::mutex> lock(hdrMutex);
+    hdrDisplays.swap(displays);
+}
+
+bool fw_macos_display_is_hdr(uint32_t display_id) {
+    @autoreleasepool {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            auto initialize = ^{
+                updateEDRDisplays();
+                [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                    object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) {
+                        updateEDRDisplays();
+                    }];
+            };
+            if ([NSThread isMainThread]) {
+                initialize();
+            } else {
+                // Bound the initial query if the host's main loop has not started yet.
+                auto initial = dispatch_group_create();
+                dispatch_group_async(initial, dispatch_get_main_queue(), initialize);
+                dispatch_group_wait(initial, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC));
+            }
+        });
+        std::lock_guard<std::mutex> lock(hdrMutex);
+        return display_id ? hdrDisplays.count(display_id) != 0 : !hdrDisplays.empty();
+    }
+}
+
+bool fw_macos_any_edr() {
+    return fw_macos_display_is_hdr(0);
+}
+
+void fw_macos_display_modes(CGDirectDisplayID display, void* context,
+                            void (*visit)(void*, CGDisplayModeRef)) {
+    @autoreleasepool {
+        NSDictionary* options = @{(__bridge NSString*)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+        auto modes = CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)options);
+        if (!modes) return;
+        for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+            auto mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            if (CGDisplayModeIsUsableForDesktopGUI(mode) && CGDisplayModeGetWidth(mode) &&
+                CGDisplayModeGetPixelWidth(mode) && CGDisplayModeGetPixelHeight(mode)) {
+                visit(context, mode);
+            }
+        }
+        CFRelease(modes);
+    }
+}
+
+CGError fw_macos_display_apply(CGDirectDisplayID display, CGDisplayModeRef mode) {
+    CGDisplayConfigRef config = nullptr;
+    CGError status = CGBeginDisplayConfiguration(&config);
+    if (status != kCGErrorSuccess) return status;
+    status = CGConfigureDisplayWithDisplayMode(config, display, mode, nullptr);
+    if (status != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(config);
+        return status;
+    }
+    return CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
+}
 
 // ---- TCC permissions ----
 
@@ -589,6 +972,7 @@ void* fw_sc_capture_start(
     uint32_t fps,
     bool show_cursor,
     bool capture_audio,
+    uint32_t format,
     FwScVideoCallback video_cb,
     FwScAudioCallback audio_cb,
     void* user_ctx
@@ -614,19 +998,35 @@ void* fw_sc_capture_start(
                 break;
             }
         }
-        if (!target && shareable.displays.count > 0) {
-            target = shareable.displays.firstObject;
-        }
         if (!target) {
             return nullptr;
         }
 
         SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-        SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
-        cfg.width = width > 0 ? width : static_cast<size_t>(target.width);
-        cfg.height = height > 0 ? height : static_cast<size_t>(target.height);
+        FwScDelegate* delegate = [[FwScDelegate alloc] init];
+        const size_t resolved_w = width > 0 ? width : static_cast<size_t>(target.width);
+        const size_t resolved_h = height > 0 ? height : static_cast<size_t>(target.height);
+        SCStreamConfiguration* cfg;
+        if (format == 1) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 && defined(__arm64__)
+            if (@available(macOS 15.0, *)) {
+                cfg = [SCStreamConfiguration streamConfigurationWithPreset:SCStreamConfigurationPresetCaptureHDRStreamCanonicalDisplay];
+                cfg.captureDynamicRange = SCCaptureDynamicRangeHDRCanonicalDisplay;
+                cfg.pixelFormat = kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+                if (![delegate prepareP010:resolved_w height:resolved_h]) return nullptr;
+            } else {
+                return nullptr;
+            }
+#else
+            return nullptr;
+#endif
+        } else {
+            cfg = [[SCStreamConfiguration alloc] init];
+            cfg.pixelFormat = format == 2 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        }
+        cfg.width = resolved_w;
+        cfg.height = resolved_h;
         cfg.minimumFrameInterval = CMTimeMake(1, static_cast<int32_t>(std::clamp<uint32_t>(fps, 1, 144)));
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.showsCursor = show_cursor;
         cfg.queueDepth = 3;
         cfg.capturesAudio = capture_audio;
@@ -635,7 +1035,6 @@ void* fw_sc_capture_start(
             cfg.channelCount = 2;
         }
 
-        FwScDelegate* delegate = [[FwScDelegate alloc] init];
         delegate.videoCb = video_cb;
         delegate.audioCb = audio_cb;
         delegate.userCtx = user_ctx;
@@ -660,6 +1059,8 @@ void* fw_sc_capture_start(
             dispatch_semaphore_signal(start_sem);
         }];
         if (dispatch_semaphore_wait(start_sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0 || start_err) {
+            dispatch_sync(queue, ^{ delegate.videoCb = nullptr; delegate.audioCb = nullptr; });
+            [stream stopCaptureWithCompletionHandler:nil];
             return nullptr;
         }
 
@@ -671,11 +1072,20 @@ void* fw_sc_capture_start(
     }
 }
 
+bool fw_sc_capture_failed(void* handle) {
+    return static_cast<FwScCapture*>(handle)->delegate.failed;
+}
+
 void fw_sc_capture_stop_and_destroy(void* handle) {
     auto* cap = static_cast<FwScCapture*>(handle);
     if (!cap) return;
     @autoreleasepool {
         if (cap->stream) {
+            // Drain in-flight callbacks and detach Rust even if stop times out.
+            dispatch_sync(cap->queue, ^{
+                cap->delegate.videoCb = nullptr;
+                cap->delegate.audioCb = nullptr;
+            });
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             [cap->stream stopCaptureWithCompletionHandler:^(NSError* error) {
                 (void)error;

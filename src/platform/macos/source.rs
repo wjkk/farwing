@@ -1,7 +1,7 @@
 //! macOS `FrameSource` trait matching the host pipeline contract.
 use super::capture::{Desktop, Device, Frame, Source};
 use crate::platform::cursor_shape::Snapshot;
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 pub(crate) trait FrameSource {
     fn device(&self) -> &Device;
@@ -26,7 +26,7 @@ pub(crate) trait FrameSource {
 pub(crate) fn open(source: &Source) -> Result<Box<dyn FrameSource>> {
     match source {
         Source::Screen(screen) => Ok(Box::new(Desktop::open_selected(screen)?)),
-        Source::Camera(_) => bail!("camera sources are not supported on macOS yet"),
+        Source::Camera(spec) => Ok(Box::new(super::camera::Capture::open(spec)?)),
     }
 }
 
