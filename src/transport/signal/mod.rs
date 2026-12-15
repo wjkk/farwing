@@ -397,8 +397,8 @@ impl SignalSession {
         tracing::debug!(?profile, "starting session handshake");
         #[cfg(windows)]
         let decoders = detect_native_decoder_support(profile)?;
-        #[cfg(not(windows))]
-        let decoders: Vec<farwing_protocol::session::Decoder> = Vec::new();
+        #[cfg(target_os = "macos")]
+        let decoders = crate::platform::macos::decoder::detect_macos_decoder_support(profile);
         tracing::info!(?decoders, "offering native decoders");
         let mut start = build_session_start(
             &local.identity.device_id,

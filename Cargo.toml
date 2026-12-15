@@ -28,6 +28,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dunce = "1.0"
 egui = { version = "0.36.1", default-features = false, features = ["bytemuck"] }
+egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 flate2 = "1.1.10"
 futures-util = "0.3.34"
 goog_cc = { path = "vendor/goog_cc" }
@@ -96,8 +98,6 @@ libloading = "0.8.9"
 memmap2 = "0.9.11"
 farwing-nvenc-sys = { path = "vendor/nvenc-sys" }
 egui-directx11 = { path = "vendor/egui-directx11" }
-egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 windows = { version = "0.62.2", default-features = false, features = [
     "Foundation",
     "Graphics_Capture",

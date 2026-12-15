@@ -56,9 +56,9 @@ pub fn probe() -> Result<()> {
     }
     println!("  neteq_ok  : output_samples={}", stats.output_samples);
     let bgra = vec![0x80u8; 1280 * 720 * 4];
-    for codec in [
-        crate::media::encoding::Codec::H264,
-        crate::media::encoding::Codec::H265,
+    for (codec, dec_codec) in [
+        (crate::media::encoding::Codec::H264, crate::media::VideoCodec::H264),
+        (crate::media::encoding::Codec::H265, crate::media::VideoCodec::H265),
     ] {
         let started = std::time::Instant::now();
         match crate::platform::macos::encoder::VideoToolboxEncoder::new(
@@ -72,13 +72,19 @@ pub fn probe() -> Result<()> {
             Ok((hw_flag, Some(frame))) => {
                 let parsed =
                     crate::media::video_format::parse_stream_format(codec.media(), &frame.data);
+                let dec_ok = crate::platform::macos::decoder::VideoToolboxDecoder::new(dec_codec)
+                    .and_then(|mut dec| dec.decode_annex_b(&frame.data, 0))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|pb| (pb.width, pb.height) == (1280, 720));
                 println!(
-                    "  vt_{:<4}   : hw={} keyframe={} bytes={} parsed={} ({:.1} ms)",
+                    "  vt_{:<4}   : hw={} keyframe={} bytes={} parsed={} dec_720p={} ({:.1} ms)",
                     format!("{codec:?}").to_ascii_lowercase(),
                     hw_flag,
                     frame.keyframe,
                     frame.data.len(),
                     parsed.is_some(),
+                    dec_ok,
                     started.elapsed().as_secs_f64() * 1000.0
                 );
             }
@@ -477,6 +483,24 @@ pub async fn host(
     println!("正在停止 Farwing macOS Host…");
     presence.close().await;
     Ok(())
+}
+
+pub fn connect(
+    target: Option<String>,
+    direct: Option<String>,
+    code: Option<String>,
+    ask: bool,
+) -> Result<()> {
+    use crate::platform::macos::viewer::{ConnectTarget, run_viewer_window};
+
+    let connect_target = if let Some(address) = direct {
+        ConnectTarget::Direct { address, code, ask }
+    } else if let Some(device_query) = target {
+        ConnectTarget::Server { device_query }
+    } else {
+        anyhow::bail!("请指定目标设备 ID/别名，或使用 --direct <host[:port]> 直连");
+    };
+    run_viewer_window(connect_target)
 }
 
 #[cfg(test)]

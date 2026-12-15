@@ -1,0 +1,838 @@
+// Farwing macOS native viewer media & GPU bridge:
+// - VideoToolbox hardware H.264 / HEVC Annex-B decoder -> zero-copy IOSurface NV12 CVPixelBuffer
+// - Native Metal (CAMetalLayer + CVMetalTextureCache) zero-copy NV12 BT.709 video + egui HUD presenter
+
+#import <AppKit/AppKit.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <VideoToolbox/VideoToolbox.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+namespace {
+
+// ============================================================================
+// Annex-B NALU parser & VideoToolbox hardware decoder
+// ============================================================================
+
+struct NaluSlice {
+    const uint8_t* ptr;
+    size_t len;
+};
+
+static std::vector<NaluSlice> split_annex_b(const uint8_t* data, size_t len) {
+    std::vector<NaluSlice> out;
+    size_t i = 0;
+    auto find_start = [&](size_t from, size_t& sc_len) -> size_t {
+        for (size_t p = from; p + 2 < len; ++p) {
+            if (data[p] == 0 && data[p + 1] == 0) {
+                if (data[p + 2] == 1) {
+                    sc_len = 3;
+                    return p;
+                }
+                if (p + 3 < len && data[p + 2] == 0 && data[p + 3] == 1) {
+                    sc_len = 4;
+                    return p;
+                }
+            }
+        }
+        sc_len = 0;
+        return len;
+    };
+
+    size_t sc_len = 0;
+    size_t start = find_start(0, sc_len);
+    while (start < len) {
+        size_t nalu_begin = start + sc_len;
+        size_t next_sc_len = 0;
+        size_t next = find_start(nalu_begin, next_sc_len);
+        size_t nalu_end = next;
+        while (nalu_end > nalu_begin && data[nalu_end - 1] == 0) {
+            --nalu_end;
+        }
+        if (nalu_end > nalu_begin) {
+            out.push_back(NaluSlice{data + nalu_begin, nalu_end - nalu_begin});
+        }
+        start = next;
+        sc_len = next_sc_len;
+    }
+    return out;
+}
+
+struct FwVtDecoder {
+    bool is_hevc = false;
+    bool hardware = false;
+    CMVideoFormatDescriptionRef format_desc = nullptr;
+    VTDecompressionSessionRef session = nullptr;
+
+    std::vector<uint8_t> vps;
+    std::vector<uint8_t> sps;
+    std::vector<uint8_t> pps;
+
+    std::mutex out_mu;
+    CVPixelBufferRef last_pixel_buffer = nullptr;
+    OSStatus last_status = noErr;
+
+    void release_session() {
+        if (session) {
+            VTDecompressionSessionWaitForAsynchronousFrames(session);
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+            session = nullptr;
+        }
+        if (format_desc) {
+            CFRelease(format_desc);
+            format_desc = nullptr;
+        }
+    }
+
+    ~FwVtDecoder() {
+        release_session();
+        std::lock_guard<std::mutex> lock(out_mu);
+        if (last_pixel_buffer) {
+            CFRelease(last_pixel_buffer);
+            last_pixel_buffer = nullptr;
+        }
+    }
+};
+
+static void vt_decode_callback(
+    void* decompressionOutputRefCon,
+    void* sourceFrameRefCon,
+    OSStatus status,
+    VTDecodeInfoFlags infoFlags,
+    CVImageBufferRef imageBuffer,
+    CMTime presentationTimeStamp,
+    CMTime presentationDuration
+) {
+    (void)sourceFrameRefCon;
+    (void)infoFlags;
+    (void)presentationTimeStamp;
+    (void)presentationDuration;
+    auto* dec = static_cast<FwVtDecoder*>(decompressionOutputRefCon);
+    if (!dec) return;
+    std::lock_guard<std::mutex> lock(dec->out_mu);
+    dec->last_status = status;
+    if (status == noErr && imageBuffer) {
+        if (dec->last_pixel_buffer) {
+            CFRelease(dec->last_pixel_buffer);
+        }
+        CFRetain(imageBuffer);
+        dec->last_pixel_buffer = imageBuffer;
+    }
+}
+
+static OSStatus rebuild_vt_decoder(FwVtDecoder* dec) {
+    dec->release_session();
+
+    OSStatus status = noErr;
+    if (!dec->is_hevc) {
+        if (dec->sps.empty() || dec->pps.empty()) {
+            return kVTParameterErr;
+        }
+        const uint8_t* ptrs[2] = {dec->sps.data(), dec->pps.data()};
+        const size_t sizes[2] = {dec->sps.size(), dec->pps.size()};
+        status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+            kCFAllocatorDefault, 2, ptrs, sizes, 4, &dec->format_desc
+        );
+    } else {
+        if (dec->vps.empty() || dec->sps.empty() || dec->pps.empty()) {
+            return kVTParameterErr;
+        }
+        const uint8_t* ptrs[3] = {dec->vps.data(), dec->sps.data(), dec->pps.data()};
+        const size_t sizes[3] = {dec->vps.size(), dec->sps.size(), dec->pps.size()};
+        status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            kCFAllocatorDefault, 3, ptrs, sizes, 4, nullptr, &dec->format_desc
+        );
+    }
+    if (status != noErr || !dec->format_desc) {
+        return status != noErr ? status : -1;
+    }
+
+    NSDictionary* decoderSpec = @{
+        (__bridge NSString*)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary* destAttrs = @{
+        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES,
+        (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    };
+
+    VTDecompressionOutputCallbackRecord cb;
+    cb.decompressionOutputCallback = vt_decode_callback;
+    cb.decompressionOutputRefCon = dec;
+
+    status = VTDecompressionSessionCreate(
+        kCFAllocatorDefault,
+        dec->format_desc,
+        (__bridge CFDictionaryRef)decoderSpec,
+        (__bridge CFDictionaryRef)destAttrs,
+        &cb,
+        &dec->session
+    );
+    if (status != noErr || !dec->session) {
+        dec->release_session();
+        return status != noErr ? status : -1;
+    }
+
+    VTSessionSetProperty(dec->session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+
+    CFBooleanRef usingHw = nullptr;
+    if (VTSessionCopyProperty(
+            dec->session,
+            kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+            kCFAllocatorDefault,
+            &usingHw
+        ) == noErr && usingHw) {
+        dec->hardware = CFBooleanGetValue(usingHw);
+        CFRelease(usingHw);
+    } else {
+        dec->hardware = false;
+    }
+    return noErr;
+}
+
+// ============================================================================
+// Metal Zero-Copy NV12 + egui HUD Presenter
+// ============================================================================
+
+static NSString* const kFarwingMetalShaders = @R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct VideoOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+struct VideoRect {
+    float4 rect; // (left, bottom, right, top) in NDC [-1, 1]
+};
+
+vertex VideoOut video_vs(uint vid [[vertex_id]], constant VideoRect& u [[buffer(0)]]) {
+    const float2 corners[4] = {
+        float2(u.rect.x, u.rect.w), // top-left
+        float2(u.rect.z, u.rect.w), // top-right
+        float2(u.rect.x, u.rect.y), // bottom-left
+        float2(u.rect.z, u.rect.y), // bottom-right
+    };
+    const float2 uvs[4] = {
+        float2(0.0, 0.0),
+        float2(1.0, 0.0),
+        float2(0.0, 1.0),
+        float2(1.0, 1.0),
+    };
+    VideoOut out;
+    out.pos = float4(corners[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+fragment float4 video_nv12_fs(
+    VideoOut in [[stage_in]],
+    texture2d<float> texY [[texture(0)]],
+    texture2d<float> texUV [[texture(1)]],
+    sampler samp [[sampler(0)]]
+) {
+    // BT.709 video-range NV12 -> sRGB
+    float y = texY.sample(samp, in.uv).r;
+    float2 uv = texUV.sample(samp, in.uv).rg;
+    float yScaled = (y - (16.0 / 255.0)) * (255.0 / 219.0);
+    float cb = (uv.x - (128.0 / 255.0)) * (255.0 / 224.0);
+    float cr = (uv.y - (128.0 / 255.0)) * (255.0 / 224.0);
+
+    float r = yScaled + 1.5748 * cr;
+    float g = yScaled - 0.187324 * cb - 0.468124 * cr;
+    float b = yScaled + 1.8556 * cb;
+    return float4(saturate(float3(r, g, b)), 1.0);
+}
+
+struct EguiVertex {
+    packed_float2 pos;
+    packed_float2 uv;
+    uchar4 color;
+};
+
+struct EguiUniforms {
+    float2 screen_points;
+};
+
+struct EguiOut {
+    float4 pos [[position]];
+    float2 uv;
+    float4 color;
+};
+
+vertex EguiOut egui_vs(
+    uint vid [[vertex_id]],
+    const device EguiVertex* verts [[buffer(0)]],
+    constant EguiUniforms& u [[buffer(1)]]
+) {
+    EguiVertex v = verts[vid];
+    float2 ndc = float2(
+        (v.pos.x / u.screen_points.x) * 2.0 - 1.0,
+        1.0 - (v.pos.y / u.screen_points.y) * 2.0
+    );
+    EguiOut out;
+    out.pos = float4(ndc, 0.0, 1.0);
+    out.uv = v.uv;
+    out.color = float4(v.color) / 255.0;
+    return out;
+}
+
+fragment float4 egui_fs(
+    EguiOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]]
+) {
+    float4 t = tex.sample(samp, in.uv);
+    return t * in.color;
+}
+)";
+
+struct FwMetalView {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    CAMetalLayer* layer = nil;
+    CVMetalTextureCacheRef texture_cache = nullptr;
+    id<MTLRenderPipelineState> video_pipeline = nil;
+    id<MTLRenderPipelineState> egui_pipeline = nil;
+    id<MTLSamplerState> linear_sampler = nil;
+    NSMutableDictionary<NSNumber*, id<MTLTexture>>* egui_textures = nil;
+    uint32_t width_px = 1;
+    uint32_t height_px = 1;
+    float scale = 1.0f;
+
+    ~FwMetalView() {
+        if (texture_cache) {
+            CVMetalTextureCacheFlush(texture_cache, 0);
+            CFRelease(texture_cache);
+            texture_cache = nullptr;
+        }
+        [egui_textures removeAllObjects];
+    }
+};
+
+} // namespace
+
+struct FwEguiVertexC {
+    float x;
+    float y;
+    float u;
+    float v;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t a;
+};
+
+struct FwEguiMeshC {
+    uint64_t texture_id;
+    uint32_t clip_x;
+    uint32_t clip_y;
+    uint32_t clip_w;
+    uint32_t clip_h;
+    const FwEguiVertexC* vertices;
+    size_t vertex_count;
+    const uint32_t* indices;
+    size_t index_count;
+};
+
+extern "C" {
+
+// ---- VideoToolbox decoder FFI ----
+
+void* fw_vt_decoder_create(uint32_t codec_id) {
+    auto* dec = new FwVtDecoder();
+    dec->is_hevc = (codec_id == 1);
+    return dec;
+}
+
+void fw_vt_decoder_destroy(void* handle) {
+    delete static_cast<FwVtDecoder*>(handle);
+}
+
+int32_t fw_vt_decoder_decode_annex_b(
+    void* handle,
+    const uint8_t* data,
+    size_t len,
+    int64_t pts_100ns,
+    void** out_pixel_buffer,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    bool* out_hardware
+) {
+    if (!handle || !data || len == 0 || !out_pixel_buffer) {
+        return -1;
+    }
+    *out_pixel_buffer = nullptr;
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
+
+    auto* dec = static_cast<FwVtDecoder*>(handle);
+    auto nalus = split_annex_b(data, len);
+    if (nalus.empty()) {
+        return 0;
+    }
+
+    bool params_changed = false;
+    std::vector<uint8_t> avcc_payload;
+    avcc_payload.reserve(len + nalus.size() * 4);
+
+    for (const auto& n : nalus) {
+        if (n.len == 0) continue;
+        if (!dec->is_hevc) {
+            uint8_t nalu_type = n.ptr[0] & 0x1F;
+            if (nalu_type == 7) {
+                if (dec->sps.size() != n.len || std::memcmp(dec->sps.data(), n.ptr, n.len) != 0) {
+                    dec->sps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+                continue;
+            }
+            if (nalu_type == 8) {
+                if (dec->pps.size() != n.len || std::memcmp(dec->pps.data(), n.ptr, n.len) != 0) {
+                    dec->pps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+                continue;
+            }
+            if (nalu_type == 9) {
+                // Skip AUD
+                continue;
+            }
+        } else {
+            uint8_t nalu_type = (n.ptr[0] >> 1) & 0x3F;
+            if (nalu_type == 32) {
+                if (dec->vps.size() != n.len || std::memcmp(dec->vps.data(), n.ptr, n.len) != 0) {
+                    dec->vps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+                continue;
+            }
+            if (nalu_type == 33) {
+                if (dec->sps.size() != n.len || std::memcmp(dec->sps.data(), n.ptr, n.len) != 0) {
+                    dec->sps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+                continue;
+            }
+            if (nalu_type == 34) {
+                if (dec->pps.size() != n.len || std::memcmp(dec->pps.data(), n.ptr, n.len) != 0) {
+                    dec->pps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+                continue;
+            }
+            if (nalu_type == 35) {
+                // Skip AUD
+                continue;
+            }
+        }
+
+        uint32_t be_len = CFSwapInt32HostToBig(static_cast<uint32_t>(n.len));
+        const uint8_t* len_bytes = reinterpret_cast<const uint8_t*>(&be_len);
+        avcc_payload.insert(avcc_payload.end(), len_bytes, len_bytes + 4);
+        avcc_payload.insert(avcc_payload.end(), n.ptr, n.ptr + n.len);
+    }
+
+    if (params_changed || !dec->session) {
+        bool ready = !dec->is_hevc
+            ? (!dec->sps.empty() && !dec->pps.empty())
+            : (!dec->vps.empty() && !dec->sps.empty() && !dec->pps.empty());
+        if (!ready) {
+            return 0; // Wait for parameter sets / keyframe
+        }
+        OSStatus rebuild_rc = rebuild_vt_decoder(dec);
+        if (rebuild_rc != noErr) {
+            return static_cast<int32_t>(rebuild_rc);
+        }
+    }
+
+    if (out_hardware) {
+        *out_hardware = dec->hardware;
+    }
+    if (avcc_payload.empty()) {
+        return 0;
+    }
+
+    CMBlockBufferRef block_buf = nullptr;
+    OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault,
+        nullptr,
+        avcc_payload.size(),
+        kCFAllocatorDefault,
+        nullptr,
+        0,
+        avcc_payload.size(),
+        0,
+        &block_buf
+    );
+    if (status != noErr || !block_buf) {
+        return static_cast<int32_t>(status != noErr ? status : -2);
+    }
+    status = CMBlockBufferReplaceDataBytes(
+        avcc_payload.data(), block_buf, 0, avcc_payload.size()
+    );
+    if (status != noErr) {
+        CFRelease(block_buf);
+        return static_cast<int32_t>(status);
+    }
+
+    CMSampleBufferRef sample_buf = nullptr;
+    const size_t sample_size = avcc_payload.size();
+    CMSampleTimingInfo timing = kCMTimingInfoInvalid;
+    timing.presentationTimeStamp = CMTimeMake(pts_100ns, 10000000);
+    status = CMSampleBufferCreateReady(
+        kCFAllocatorDefault,
+        block_buf,
+        dec->format_desc,
+        1,
+        1,
+        &timing,
+        1,
+        &sample_size,
+        &sample_buf
+    );
+    CFRelease(block_buf);
+    if (status != noErr || !sample_buf) {
+        return static_cast<int32_t>(status != noErr ? status : -3);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(dec->out_mu);
+        if (dec->last_pixel_buffer) {
+            CFRelease(dec->last_pixel_buffer);
+            dec->last_pixel_buffer = nullptr;
+        }
+        dec->last_status = noErr;
+    }
+
+    VTDecodeInfoFlags flags_out = 0;
+    status = VTDecompressionSessionDecodeFrame(dec->session, sample_buf, 0, nullptr, &flags_out);
+    CFRelease(sample_buf);
+    if (status != noErr) {
+        return static_cast<int32_t>(status);
+    }
+    VTDecompressionSessionWaitForAsynchronousFrames(dec->session);
+
+    std::lock_guard<std::mutex> lock(dec->out_mu);
+    if (dec->last_status != noErr) {
+        return static_cast<int32_t>(dec->last_status);
+    }
+    if (dec->last_pixel_buffer) {
+        CVPixelBufferRef pb = dec->last_pixel_buffer;
+        dec->last_pixel_buffer = nullptr; // transfer ownership to Rust
+        if (out_width) *out_width = static_cast<uint32_t>(CVPixelBufferGetWidth(pb));
+        if (out_height) *out_height = static_cast<uint32_t>(CVPixelBufferGetHeight(pb));
+        *out_pixel_buffer = pb;
+    }
+    return 0;
+}
+
+bool fw_cv_pixel_buffer_inspect(
+    void* cv_pixel_buffer,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    uint32_t* out_pixel_format,
+    bool* out_has_nonzero_luma
+) {
+    if (!cv_pixel_buffer) return false;
+    CVPixelBufferRef pb = static_cast<CVPixelBufferRef>(cv_pixel_buffer);
+    if (out_width) *out_width = static_cast<uint32_t>(CVPixelBufferGetWidth(pb));
+    if (out_height) *out_height = static_cast<uint32_t>(CVPixelBufferGetHeight(pb));
+    if (out_pixel_format) *out_pixel_format = CVPixelBufferGetPixelFormatType(pb);
+    if (out_has_nonzero_luma) {
+        *out_has_nonzero_luma = false;
+        if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+            const uint8_t* y_plane = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+            size_t rows = CVPixelBufferGetHeightOfPlane(pb, 0);
+            size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+            size_t w = CVPixelBufferGetWidthOfPlane(pb, 0);
+            if (y_plane && rows > 0 && w > 0) {
+                for (size_t r = 0; r < rows && !*out_has_nonzero_luma; r += std::max<size_t>(1, rows / 16)) {
+                    const uint8_t* row = y_plane + r * bpr;
+                    for (size_t c = 0; c < w; c += std::max<size_t>(1, w / 32)) {
+                        if (row[c] > 16) {
+                            *out_has_nonzero_luma = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        }
+    }
+    return true;
+}
+
+// ---- Metal Zero-Copy Presenter FFI ----
+
+void* fw_metal_view_create(void* ns_view_ptr, uint32_t width_px, uint32_t height_px, float scale) {
+    @autoreleasepool {
+        if (!ns_view_ptr) return nullptr;
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) return nullptr;
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (!queue) return nullptr;
+
+        NSError* err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:kFarwingMetalShaders options:nil error:&err];
+        if (!lib) {
+            NSLog(@"Farwing Metal shader compile error: %@", err);
+            return nullptr;
+        }
+
+        // Video NV12 pipeline
+        MTLRenderPipelineDescriptor* vdesc = [[MTLRenderPipelineDescriptor alloc] init];
+        vdesc.vertexFunction = [lib newFunctionWithName:@"video_vs"];
+        vdesc.fragmentFunction = [lib newFunctionWithName:@"video_nv12_fs"];
+        vdesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        id<MTLRenderPipelineState> video_pso = [device newRenderPipelineStateWithDescriptor:vdesc error:&err];
+        if (!video_pso) {
+            NSLog(@"Farwing video PSO error: %@", err);
+            return nullptr;
+        }
+
+        // egui overlay pipeline (premultiplied alpha)
+        MTLRenderPipelineDescriptor* edesc = [[MTLRenderPipelineDescriptor alloc] init];
+        edesc.vertexFunction = [lib newFunctionWithName:@"egui_vs"];
+        edesc.fragmentFunction = [lib newFunctionWithName:@"egui_fs"];
+        edesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        edesc.colorAttachments[0].blendingEnabled = YES;
+        edesc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        edesc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        edesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+        edesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        edesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        edesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        id<MTLRenderPipelineState> egui_pso = [device newRenderPipelineStateWithDescriptor:edesc error:&err];
+        if (!egui_pso) {
+            NSLog(@"Farwing egui PSO error: %@", err);
+            return nullptr;
+        }
+
+        MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
+        sdesc.minFilter = MTLSamplerMinMagFilterLinear;
+        sdesc.magFilter = MTLSamplerMinMagFilterLinear;
+        sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sdesc];
+
+        CVMetalTextureCacheRef cache = nullptr;
+        if (CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &cache) != kCVReturnSuccess) {
+            return nullptr;
+        }
+
+        CAMetalLayer* layer = [CAMetalLayer layer];
+        layer.device = device;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
+        layer.displaySyncEnabled = NO;
+        layer.contentsScale = scale > 0.0f ? scale : 1.0f;
+        layer.drawableSize = CGSizeMake(std::max<uint32_t>(1, width_px), std::max<uint32_t>(1, height_px));
+
+        NSView* view = (__bridge NSView*)ns_view_ptr;
+        [view setWantsLayer:YES];
+        [view setLayer:layer];
+
+        auto* mv = new FwMetalView();
+        mv->device = device;
+        mv->queue = queue;
+        mv->layer = layer;
+        mv->texture_cache = cache;
+        mv->video_pipeline = video_pso;
+        mv->egui_pipeline = egui_pso;
+        mv->linear_sampler = sampler;
+        mv->egui_textures = [NSMutableDictionary dictionary];
+        mv->width_px = std::max<uint32_t>(1, width_px);
+        mv->height_px = std::max<uint32_t>(1, height_px);
+        mv->scale = scale > 0.0f ? scale : 1.0f;
+        return mv;
+    }
+}
+
+void fw_metal_view_destroy(void* handle) {
+    @autoreleasepool {
+        delete static_cast<FwMetalView*>(handle);
+    }
+}
+
+void fw_metal_view_resize(void* handle, uint32_t width_px, uint32_t height_px, float scale) {
+    if (!handle) return;
+    @autoreleasepool {
+        auto* mv = static_cast<FwMetalView*>(handle);
+        mv->width_px = std::max<uint32_t>(1, width_px);
+        mv->height_px = std::max<uint32_t>(1, height_px);
+        mv->scale = scale > 0.0f ? scale : 1.0f;
+        mv->layer.contentsScale = mv->scale;
+        mv->layer.drawableSize = CGSizeMake(mv->width_px, mv->height_px);
+    }
+}
+
+void fw_metal_view_texture_set(
+    void* handle,
+    uint64_t tex_id,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t* rgba_ptr,
+    bool is_partial,
+    uint32_t x,
+    uint32_t y
+) {
+    if (!handle || !rgba_ptr || width == 0 || height == 0) return;
+    @autoreleasepool {
+        auto* mv = static_cast<FwMetalView*>(handle);
+        NSNumber* key = @(tex_id);
+        id<MTLTexture> tex = mv->egui_textures[key];
+        if (!is_partial || !tex || tex.width < x + width || tex.height < y + height) {
+            MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                            width:width
+                                                                                           height:height
+                                                                                        mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModeShared;
+            tex = [mv->device newTextureWithDescriptor:desc];
+            if (!tex) return;
+            mv->egui_textures[key] = tex;
+            x = 0;
+            y = 0;
+        }
+        MTLRegion region = MTLRegionMake2D(x, y, width, height);
+        [tex replaceRegion:region mipmapLevel:0 withBytes:rgba_ptr bytesPerRow:width * 4];
+    }
+}
+
+void fw_metal_view_texture_free(void* handle, uint64_t tex_id) {
+    if (!handle) return;
+    @autoreleasepool {
+        auto* mv = static_cast<FwMetalView*>(handle);
+        [mv->egui_textures removeObjectForKey:@(tex_id)];
+    }
+}
+
+bool fw_metal_view_render(
+    void* handle,
+    void* cv_pixel_buffer_or_null,
+    const float* video_rect_ndc,
+    const FwEguiMeshC* meshes,
+    size_t mesh_count
+) {
+    if (!handle) return false;
+    @autoreleasepool {
+        auto* mv = static_cast<FwMetalView*>(handle);
+        id<CAMetalDrawable> drawable = [mv->layer nextDrawable];
+        if (!drawable) return false;
+
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = drawable.texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.06, 0.07, 0.09, 1.0);
+
+        id<MTLCommandBuffer> cmd = [mv->queue commandBuffer];
+        if (!cmd) return false;
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return false;
+
+        MTLViewport viewport = {0.0, 0.0, static_cast<double>(mv->width_px), static_cast<double>(mv->height_px), 0.0, 1.0};
+        [enc setViewport:viewport];
+
+        // 1) Zero-copy NV12 video quad via CVMetalTextureCache
+        CVMetalTextureRef cv_y = nullptr;
+        CVMetalTextureRef cv_uv = nullptr;
+        if (cv_pixel_buffer_or_null && video_rect_ndc) {
+            CVPixelBufferRef pb = static_cast<CVPixelBufferRef>(cv_pixel_buffer_or_null);
+            size_t yw = CVPixelBufferGetWidthOfPlane(pb, 0);
+            size_t yh = CVPixelBufferGetHeightOfPlane(pb, 0);
+            size_t uvw = CVPixelBufferGetWidthOfPlane(pb, 1);
+            size_t uvh = CVPixelBufferGetHeightOfPlane(pb, 1);
+            if (yw > 0 && yh > 0 && uvw > 0 && uvh > 0) {
+                CVReturn ry = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, mv->texture_cache, pb, nullptr,
+                    MTLPixelFormatR8Unorm, yw, yh, 0, &cv_y
+                );
+                CVReturn ruv = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, mv->texture_cache, pb, nullptr,
+                    MTLPixelFormatRG8Unorm, uvw, uvh, 1, &cv_uv
+                );
+                if (ry == kCVReturnSuccess && ruv == kCVReturnSuccess && cv_y && cv_uv) {
+                    id<MTLTexture> texY = CVMetalTextureGetTexture(cv_y);
+                    id<MTLTexture> texUV = CVMetalTextureGetTexture(cv_uv);
+                    if (texY && texUV) {
+                        [enc setRenderPipelineState:mv->video_pipeline];
+                        [enc setVertexBytes:video_rect_ndc length:sizeof(float) * 4 atIndex:0];
+                        [enc setFragmentTexture:texY atIndex:0];
+                        [enc setFragmentTexture:texUV atIndex:1];
+                        [enc setFragmentSamplerState:mv->linear_sampler atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    }
+                }
+            }
+        }
+
+        // 2) egui HUD overlay meshes
+        if (meshes && mesh_count > 0) {
+            float screen_points[2] = {
+                static_cast<float>(mv->width_px) / mv->scale,
+                static_cast<float>(mv->height_px) / mv->scale,
+            };
+            [enc setRenderPipelineState:mv->egui_pipeline];
+            [enc setVertexBytes:screen_points length:sizeof(screen_points) atIndex:1];
+            [enc setFragmentSamplerState:mv->linear_sampler atIndex:0];
+
+            for (size_t i = 0; i < mesh_count; ++i) {
+                const FwEguiMeshC& m = meshes[i];
+                if (!m.vertices || !m.indices || m.vertex_count == 0 || m.index_count == 0) {
+                    continue;
+                }
+                if (m.clip_w == 0 || m.clip_h == 0) continue;
+                uint32_t sx = std::min(m.clip_x, mv->width_px);
+                uint32_t sy = std::min(m.clip_y, mv->height_px);
+                uint32_t sw = std::min(m.clip_w, mv->width_px - sx);
+                uint32_t sh = std::min(m.clip_h, mv->height_px - sy);
+                if (sw == 0 || sh == 0) continue;
+
+                id<MTLTexture> tex = mv->egui_textures[@(m.texture_id)];
+                if (!tex) continue;
+
+                MTLScissorRect scissor = {sx, sy, sw, sh};
+                [enc setScissorRect:scissor];
+                [enc setFragmentTexture:tex atIndex:0];
+
+                id<MTLBuffer> vbuf = [mv->device newBufferWithBytes:m.vertices
+                                                             length:m.vertex_count * sizeof(FwEguiVertexC)
+                                                            options:MTLResourceStorageModeShared];
+                id<MTLBuffer> ibuf = [mv->device newBufferWithBytes:m.indices
+                                                             length:m.index_count * sizeof(uint32_t)
+                                                            options:MTLResourceStorageModeShared];
+                if (!vbuf || !ibuf) continue;
+                [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                indexCount:m.index_count
+                                 indexType:MTLIndexTypeUInt32
+                               indexBuffer:ibuf
+                         indexBufferOffset:0];
+            }
+        }
+
+        [enc endEncoding];
+        [cmd presentDrawable:drawable];
+        [cmd commit];
+
+        if (cv_y) CFRelease(cv_y);
+        if (cv_uv) CFRelease(cv_uv);
+        CVMetalTextureCacheFlush(mv->texture_cache, 0);
+        return true;
+    }
+}
+
+} // extern "C"

@@ -109,6 +109,20 @@ fn main() -> anyhow::Result<()> {
             #[command(subcommand)]
             action: MacTrustedAction,
         },
+        /// 作为 macOS 主控端连接到 Farwing 被控端（原生 Metal + VideoToolbox 硬解窗口）
+        Connect {
+            /// 服务器账号下的设备 ID 或别名
+            target: Option<String>,
+            /// 无服务器直连目标地址（例如 192.168.1.10 或 192.168.1.10:28890）
+            #[arg(long)]
+            direct: Option<String>,
+            /// 访客协助码（配合 --direct 使用）
+            #[arg(long)]
+            code: Option<String>,
+            /// 请求被控端本地弹窗确认（配合 --direct 使用）
+            #[arg(long)]
+            ask: bool,
+        },
     }
 
     let cli = MacCli::parse();
@@ -165,6 +179,12 @@ fn main() -> anyhow::Result<()> {
             } => farwing::macos_cli::trusted_add(&device_id, &key, name.as_deref(), grants),
             MacTrustedAction::Remove { device_id } => farwing::macos_cli::trusted_remove(&device_id),
         },
+        MacCommands::Connect {
+            target,
+            direct,
+            code,
+            ask,
+        } => farwing::macos_cli::connect(target, direct, code, ask),
     }
 }
 

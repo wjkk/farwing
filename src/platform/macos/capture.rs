@@ -55,6 +55,15 @@ impl Clone for CvPixelBuffer {
 }
 
 impl CvPixelBuffer {
+    pub(crate) fn from_retained(raw: NonNull<c_void>, width: u32, height: u32, pts_100ns: i64) -> Self {
+        Self {
+            raw,
+            width,
+            height,
+            pts_100ns,
+        }
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.raw.as_ptr()
     }

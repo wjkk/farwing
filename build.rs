@@ -35,8 +35,10 @@ fn main() {
 }
 
 fn build_macos_native() {
-    let source = "src/platform/macos/native/macos_media.mm";
-    println!("cargo:rerun-if-changed={source}");
+    let sources = [
+        "src/platform/macos/native/macos_media.mm",
+        "src/platform/macos/native/macos_viewer.mm",
+    ];
     let mut build = cc::Build::new();
     build
         .cpp(true)
@@ -44,8 +46,11 @@ fn build_macos_native() {
         .flag("-ObjC++")
         .flag("-std=c++17")
         .flag("-fobjc-arc")
-        .warnings(false)
-        .file(source);
+        .warnings(false);
+    for source in sources {
+        println!("cargo:rerun-if-changed={source}");
+        build.file(source);
+    }
     build.compile("farwing_macos_native");
     for framework in [
         "Foundation",
@@ -55,6 +60,9 @@ fn build_macos_native() {
         "CoreGraphics",
         "CoreMedia",
         "CoreVideo",
+        "IOSurface",
+        "Metal",
+        "QuartzCore",
         "VideoToolbox",
         "ScreenCaptureKit",
     ] {
