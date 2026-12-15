@@ -48,6 +48,7 @@ impl EncodingSettings {
                 "nvidia" => Some(Backend::Nvidia),
                 "amd" => Some(Backend::Amd),
                 "intel" => Some(Backend::Intel),
+                "videotoolbox" => Some(Backend::VideoToolbox),
                 "software" => Some(Backend::Software),
                 _ => None,
             }

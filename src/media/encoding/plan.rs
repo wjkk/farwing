@@ -26,7 +26,7 @@ pub(crate) fn plan(rate: Rate, codec: Codec, fps: u32, size: (u32, u32), backend
         // About one second: quality first for watching video.
         match backend {
             Backend::Amd => Some(u64::from(peak)),
-            Backend::Nvidia | Backend::Intel => Some(target),
+            Backend::Nvidia | Backend::Intel | Backend::VideoToolbox => Some(target),
             Backend::Software => None,
         }
     } else {
@@ -43,7 +43,7 @@ pub(crate) fn plan(rate: Rate, codec: Codec, fps: u32, size: (u32, u32), backend
                 Some((u64::from(peak) * frames / per_second).max(u64::from(peak) / 5))
             }
             (Backend::Intel, Codec::Av1) => Some(target / per_second),
-            (Backend::Intel, _) | (Backend::Software, _) => None,
+            (Backend::Intel, _) | (Backend::VideoToolbox, _) | (Backend::Software, _) => None,
         }
     };
     let min_qp = if backend == Backend::Nvidia && codec == Codec::Av1 {

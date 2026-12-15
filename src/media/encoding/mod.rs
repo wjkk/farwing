@@ -128,6 +128,7 @@ pub(crate) enum Backend {
     Nvidia,
     Amd,
     Intel,
+    VideoToolbox,
     Software,
 }
 impl Backend {
@@ -136,6 +137,7 @@ impl Backend {
             Self::Nvidia => "NVIDIA NVENC",
             Self::Amd => "AMD AMF",
             Self::Intel => "INTEL QSV",
+            Self::VideoToolbox => "Apple VideoToolbox",
             Self::Software => "Farwing Rust",
         }
     }
@@ -155,6 +157,11 @@ impl Backend {
         match self {
             // HEVC 44410 uses same-GPU planar CUDA input; AVC10 has no consumer.
             Self::Nvidia => !(format.depth == 10 && format.codec == Codec::H264),
+            Self::VideoToolbox => {
+                matches!(format.codec, Codec::H264 | Codec::H265)
+                    && format.chroma == 1
+                    && (format.depth == 8 || format.codec == Codec::H265)
+            }
             Self::Software => format.software().can_encode(),
             Self::Amd | Self::Intel => true,
         }

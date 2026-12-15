@@ -27,9 +27,39 @@ fn main() {
             .manifest_required()
             .expect("compile Windows application icon");
         bundle_drivers();
+    } else if target_os == "macos" {
+        build_macos_native();
     }
     build_neteq(&target_os);
     build_fonts();
+}
+
+fn build_macos_native() {
+    let source = "src/platform/macos/native/macos_media.mm";
+    println!("cargo:rerun-if-changed={source}");
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .opt_level(3)
+        .flag("-ObjC++")
+        .flag("-std=c++17")
+        .flag("-fobjc-arc")
+        .warnings(false)
+        .file(source);
+    build.compile("farwing_macos_native");
+    for framework in [
+        "Foundation",
+        "AppKit",
+        "ApplicationServices",
+        "CoreFoundation",
+        "CoreGraphics",
+        "CoreMedia",
+        "CoreVideo",
+        "VideoToolbox",
+        "ScreenCaptureKit",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
 }
 
 /// Signed driver packages are optional build inputs. Farwing does not ship

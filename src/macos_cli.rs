@@ -14,6 +14,8 @@ pub fn probe() -> Result<()> {
     let ips = crate::platform::macos::device_profile::lan_ipv4_addresses();
     let route = crate::platform::macos::route::fingerprint();
     let data_dir = crate::product::local_data_dir()?;
+    let perms = crate::platform::macos::tcc::preflight();
+    let screens = crate::platform::macos::display::active_screens().unwrap_or_default();
     let mut rx = crate::media::audio::neteq::Receiver::new()?;
     let mut pcm = [0.0f32; 480 * 2];
     let mut stats = crate::media::audio::neteq::Statistics::default();
@@ -33,7 +35,61 @@ pub fn probe() -> Result<()> {
     println!("  lan_ipv4  : {:?}", ips);
     println!("  route     : {:?}", route);
     println!("  data_dir  : {}", data_dir.display());
+    println!(
+        "  tcc       : screen_recording={} accessibility={}",
+        perms.screen_recording, perms.accessibility
+    );
+    for s in &screens {
+        println!(
+            "  display   : [{}] {} ({}) {}x{}@{}Hz scale={:?}% origin=({}, {}) primary={}",
+            s.id,
+            s.display_name,
+            s.device_name,
+            s.width,
+            s.height,
+            s.fps,
+            s.dpi_scale,
+            s.left,
+            s.top,
+            s.primary
+        );
+    }
     println!("  neteq_ok  : output_samples={}", stats.output_samples);
+    let bgra = vec![0x80u8; 1280 * 720 * 4];
+    for codec in [
+        crate::media::encoding::Codec::H264,
+        crate::media::encoding::Codec::H265,
+    ] {
+        let started = std::time::Instant::now();
+        match crate::platform::macos::encoder::VideoToolboxEncoder::new(
+            1280, 720, codec, 60, 4_000_000,
+        )
+        .and_then(|mut enc| {
+            let hw_flag = enc.is_hardware();
+            let frame = enc.encode_bgra(&bgra, 1280 * 4, 0, true)?;
+            Ok((hw_flag, frame))
+        }) {
+            Ok((hw_flag, Some(frame))) => {
+                let parsed =
+                    crate::media::video_format::parse_stream_format(codec.media(), &frame.data);
+                println!(
+                    "  vt_{:<4}   : hw={} keyframe={} bytes={} parsed={} ({:.1} ms)",
+                    format!("{codec:?}").to_ascii_lowercase(),
+                    hw_flag,
+                    frame.keyframe,
+                    frame.data.len(),
+                    parsed.is_some(),
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Ok((hw_flag, None)) => {
+                println!("  vt_{:?}   : hw={} no output", codec, hw_flag);
+            }
+            Err(err) => {
+                println!("  vt_{:?}   : error={err:#}", codec);
+            }
+        }
+    }
     Ok(())
 }
 

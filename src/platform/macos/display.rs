@@ -1,0 +1,144 @@
+//! macOS active display enumeration via CoreGraphics.
+use crate::media::capture::Screen;
+use anyhow::{Result, ensure};
+use std::ffi::c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+    fn CGDisplayModeRelease(mode: *const c_void);
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+    fn CGDisplayVendorNumber(display: u32) -> u32;
+    fn CGDisplayModelNumber(display: u32) -> u32;
+    fn CGDisplaySerialNumber(display: u32) -> u32;
+}
+
+/// Enumerate all active macOS displays as Farwing [`Screen`] descriptors.
+pub(crate) fn active_screens() -> Result<Vec<Screen>> {
+    let mut ids = [0u32; 32];
+    let mut count = 0u32;
+    // SAFETY: ids holds up to 32 display IDs and count receives the actual number.
+    let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    ensure!(err == 0, "CGGetActiveDisplayList failed (status={err})");
+    let main_id = unsafe { CGMainDisplayID() };
+    let mut screens = Vec::with_capacity(count as usize);
+
+    for (idx, &cg_id) in ids[..count as usize].iter().enumerate() {
+        // SAFETY: cg_id is an active CGDirectDisplayID returned above.
+        let bounds = unsafe { CGDisplayBounds(cg_id) };
+        let mode = unsafe { CGDisplayCopyDisplayMode(cg_id) };
+        let (pixel_w, pixel_h, logical_w, refresh) = if !mode.is_null() {
+            let pw = unsafe { CGDisplayModeGetPixelWidth(mode) } as u32;
+            let ph = unsafe { CGDisplayModeGetPixelHeight(mode) } as u32;
+            let lw = unsafe { CGDisplayModeGetWidth(mode) } as u32;
+            let hz = unsafe { CGDisplayModeGetRefreshRate(mode) };
+            unsafe { CGDisplayModeRelease(mode) };
+            (pw, ph, lw, hz)
+        } else {
+            (
+                bounds.size.width.round().max(1.0) as u32,
+                bounds.size.height.round().max(1.0) as u32,
+                bounds.size.width.round().max(1.0) as u32,
+                60.0,
+            )
+        };
+
+        let width = pixel_w.max(1);
+        let height = pixel_h.max(1);
+        let scale_pct = if logical_w > 0 {
+            let ratio = f64::from(width) / f64::from(logical_w);
+            if ratio.is_finite() && (0.5..=10.0).contains(&ratio) {
+                Some((ratio * 100.0).round() as u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let fps = if refresh.is_finite() && refresh >= 1.0 && refresh <= 240.0 {
+            refresh.round() as u32
+        } else {
+            60
+        };
+        let builtin = unsafe { CGDisplayIsBuiltin(cg_id) != 0 };
+        let vendor = unsafe { CGDisplayVendorNumber(cg_id) };
+        let model = unsafe { CGDisplayModelNumber(cg_id) };
+        let serial = unsafe { CGDisplaySerialNumber(cg_id) };
+        let display_name = if builtin {
+            "Built-in Display".to_owned()
+        } else {
+            format!("Display {} ({vendor:04x}:{model:04x})", idx + 1)
+        };
+
+        screens.push(Screen {
+            id: idx as i32,
+            device_name: format!("cg:{cg_id}"),
+            display_name,
+            width,
+            height,
+            left: bounds.origin.x.round() as i32,
+            top: bounds.origin.y.round() as i32,
+            primary: cg_id == main_id,
+            fps,
+            dpi_scale: scale_pct,
+            hdr: false,
+            adapter: 1,
+            render_adapter: None,
+            identity: Some(format!("cg:{cg_id}:{vendor:04x}:{model:04x}:{serial:08x}")),
+        });
+    }
+    Ok(screens)
+}
+
+/// Extract the `CGDirectDisplayID` from a macOS [`Screen::device_name`] (`"cg:<id>"`).
+pub(crate) fn cg_display_id(screen: &Screen) -> Option<u32> {
+    screen.device_name.strip_prefix("cg:")?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumerates_active_macos_screens() {
+        let screens = active_screens().expect("active_screens should succeed");
+        assert!(!screens.is_empty(), "expected at least one display");
+        assert!(screens.iter().any(|s| s.primary));
+        for s in &screens {
+            assert!(s.width > 0 && s.height > 0);
+            assert!(cg_display_id(s).is_some());
+        }
+    }
+}
