@@ -26,16 +26,34 @@ mod recovery;
 mod warmup;
 pub(crate) use warmup::{keep_for_reconnect, warm_up};
 
-/// Read the state of this process's interactive session. Unknown/failure is
-/// not an unlocked session; callers retain their last confirmed report.
+/// Read the state of the active interactive desktop session.
+///
+/// When running inside the Session 0 background service, inspect the active
+/// console session (`WTSGetActiveConsoleSessionId`) rather than Session 0; a
+/// console session with no signed-in user is reported as locked (`Some(true)`).
+/// Unknown/failure is not an unlocked session; callers retain their last
+/// confirmed report.
 pub(crate) fn session_locked() -> Option<bool> {
     use windows::Win32::System::RemoteDesktop::*;
+    let session_id = match super::host_service::process::session(std::process::id()) {
+        Ok(0) => {
+            let active = super::host_service::process::active_session();
+            if active == u32::MAX {
+                return None;
+            }
+            if !super::host_service::process::logged_on(active) {
+                return Some(true);
+            }
+            active
+        }
+        _ => WTS_CURRENT_SESSION,
+    };
     let mut buffer = windows::core::PWSTR::null();
     let mut length = 0;
     unsafe {
         WTSQuerySessionInformationW(
             None,
-            WTS_CURRENT_SESSION,
+            session_id,
             WTSSessionInfoEx,
             &mut buffer,
             &mut length,

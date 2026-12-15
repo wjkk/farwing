@@ -200,6 +200,13 @@ struct MacGuiApp {
     trust_public_key: String,
     trust_name: String,
 
+    // Per-target Windows auto-unlock form (secrets stored only in 0600 vault)
+    unlock_loaded_key: String,
+    unlock_has_saved: bool,
+    unlock_auto_enabled: bool,
+    unlock_edit_open: bool,
+    unlock_password_input: String,
+
     // Server config & login form
     server_addr_input: String,
     server_pin_input: String,
@@ -261,6 +268,11 @@ impl MacGuiApp {
             trust_device_id: String::new(),
             trust_public_key: String::new(),
             trust_name: String::new(),
+            unlock_loaded_key: String::new(),
+            unlock_has_saved: false,
+            unlock_auto_enabled: true,
+            unlock_edit_open: false,
+            unlock_password_input: String::new(),
             server_addr_input,
             server_pin_input,
             login_username: String::new(),
@@ -283,6 +295,7 @@ impl MacGuiApp {
         self.service_status = service::status().ok();
         self.server_config = ServerConfig::load().ok().flatten();
         self.logged_in = has_saved_session();
+        self.unlock_loaded_key.clear();
     }
 
     fn start_viewer(&mut self, target: ConnectTarget) {
@@ -740,7 +753,26 @@ impl MacGuiApp {
             });
     }
 
+    fn sync_unlock_form_for_current_address(&mut self) {
+        let key = super::unlock::direct_target_key(&self.prefs.direct_address).unwrap_or_default();
+        if self.unlock_loaded_key == key {
+            return;
+        }
+        self.unlock_loaded_key = key.clone();
+        self.unlock_password_input.clear();
+        if !key.is_empty()
+            && let Ok(Some(cred)) = super::unlock::load(&key)
+        {
+            self.unlock_has_saved = true;
+            self.unlock_auto_enabled = cred.auto_unlock;
+        } else {
+            self.unlock_has_saved = false;
+            self.unlock_auto_enabled = true;
+        }
+    }
+
     fn draw_connect_tab(&mut self, ui: &mut egui::Ui) {
+        self.sync_unlock_form_for_current_address();
         ui.heading(egui::RichText::new("远程连接").size(20.0).color(egui::Color32::WHITE));
         ui.label(
             egui::RichText::new("通过公网 IP、Tailscale IP、局域网地址或 Farwing Server 连接 Windows / macOS 设备")
@@ -789,6 +821,106 @@ impl MacGuiApp {
                 });
             }
 
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label("锁屏解锁：");
+                if self.unlock_has_saved {
+                    let badge = if self.unlock_auto_enabled {
+                        "已保存 Windows 密码（锁屏自动解锁：开）"
+                    } else {
+                        "已保存 Windows 密码（仅手动一键解锁）"
+                    };
+                    ui.label(
+                        egui::RichText::new(badge)
+                            .size(12.5)
+                            .color(egui::Color32::from_rgb(130, 215, 165)),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("未设置默认密码")
+                            .size(12.5)
+                            .color(egui::Color32::from_rgb(142, 152, 168)),
+                    );
+                }
+                if ui
+                    .button(if self.unlock_edit_open {
+                        "收起"
+                    } else if self.unlock_has_saved {
+                        "修改密码"
+                    } else {
+                        "设置自动解锁密码"
+                    })
+                    .clicked()
+                {
+                    self.unlock_edit_open = !self.unlock_edit_open;
+                }
+                if self.unlock_has_saved && ui.button("清除").clicked() {
+                    if let Some(key) = super::unlock::direct_target_key(&self.prefs.direct_address) {
+                        let _ = super::unlock::delete(&key);
+                    }
+                    self.unlock_has_saved = false;
+                    self.unlock_password_input.clear();
+                    self.unlock_edit_open = false;
+                    set_toast(&self.shared, &self.proxy, "已清除该主机的 Windows 解锁密码", false);
+                }
+            });
+
+            if self.unlock_edit_open {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("登录密码：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.unlock_password_input)
+                            .password(true)
+                            .hint_text(if self.unlock_has_saved {
+                                "留空沿用旧密码，输入则更新"
+                            } else {
+                                "输入 Windows 登录密码（仅存本机 0600 保险库）"
+                            })
+                            .desired_width(240.0),
+                    );
+                    ui.checkbox(&mut self.unlock_auto_enabled, "连接时检测到锁屏自动解锁");
+                    if ui.button("保存").clicked() {
+                        let Some(key) = super::unlock::direct_target_key(&self.prefs.direct_address) else {
+                            set_toast(&self.shared, &self.proxy, "请先填写目标地址", true);
+                            return;
+                        };
+                        let effective = if !self.unlock_password_input.is_empty() {
+                            Some(self.unlock_password_input.clone())
+                        } else {
+                            super::unlock::load(&key).ok().flatten().map(|c| c.password)
+                        };
+                        match effective {
+                            Some(password) => {
+                                let cred = super::unlock::UnlockCredential {
+                                    password,
+                                    auto_unlock: self.unlock_auto_enabled,
+                                };
+                                match super::unlock::save(&key, &cred) {
+                                    Ok(()) => {
+                                        self.unlock_has_saved = true;
+                                        self.unlock_password_input.clear();
+                                        self.unlock_edit_open = false;
+                                        set_toast(
+                                            &self.shared,
+                                            &self.proxy,
+                                            "已保存 Windows 自动解锁密码（本机 0600 保险库）",
+                                            false,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        set_toast(&self.shared, &self.proxy, format!("保存失败：{error:#}"), true);
+                                    }
+                                }
+                            }
+                            None => {
+                                set_toast(&self.shared, &self.proxy, "请先输入 Windows 登录密码", true);
+                            }
+                        }
+                    }
+                });
+            }
+
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let connect_btn = egui::Button::new(
@@ -802,7 +934,7 @@ impl MacGuiApp {
                 }
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new("公网直连需被控端放行 TCP/UDP 28890；连入后点击右上角「仅观看」切换键鼠控制")
+                    egui::RichText::new("公网直连需放行 TCP/UDP 28890；连入后自动开启键鼠控制，支持 Windows 锁屏自动/一键解锁")
                         .size(12.0)
                         .color(egui::Color32::from_rgb(142, 152, 168)),
                 );

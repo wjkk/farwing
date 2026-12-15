@@ -604,6 +604,7 @@ pub(super) async fn publish_state(
     let mut last_microphone = None;
     let mut last_audio_quality = None;
     let mut last_grants = None;
+    let mut last_locked = None;
     let mut revision = None;
     // The process reads the displays once a second for every participant;
     // each one maintains its screens and tracks on every read.
@@ -640,6 +641,7 @@ pub(super) async fn publish_state(
             last_microphone = None;
             last_audio_quality = None;
             last_grants = None;
+            last_locked = None;
         }
         if let Some(hello) = audio.quality_state()
             && last_audio_quality.as_ref() != Some(&hello)
@@ -690,6 +692,24 @@ pub(super) async fn publish_state(
             .await
         {
             last_grants = Some(grants);
+        }
+        // Interactive desktop lock state (used by controllers to guard auto-unlock).
+        if let Some(is_locked) = crate::platform::capture::session_locked()
+            && last_locked != Some(is_locked)
+            && send(
+                false,
+                crate::protocol::host_event::encode(
+                    if is_locked {
+                        crate::protocol::host_event::kind::SESSION_LOCKED
+                    } else {
+                        crate::protocol::host_event::kind::SESSION_UNLOCKED
+                    },
+                    "",
+                ),
+            )
+            .await
+        {
+            last_locked = Some(is_locked);
         }
         let mic = microphone.borrow_and_update().clone();
         let state = microphone_event(last_microphone.as_ref(), &mic);

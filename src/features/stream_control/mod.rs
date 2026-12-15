@@ -325,6 +325,8 @@ struct StreamControlState {
     turn_request: Option<(i64, bool, bool)>,
     /// Capabilities the host put in effect for this participant (`PERMISSIONS`).
     grants: Option<Vec<String>>,
+    /// Host interactive session lock state reported via `HOST_EVENT`.
+    host_locked: Option<bool>,
     device_preferences: crate::features::viewing_settings::DevicePreferences,
     device_preferences_loaded: bool,
     device_preference_updates:
@@ -435,6 +437,7 @@ impl StreamControlHandle {
             remote_notices: 0,
             turn_request: None,
             grants: None,
+            host_locked: None,
             remote_cursor: cursor.clone(),
             cursor_sync_needed: false,
             cursor_desired_capture: true,
@@ -624,6 +627,10 @@ impl StreamControlHandle {
 
     pub(crate) fn diagnostics(&self) -> &crate::diagnostics::remote::Controller {
         &self.diagnostics
+    }
+
+    pub(crate) fn host_locked(&self) -> Option<bool> {
+        lock(&self.shared).host_locked
     }
 
     pub fn snapshot(&self) -> StreamControlSnapshot {

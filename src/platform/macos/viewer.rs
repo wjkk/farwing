@@ -8,6 +8,7 @@ use super::{
     decoder::VideoToolboxDecoder,
     keymap::winit_keycode_to_hid,
     metal_view::MetalPresenter,
+    unlock::{self, UnlockCredential},
 };
 use crate::account::api::Purpose;
 use crate::account::client::AuthenticatedClient;
@@ -83,7 +84,9 @@ pub(crate) struct SharedVideoState {
     status_line: String,
     error: Option<String>,
     host_name: String,
+    host_device_id: String,
     route_details: String,
+    hud_notice: Option<(String, Instant)>,
     stream_control: Option<StreamControlHandle>,
     track_index: i32,
 }
@@ -102,7 +105,9 @@ impl Default for SharedVideoState {
             status_line: "正在连接…".to_owned(),
             error: None,
             host_name: String::new(),
+            host_device_id: String::new(),
             route_details: String::new(),
+            hud_notice: None,
             stream_control: None,
             track_index: 0,
         }
@@ -231,7 +236,7 @@ pub(crate) async fn establish_controller_session(
     let options = ConnectionMediaOptions::default();
     let profile = options.resolve(display_info)?;
 
-    let (mut signal, local_identity, host_name, host_platform, feature_policy, account_guard) =
+    let (mut signal, local_identity, host_name, host_device_id, host_platform, feature_policy, account_guard) =
         match target {
             ConnectTarget::Direct { address, code, ask } => {
                 set_status(&state, &proxy, format!("正在直连 {address}…"));
@@ -245,6 +250,7 @@ pub(crate) async fn establish_controller_session(
                 let connected =
                     direct::client::connect(&target, &local, auth, None, &cancel).await?;
                 let host_name = connected.host.name.clone();
+                let host_device_id = connected.host.device_id.clone();
                 let host_platform = connected.host.platform;
                 let local_id = crate::transport::signal::identity::Local {
                     identity: local.identity,
@@ -254,6 +260,7 @@ pub(crate) async fn establish_controller_session(
                     connected.signal,
                     local_id,
                     host_name,
+                    host_device_id,
                     Some(host_platform),
                     crate::account::feature_ability::FeaturePolicy::direct(),
                     None,
@@ -287,6 +294,7 @@ pub(crate) async fn establish_controller_session(
                     signal,
                     local_id,
                     matched.alias,
+                    matched.device_id,
                     Some(matched.platform),
                     crate::account::feature_ability::FeaturePolicy::direct(),
                     Some(client),
@@ -297,6 +305,7 @@ pub(crate) async fn establish_controller_session(
     {
         let mut s = lock_state(&state);
         s.host_name = host_name.clone();
+        s.host_device_id = host_device_id;
     }
     set_status(&state, &proxy, format!("直连认证通过，正在与 {host_name} 协商编解码…"));
 
@@ -489,6 +498,7 @@ fn spawn_decode_worker(
 /// and embedded inside the native macOS Control Center (`Farwing gui`).
 pub(crate) struct ActiveViewer {
     target: ConnectTarget,
+    proxy: EventLoopProxy<ViewerEvent>,
     state: Arc<Mutex<SharedVideoState>>,
     cancel: CancellationToken,
     bg_thread: Option<std::thread::JoinHandle<()>>,
@@ -498,7 +508,12 @@ pub(crate) struct ActiveViewer {
     auto_control_pending: bool,
     window_focused: bool,
     relative_mouse: bool,
-    hud_notice: Option<(String, Instant)>,
+    auto_unlock_attempted: bool,
+    unlock_in_progress: Arc<AtomicBool>,
+    unlock_drawer_open: bool,
+    unlock_password_input: String,
+    unlock_auto_enabled: bool,
+    unlock_cache: Option<(String, Option<UnlockCredential>)>,
     last_frame_count: u64,
 }
 
@@ -545,6 +560,7 @@ impl ActiveViewer {
 
         Ok(Self {
             target,
+            proxy,
             state,
             cancel,
             bg_thread: Some(bg_thread),
@@ -554,7 +570,12 @@ impl ActiveViewer {
             auto_control_pending: true,
             window_focused: true,
             relative_mouse: false,
-            hud_notice: None,
+            auto_unlock_attempted: false,
+            unlock_in_progress: Arc::new(AtomicBool::new(false)),
+            unlock_drawer_open: false,
+            unlock_password_input: String::new(),
+            unlock_auto_enabled: true,
+            unlock_cache: None,
             last_frame_count: 0,
         })
     }
@@ -626,7 +647,156 @@ impl ActiveViewer {
     }
 
     fn set_hud_notice(&mut self, msg: impl Into<String>) {
-        self.hud_notice = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+        lock_state(&self.state).hud_notice =
+            Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+        let _ = self.proxy.send_event(ViewerEvent::Wake);
+    }
+
+    fn target_vault_key(&self) -> Option<String> {
+        match &self.target {
+            ConnectTarget::Direct { address, .. } => unlock::direct_target_key(address),
+            ConnectTarget::Server { device_query } => unlock::server_target_key(device_query),
+        }
+    }
+
+    fn host_device_id(&self) -> Option<String> {
+        let id = lock_state(&self.state).host_device_id.clone();
+        (!id.is_empty()).then_some(id)
+    }
+
+    fn saved_unlock_cred(&mut self) -> Option<UnlockCredential> {
+        let host_id = self.host_device_id();
+        let target_key = self.target_vault_key();
+        let cache_tag = format!(
+            "{}|{}",
+            host_id.as_deref().unwrap_or(""),
+            target_key.as_deref().unwrap_or("")
+        );
+        if let Some((tag, cred)) = &self.unlock_cache
+            && tag == &cache_tag
+        {
+            return cred.clone();
+        }
+        let loaded = unlock::load_for_host(host_id.as_deref(), target_key.as_deref());
+        if let Some(c) = &loaded {
+            self.unlock_auto_enabled = c.auto_unlock;
+        }
+        self.unlock_cache = Some((cache_tag, loaded.clone()));
+        loaded
+    }
+
+    fn save_unlock_cred(&mut self, password: &str, auto_unlock: bool) -> Result<()> {
+        let cred = UnlockCredential {
+            password: password.to_owned(),
+            auto_unlock,
+        };
+        let mut saved_any = false;
+        if let Some(dk) = self.host_device_id().and_then(|id| unlock::device_key(&id)) {
+            unlock::save(&dk, &cred)?;
+            saved_any = true;
+        }
+        if let Some(tk) = self.target_vault_key() {
+            unlock::save(&tk, &cred)?;
+            saved_any = true;
+        }
+        anyhow::ensure!(saved_any, "无法确定目标主机标识");
+        self.unlock_cache = None;
+        Ok(())
+    }
+
+    fn clear_unlock_cred(&mut self) {
+        if let Some(dk) = self.host_device_id().and_then(|id| unlock::device_key(&id)) {
+            let _ = unlock::delete(&dk);
+        }
+        if let Some(tk) = self.target_vault_key() {
+            let _ = unlock::delete(&tk);
+        }
+        self.unlock_password_input.clear();
+        self.unlock_cache = None;
+    }
+
+    fn trigger_unlock(&mut self, password: String, automatic: bool) {
+        let Some((sc, _)) = self.current_screen_id() else {
+            return;
+        };
+        if sc.mouse().mode() == MouseMode::View {
+            let mode = if self.relative_mouse {
+                MouseMode::Remote
+            } else {
+                MouseMode::Smart
+            };
+            if let Err(error) = sc.set_mouse_mode(mode) {
+                self.set_hud_notice(format!("无法开启控制：{error:#}"));
+                return;
+            }
+            self.controlling = true;
+            self.auto_control_pending = false;
+        }
+        if self
+            .unlock_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.set_hud_notice("正在执行解锁，请稍候…");
+            return;
+        }
+        self.set_hud_notice(if automatic {
+            "检测到 Windows 锁屏，正在自动解锁…"
+        } else {
+            "正在发送一键解锁…"
+        });
+        let flag = Arc::clone(&self.unlock_in_progress);
+        let state = Arc::clone(&self.state);
+        let proxy = self.proxy.clone();
+        let cancel = self.cancel.clone();
+        let spawn = std::thread::Builder::new()
+            .name("macos-win-unlock".into())
+            .spawn(move || {
+                let res = unlock::run_unlock_sequence(sc, INPUT_OWNER, password, cancel, automatic);
+                flag.store(false, Ordering::Release);
+                let notice = match res {
+                    Ok(()) => {
+                        if automatic {
+                            "已发送自动解锁密码".to_owned()
+                        } else {
+                            "已发送解锁密码".to_owned()
+                        }
+                    }
+                    Err(error) => format!("解锁失败：{error:#}"),
+                };
+                lock_state(&state).hud_notice =
+                    Some((notice, Instant::now() + Duration::from_secs(5)));
+                let _ = proxy.send_event(ViewerEvent::Wake);
+            });
+        if let Err(error) = spawn {
+            self.unlock_in_progress.store(false, Ordering::Release);
+            self.set_hud_notice(format!("启动解锁线程失败：{error}"));
+        }
+    }
+
+    fn maybe_auto_unlock(&mut self, controlling: bool, sc: Option<&StreamControlHandle>) {
+        if self.auto_unlock_attempted || !controlling || self.unlock_drawer_open {
+            return;
+        }
+        let Some(sc) = sc else {
+            return;
+        };
+        if !sc.mouse().supports_system_commands() {
+            return;
+        }
+        // Strict safety guard: ONLY auto-type when the host explicitly reports
+        // it is on the lock/sign-in screen (`Some(true)`).
+        if sc.host_locked() != Some(true) {
+            return;
+        }
+        let Some(cred) = self.saved_unlock_cred() else {
+            return;
+        };
+        if !cred.auto_unlock {
+            return;
+        }
+        self.auto_unlock_attempted = true;
+        self.trigger_unlock(cred.password, true);
     }
 
     fn maybe_auto_enable_control(&mut self, has_frame: bool) {
@@ -722,8 +892,14 @@ impl ActiveViewer {
         win: &Window,
         embedded: bool,
     ) -> ViewerAction {
-        let (frame, host_name, codec_label, hw_dec, fps, dec_ms, route, status_line, error_msg, sc_opt) = {
-            let s = lock_state(&self.state);
+        let (frame, host_name, codec_label, hw_dec, fps, dec_ms, route, status_line, error_msg, sc_opt, hud_notice) = {
+            let mut s = lock_state(&self.state);
+            if s.hud_notice
+                .as_ref()
+                .is_some_and(|(_, until)| Instant::now() >= *until)
+            {
+                s.hud_notice = None;
+            }
             (
                 s.latest.clone(),
                 s.host_name.clone(),
@@ -735,6 +911,7 @@ impl ActiveViewer {
                 s.status_line.clone(),
                 s.error.clone(),
                 s.stream_control.clone(),
+                s.hud_notice.as_ref().map(|(msg, _)| msg.clone()),
             )
         };
         let has_sc = sc_opt.is_some();
@@ -744,21 +921,23 @@ impl ActiveViewer {
         let sas_available = sc_opt
             .as_ref()
             .is_some_and(|sc| sc.peer_supports(crate::protocol::peer::feature::INPUT_SAS));
+        let host_locked = sc_opt.as_ref().and_then(|sc| sc.host_locked());
 
         self.maybe_auto_enable_control(frame.is_some() && error_msg.is_none());
         let controlling = self.sync_control_state();
-        if self
-            .hud_notice
-            .as_ref()
-            .is_some_and(|(_, until)| Instant::now() >= *until)
-        {
-            self.hud_notice = None;
-        }
-        let hud_notice = self.hud_notice.as_ref().map(|(msg, _)| msg.clone());
+        self.maybe_auto_unlock(controlling, sc_opt.as_ref());
+        let saved_cred = if supports_sys_cmd {
+            self.saved_unlock_cred()
+        } else {
+            None
+        };
+        let unlock_busy = self.unlock_in_progress.load(Ordering::Acquire);
 
         let mut want_toggle_control = false;
         let mut want_toggle_relative = false;
         let mut want_send_sas = false;
+        let mut want_one_click_unlock = false;
+        let mut want_toggle_unlock_drawer = false;
         let mut want_toggle_fullscreen = false;
         let mut want_disconnect = false;
         let mut want_retry = false;
@@ -803,6 +982,28 @@ impl ActiveViewer {
                                 );
                             if btn.clicked() {
                                 want_send_sas = true;
+                            }
+                            let pwd_label = if saved_cred.is_some() {
+                                "锁屏密码✓"
+                            } else {
+                                "锁屏密码"
+                            };
+                            if ui
+                                .selectable_label(self.unlock_drawer_open, pwd_label)
+                                .clicked()
+                            {
+                                want_toggle_unlock_drawer = true;
+                            }
+                            let unlock_label = if unlock_busy { "解锁中…" } else { "一键解锁" };
+                            let unlock_btn = ui
+                                .add_enabled(!unlock_busy, egui::Button::new(unlock_label))
+                                .on_hover_text(if saved_cred.is_some() {
+                                    "使用已保存的 Windows 密码发送 Ctrl+Alt+Del 并自动输入解锁"
+                                } else {
+                                    "尚未保存此主机的 Windows 密码，点击打开设置"
+                                });
+                            if unlock_btn.clicked() {
+                                want_one_click_unlock = true;
                             }
                         }
                     }
@@ -855,6 +1056,99 @@ impl ActiveViewer {
                 });
             });
 
+        // Inline unlock password drawer right below HUD bar (local-only keyboard input)
+        if supports_sys_cmd && self.unlock_drawer_open {
+            let mut want_save_only = false;
+            let mut want_save_and_unlock = false;
+            let mut want_clear_pwd = false;
+            let mut want_close_drawer = false;
+            egui::Panel::top("farwing_macos_unlock_drawer")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(24, 30, 40, 240))
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Windows 登录密码：")
+                                .color(egui::Color32::WHITE),
+                        );
+                        let hint = if saved_cred.is_some() {
+                            "已保存（留空沿用旧密码，输入则更新）"
+                        } else {
+                            "输入 Windows 登录密码（仅存本机 0600 保险库）"
+                        };
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.unlock_password_input)
+                                .password(true)
+                                .hint_text(hint)
+                                .desired_width(240.0),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            want_save_and_unlock = true;
+                        }
+                        ui.checkbox(&mut self.unlock_auto_enabled, "下次锁屏自动解锁");
+                        if ui.button("保存并解锁").clicked() {
+                            want_save_and_unlock = true;
+                        }
+                        if ui.button("仅保存").clicked() {
+                            want_save_only = true;
+                        }
+                        if saved_cred.is_some() && ui.button("清除").clicked() {
+                            want_clear_pwd = true;
+                        }
+                        if ui.button("收起").clicked() {
+                            want_close_drawer = true;
+                        }
+                        let lock_tag = match host_locked {
+                            Some(true) => "状态：远端已锁屏",
+                            Some(false) => "状态：远端已解锁",
+                            None => "状态：旧版被控端（仅支持手动一键解锁）",
+                        };
+                        ui.label(
+                            egui::RichText::new(lock_tag)
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(155, 168, 186)),
+                        );
+                    });
+                });
+
+            if want_clear_pwd {
+                self.clear_unlock_cred();
+                self.set_hud_notice("已清除本机保存的解锁密码");
+            }
+            if want_save_only || want_save_and_unlock {
+                let effective_pwd = if !self.unlock_password_input.is_empty() {
+                    Some(self.unlock_password_input.clone())
+                } else {
+                    saved_cred.as_ref().map(|c| c.password.clone())
+                };
+                match effective_pwd {
+                    Some(pwd) => match self.save_unlock_cred(&pwd, self.unlock_auto_enabled) {
+                        Ok(()) => {
+                            self.unlock_password_input.clear();
+                            self.unlock_drawer_open = false;
+                            if want_save_and_unlock {
+                                self.trigger_unlock(pwd, false);
+                            } else {
+                                self.set_hud_notice("已保存 Windows 解锁密码到本机保险库");
+                            }
+                        }
+                        Err(error) => {
+                            self.set_hud_notice(format!("保存失败：{error:#}"));
+                        }
+                    },
+                    None => {
+                        self.set_hud_notice("请先输入 Windows 登录密码");
+                    }
+                }
+            }
+            if want_close_drawer {
+                self.unlock_drawer_open = false;
+            }
+        }
+
         // Center status/error banner when no video frame has arrived yet
         if frame.is_none() || error_msg.is_some() {
             egui::CentralPanel::default()
@@ -901,6 +1195,18 @@ impl ActiveViewer {
         if want_send_sas {
             self.send_ctrl_alt_del();
         }
+        if want_toggle_unlock_drawer {
+            self.unlock_drawer_open = !self.unlock_drawer_open;
+        }
+        if want_one_click_unlock {
+            if let Some(cred) = self.saved_unlock_cred() {
+                self.unlock_drawer_open = false;
+                self.trigger_unlock(cred.password, false);
+            } else {
+                self.unlock_drawer_open = true;
+                self.set_hud_notice("请先输入并保存此 Windows 主机的登录密码");
+            }
+        }
         if want_toggle_control {
             self.toggle_control();
         }
@@ -928,8 +1234,10 @@ impl ActiveViewer {
         // always reach the remote desktop instead of re-triggering toolbar buttons.
         if frame.is_some()
             && error_msg.is_none()
+            && !self.unlock_drawer_open
             && (want_toggle_hud
                 || want_send_sas
+                || want_one_click_unlock
                 || want_toggle_control
                 || want_toggle_relative
                 || want_toggle_fullscreen)
@@ -997,9 +1305,11 @@ impl ActiveViewer {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                // During active video streaming there are no text inputs in the HUD;
-                // forward physical keys even if egui still had focus on a toolbar button.
-                if (self.is_streaming() || !consumed) && self.sync_control_state() {
+                // Never forward local keystrokes while the unlock password drawer is open.
+                if !self.unlock_drawer_open
+                    && (self.is_streaming() || !consumed)
+                    && self.sync_control_state()
+                {
                     if let PhysicalKey::Code(code) = event.physical_key
                         && let Some(usage) = winit_keycode_to_hid(code)
                         && let Some((sc, _)) = self.current_screen_id()

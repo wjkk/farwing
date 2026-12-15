@@ -1,0 +1,325 @@
+//! macOS controller-side Windows lock-screen unlock helper.
+//!
+//! Stores per-host unlock credentials in the owner-only (`0o700`/`0o600`) local
+//! macOS vault (`farwing.unlock:*`), validates US-ASCII HID typing support, and
+//! executes a cancellable, single-shot unlock sequence (`Ctrl+Alt+Del` SAS ->
+//! wait for LogonUI -> clear CapsLock -> HID keystrokes -> Enter).
+use super::vault;
+use crate::features::remote_input::SystemCommand;
+use crate::features::stream_control::StreamControlHandle;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const SERVICE: &str = "farwing.unlock";
+const HID_ENTER: u32 = 0x28;
+const HID_SPACE: u32 = 0x2C;
+const HID_LEFT_SHIFT: u32 = 0xE1;
+const MAX_PASSWORD_LEN: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnlockCredential {
+    pub password: String,
+    pub auto_unlock: bool,
+}
+
+impl fmt::Debug for UnlockCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockCredential")
+            .field("password", &"[REDACTED]")
+            .field("auto_unlock", &self.auto_unlock)
+            .finish()
+    }
+}
+
+/// Normalize a direct address (e.g. `154.40.43.66` or `154.40.43.66:28890`) into
+/// a stable vault lookup key.
+pub(crate) fn direct_target_key(address: &str) -> Option<String> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = crate::transport::direct::Target::parse(trimmed)
+        .map(|t| t.to_string())
+        .unwrap_or_else(|_| trimmed.to_ascii_lowercase());
+    Some(format!("direct:{normalized}"))
+}
+
+pub(crate) fn server_target_key(device_query: &str) -> Option<String> {
+    let trimmed = device_query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("server:{}", trimmed.to_ascii_lowercase()))
+}
+
+pub(crate) fn device_key(device_id: &str) -> Option<String> {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("device:{}", trimmed.to_ascii_lowercase()))
+}
+
+pub(crate) fn validate_password(password: &str) -> Result<()> {
+    ensure!(!password.is_empty(), "解锁密码不能为空");
+    ensure!(
+        password.len() <= MAX_PASSWORD_LEN,
+        "解锁密码长度不能超过 {MAX_PASSWORD_LEN} 字符"
+    );
+    for ch in password.chars() {
+        ensure!(
+            ascii_to_hid(ch).is_some(),
+            "自动解锁目前仅支持标准英文键盘可打印 ASCII 字符（字母、数字、常见符号与空格）"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn load(host_key: &str) -> Result<Option<UnlockCredential>> {
+    let key = vault::key(SERVICE, host_key);
+    let Some(bytes) = vault::read(&key)? else {
+        return Ok(None);
+    };
+    let cred: UnlockCredential =
+        serde_json::from_slice(&bytes).context("解析已保存的解锁配置失败")?;
+    Ok(Some(cred))
+}
+
+pub(crate) fn load_for_host(
+    host_device_id: Option<&str>,
+    target_key: Option<&str>,
+) -> Option<UnlockCredential> {
+    if let Some(dk) = host_device_id.and_then(device_key)
+        && let Ok(Some(cred)) = load(&dk)
+    {
+        return Some(cred);
+    }
+    if let Some(tk) = target_key
+        && let Ok(Some(cred)) = load(tk)
+    {
+        return Some(cred);
+    }
+    None
+}
+
+pub(crate) fn save(host_key: &str, cred: &UnlockCredential) -> Result<()> {
+    validate_password(&cred.password)?;
+    let bytes = serde_json::to_vec(cred).context("序列化解锁配置失败")?;
+    vault::write(&vault::key(SERVICE, host_key), Some(&bytes))
+}
+
+pub(crate) fn delete(host_key: &str) -> Result<()> {
+    vault::write(&vault::key(SERVICE, host_key), None)
+}
+
+/// Map a printable US-ASCII character (`0x20..=0x7E`) to `(usb_hid_usage, shift_needed)`.
+pub(crate) fn ascii_to_hid(ch: char) -> Option<(u32, bool)> {
+    if !ch.is_ascii() {
+        return None;
+    }
+    let b = ch as u8;
+    let pair = match b {
+        b'a'..=b'z' => (0x04 + u32::from(b - b'a'), false),
+        b'A'..=b'Z' => (0x04 + u32::from(b - b'A'), true),
+        b'1'..=b'9' => (0x1E + u32::from(b - b'1'), false),
+        b'0' => (0x27, false),
+        b'!' => (0x1E, true),
+        b'@' => (0x1F, true),
+        b'#' => (0x20, true),
+        b'$' => (0x21, true),
+        b'%' => (0x22, true),
+        b'^' => (0x23, true),
+        b'&' => (0x24, true),
+        b'*' => (0x25, true),
+        b'(' => (0x26, true),
+        b')' => (0x27, true),
+        b' ' => (HID_SPACE, false),
+        b'-' => (0x2D, false),
+        b'_' => (0x2D, true),
+        b'=' => (0x2E, false),
+        b'+' => (0x2E, true),
+        b'[' => (0x2F, false),
+        b'{' => (0x2F, true),
+        b']' => (0x30, false),
+        b'}' => (0x30, true),
+        b'\\' => (0x31, false),
+        b'|' => (0x31, true),
+        b';' => (0x33, false),
+        b':' => (0x33, true),
+        b'\'' => (0x34, false),
+        b'"' => (0x34, true),
+        b'`' => (0x35, false),
+        b'~' => (0x35, true),
+        b',' => (0x36, false),
+        b'<' => (0x36, true),
+        b'.' => (0x37, false),
+        b'>' => (0x37, true),
+        b'/' => (0x38, false),
+        b'?' => (0x38, true),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+fn sleep_checked(
+    total: Duration,
+    cancel: &CancellationToken,
+    sc: &StreamControlHandle,
+    automatic: bool,
+) -> bool {
+    let slice = Duration::from_millis(50);
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        if automatic && sc.host_locked() == Some(false) {
+            return false;
+        }
+        let step = remaining.min(slice);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    !cancel.is_cancelled() && !(automatic && sc.host_locked() == Some(false))
+}
+
+/// Run the Windows lock-screen unlock sequence on a helper thread.
+///
+/// When `automatic` is true, refuses to type unless the host explicitly reports
+/// `host_locked() == Some(true)` and aborts immediately if the host unlocks
+/// before typing completes.
+pub(crate) fn run_unlock_sequence(
+    sc: StreamControlHandle,
+    owner: u64,
+    password: String,
+    cancel: CancellationToken,
+    automatic: bool,
+) -> Result<()> {
+    validate_password(&password)?;
+    if !sc.mouse().supports_system_commands() {
+        bail!("当前被控端不是 Windows，无法执行 Windows 解锁");
+    }
+    if automatic && sc.host_locked() != Some(true) {
+        bail!("远端当前未处于锁屏状态，已跳过自动解锁");
+    }
+
+    // Step 1: Dismiss lock curtain / invoke Ctrl+Alt+Del (SAS) on Windows Server.
+    if sc.peer_supports(crate::protocol::peer::feature::INPUT_SAS) {
+        sc.mouse().system_command(owner, SystemCommand::Sas)?;
+    } else {
+        // Non-service host without SAS: tap Space to dismiss non-CAD lock curtain.
+        sc.mouse().key(owner, HID_SPACE, true);
+        std::thread::sleep(Duration::from_millis(25));
+        sc.mouse().key(owner, HID_SPACE, false);
+    }
+
+    // Step 2: Wait for Windows LogonUI password field to appear & take focus.
+    if !sleep_checked(Duration::from_millis(950), &cancel, &sc, automatic) {
+        return Ok(());
+    }
+
+    // Step 3: Ensure CapsLock is off before typing case-sensitive password characters.
+    sc.mouse().sync_locks(owner, [false, false, false]);
+    if !sleep_checked(Duration::from_millis(60), &cancel, &sc, automatic) {
+        return Ok(());
+    }
+
+    // Step 4: Type password via physical USB HID keycodes.
+    let mut shift_held = false;
+    for ch in password.chars() {
+        if cancel.is_cancelled() || (automatic && sc.host_locked() == Some(false)) {
+            if shift_held {
+                sc.mouse().key(owner, HID_LEFT_SHIFT, false);
+            }
+            return Ok(());
+        }
+        let Some((usage, need_shift)) = ascii_to_hid(ch) else {
+            continue;
+        };
+        if need_shift != shift_held {
+            sc.mouse().key(owner, HID_LEFT_SHIFT, need_shift);
+            shift_held = need_shift;
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if !sc.mouse().key(owner, usage, true) {
+            if shift_held {
+                sc.mouse().key(owner, HID_LEFT_SHIFT, false);
+            }
+            bail!("远端键盘输入暂不可用，解锁已中止");
+        }
+        std::thread::sleep(Duration::from_millis(18));
+        sc.mouse().key(owner, usage, false);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if shift_held {
+        sc.mouse().key(owner, HID_LEFT_SHIFT, false);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Step 5: Submit password with Enter.
+    if !sleep_checked(Duration::from_millis(60), &cancel, &sc, automatic) {
+        return Ok(());
+    }
+    sc.mouse().key(owner, HID_ENTER, true);
+    std::thread::sleep(Duration::from_millis(25));
+    sc.mouse().key(owner, HID_ENTER, false);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_printable_ascii_chars_map_to_valid_hid_usages() {
+        for b in 0x20u8..=0x7Eu8 {
+            let ch = b as char;
+            let mapped = ascii_to_hid(ch);
+            assert!(mapped.is_some(), "missing HID mapping for ASCII {:?}", ch);
+            let (usage, _) = mapped.unwrap();
+            assert!(
+                (0x04..=0x38).contains(&usage),
+                "unexpected HID usage {usage:#x} for {:?}",
+                ch
+            );
+        }
+        assert_eq!(ascii_to_hid('a'), Some((0x04, false)));
+        assert_eq!(ascii_to_hid('A'), Some((0x04, true)));
+        assert_eq!(ascii_to_hid('1'), Some((0x1E, false)));
+        assert_eq!(ascii_to_hid('!'), Some((0x1E, true)));
+        assert_eq!(ascii_to_hid('0'), Some((0x27, false)));
+        assert_eq!(ascii_to_hid(')'), Some((0x27, true)));
+        assert_eq!(ascii_to_hid(' '), Some((HID_SPACE, false)));
+        assert_eq!(ascii_to_hid('中'), None);
+        assert_eq!(ascii_to_hid('\n'), None);
+    }
+
+    #[test]
+    fn password_validation_and_debug_redaction() {
+        assert!(validate_password("P@ssw0rd!2026").is_ok());
+        assert!(validate_password("").is_err());
+        assert!(validate_password("密码123").is_err());
+        let cred = UnlockCredential {
+            password: "SuperSecretPassword!".to_owned(),
+            auto_unlock: true,
+        };
+        let dbg = format!("{cred:?}");
+        assert!(!dbg.contains("SuperSecretPassword"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn direct_target_key_normalizes_default_port() {
+        assert_eq!(
+            direct_target_key("154.40.43.66"),
+            Some("direct:154.40.43.66:28890".to_owned())
+        );
+        assert_eq!(
+            direct_target_key("154.40.43.66:28890"),
+            Some("direct:154.40.43.66:28890".to_owned())
+        );
+    }
+}

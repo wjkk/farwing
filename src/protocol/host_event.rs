@@ -28,6 +28,10 @@ pub(crate) mod kind {
     /// The interactive Windows session changed (user switch, remote desktop).
     pub const SESSION_SWITCH: i32 = 5;
     pub const DISPLAY_CHANGING: i32 = 6;
+    /// The host's interactive desktop is locked or at the sign-in screen.
+    pub const SESSION_LOCKED: i32 = 7;
+    /// The host's interactive desktop is unlocked and signed in.
+    pub const SESSION_UNLOCKED: i32 = 8;
 }
 
 pub(crate) fn encode(kind: i32, actor: impl Into<String>) -> Vec<u8> {

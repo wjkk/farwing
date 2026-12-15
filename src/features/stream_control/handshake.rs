@@ -43,6 +43,7 @@ impl StreamControlHandle {
             self.clipboard.suspend();
             state.peer = Default::default();
             state.grants = None;
+            state.host_locked = None;
             state.annotation.disconnect();
             for (id, waiting) in state.requests.drain() {
                 self.settle(
@@ -299,6 +300,12 @@ impl StreamControlHandle {
                 } else {
                     (t().features.host_display_changed_by)(&actor)
                 });
+            }
+            kind::SESSION_LOCKED => {
+                state.host_locked = Some(true);
+            }
+            kind::SESSION_UNLOCKED => {
+                state.host_locked = Some(false);
             }
             _ => {}
         }

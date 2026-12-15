@@ -20,5 +20,6 @@ pub(crate) mod service;
 pub(crate) mod source;
 pub(crate) mod tcc;
 pub(crate) mod transfer;
+pub(crate) mod unlock;
 pub(crate) mod vault;
 pub(crate) mod viewer;
