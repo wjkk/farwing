@@ -68,6 +68,8 @@ enum DirectAuthMode {
     Ask,
 }
 
+pub(super) const CONTROL_CENTER_MIN: LogicalSize<f64> = LogicalSize::new(820., 540.);
+
 pub(super) fn tr<'a>(zh: &'a str, en: &'a str) -> &'a str {
     match crate::i18n::language() {
         crate::i18n::Language::ZhCn => zh,
@@ -369,7 +371,10 @@ impl MacGuiApp {
 
     fn stop_viewer_and_return(&mut self) {
         self.update_record(true);
-        if let Some(viewer) = self.viewer.take() {
+        if let Some(mut viewer) = self.viewer.take() {
+            if let Some(win) = &self.window {
+                viewer.restore_window(win, true);
+            }
             viewer.stop_async();
         }
         if let Some(win) = &self.window {
@@ -1782,7 +1787,7 @@ impl MacGuiApp {
         let ctx = self.egui_ctx.clone();
         let full_output = ctx.run_ui(raw_input, |ui| {
             if let Some(viewer) = self.viewer.as_mut() {
-                viewer_action = viewer.draw_ui(ui, &win, true);
+                viewer_action = viewer.draw_ui(ui, &win, true, video_frame.as_ref());
             } else {
                 self.draw_launcher_ui(ui);
             }
@@ -1792,11 +1797,11 @@ impl MacGuiApp {
         let primitives = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
         presenter.apply_textures_delta(&full_output.textures_delta);
         let top_inset_px = self.viewer.as_ref().map_or(0.0, ActiveViewer::top_inset_px);
-        let norm_rect = presenter.render(video_frame.as_ref(), &primitives, top_inset_px);
+        presenter.render(video_frame.as_ref(), &primitives, top_inset_px);
         presenter.free_textures(&full_output.textures_delta.free);
 
         if let Some(viewer) = self.viewer.as_mut() {
-            viewer.set_video_norm_rect(&win, norm_rect);
+            viewer.sync_cursor(&win);
         }
 
         self.presenter = Some(presenter);
@@ -1822,7 +1827,7 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
         let attrs = WindowAttributes::default()
             .with_title("Farwing")
             .with_inner_size(LogicalSize::new(1040.0, 680.0))
-            .with_min_inner_size(LogicalSize::new(820.0, 540.0));
+            .with_min_inner_size(CONTROL_CENTER_MIN);
         let win = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(error) => {
@@ -1864,7 +1869,13 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
         self.sync_tray();
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, ViewerEvent::Wake: ViewerEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewerEvent) {
+        if let ViewerEvent::Popout(id) = event {
+            if let Some(viewer) = &self.viewer {
+                viewer.redraw_popout(id);
+            }
+            return;
+        }
         if self.host_cancel.is_some() {
             let stopped = {
                 let shared = lock_shared(&self.shared);
@@ -1908,9 +1919,15 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.window.as_ref().is_none_or(|win| win.id() != window_id) {
+            if let Some(viewer) = &mut self.viewer {
+                viewer.popout_event(window_id, &event);
+            }
+            return;
+        }
         if let (Some(win), Some(viewer)) = (self.window.as_ref(), self.viewer.as_mut())
             && viewer.handle_file_event(win, &event)
         {
@@ -1989,6 +2006,7 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(viewer) = self.viewer.as_mut() {
+            viewer.update_popouts(event_loop);
             let refresh = viewer.refresh_interval();
             if viewer.is_cancelled() {
                 self.stop_viewer_and_return();

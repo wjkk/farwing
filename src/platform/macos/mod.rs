@@ -24,3 +24,4 @@ mod tray;
 pub(crate) mod unlock;
 pub(crate) mod vault;
 pub(crate) mod viewer;
+mod viewer_annotation;

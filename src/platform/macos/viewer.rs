@@ -1,7 +1,7 @@
 //! Native macOS Viewer (Controller):
 //! - Direct TLS 1.3 or Farwing Server signaling + WebRTC `NativePeer`
 //! - Dedicated Apple VideoToolbox hardware H.264 / HEVC decode thread
-//! - Zero-copy `CVPixelBuffer` (NV12) -> `CVMetalTextureCache` -> `CAMetalLayer` presenter
+//! - Zero-copy `CVPixelBuffer` -> `CVMetalTextureCache` -> SDR / EDR `CAMetalLayer` presenter
 //! - `winit` + `egui-winit` HUD & physical HID keyboard / mouse / wheel input capture
 #[path = "viewer_panels.rs"]
 mod viewer_panels;
@@ -19,6 +19,7 @@ use super::{
     keymap::map_macos_key_for_remote,
     metal_view::MetalPresenter,
     unlock::{self, UnlockCredential},
+    viewer_annotation::{self, Gesture, Tools},
 };
 use crate::account::api::Purpose;
 use crate::account::client::AuthenticatedClient;
@@ -51,7 +52,7 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, PhysicalKey},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId},
+    window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId, WindowLevel},
 };
 
 const INPUT_OWNER: u64 = 1;
@@ -108,6 +109,7 @@ pub(crate) enum ViewerAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ViewerDrawer {
     None,
+    Annotation,
     Display,
     Audio,
     Unlock,
@@ -124,6 +126,13 @@ impl ViewerDrawer {
 
 enum ViewerCommand {
     SwitchScreen(i32),
+    OpenPopout {
+        screen: i32,
+        window: WindowId,
+        state: Arc<Mutex<SharedVideoState>>,
+        ready: oneshot::Sender<Result<DecodeWorker>>,
+    },
+    ClosePopout(i32),
 }
 
 pub(crate) struct SharedVideoState {
@@ -171,6 +180,7 @@ impl Default for SharedVideoState {
 #[derive(Debug, Clone)]
 pub(crate) enum ViewerEvent {
     Wake,
+    Popout(WindowId),
 }
 
 fn lock_state(s: &Mutex<SharedVideoState>) -> std::sync::MutexGuard<'_, SharedVideoState> {
@@ -460,6 +470,7 @@ async fn establish_controller_session(
 
     let route = peer.selected_route_details().await.unwrap_or_default();
     sc.network_control().connected(true);
+    sc.annotation_register(INPUT_OWNER);
 
     {
         let mut s = lock_state(&state);
@@ -541,6 +552,7 @@ async fn spawn_decode_worker(
     track: &VideoTrackSource,
     state: Arc<Mutex<SharedVideoState>>,
     proxy: EventLoopProxy<ViewerEvent>,
+    wake_event: ViewerEvent,
 ) -> Result<DecodeWorker> {
     let (sender, mut rx) = mpsc::unbounded_channel::<EncodedVideoFrame>();
     let (done, finished) = oneshot::channel();
@@ -618,7 +630,7 @@ async fn spawn_decode_worker(
                                 sc.topology_frame_presented(id, frame.received_at);
                             }
                         }
-                        let _ = proxy.send_event(ViewerEvent::Wake);
+                        let _ = proxy.send_event(wake_event.clone());
                     }
                     Ok(None) => frame.completion.complete(VideoDecodeResult::Decoded),
                     Err(error) => {
@@ -652,16 +664,16 @@ pub(crate) struct ActiveViewer {
     state: Arc<Mutex<SharedVideoState>>,
     cancel: CancellationToken,
     bg_thread: Option<std::thread::JoinHandle<()>>,
-    video_norm_rect: [f32; 4],
+    input: WindowInput,
+    tools: Tools,
+    secondary: HashMap<WindowId, SecondaryWindow>,
+    popout_request: Option<i32>,
+    mini_restore: Option<LogicalSize<f64>>,
     top_inset_px: f32,
     hud_expanded: bool,
     controlling: bool,
     auto_control_pending: bool,
-    window_focused: bool,
     relative_mouse: bool,
-    pressed_buttons: u32,
-    pressed_keys: HashMap<KeyCode, u32>,
-    pointer: Option<(f64, f64)>,
     swap_cmd_ctrl: bool,
     invert_scroll: bool,
     generation: u64,
@@ -740,16 +752,16 @@ impl ActiveViewer {
             state,
             cancel,
             bg_thread: Some(bg_thread),
-            video_norm_rect: [0.0, 0.0, 1.0, 1.0],
+            input: WindowInput::new(INPUT_OWNER),
+            tools: Tools::default(),
+            secondary: HashMap::new(),
+            popout_request: None,
+            mini_restore: None,
             top_inset_px: 0.0,
             hud_expanded: true,
             controlling: false,
             auto_control_pending: true,
-            window_focused: true,
             relative_mouse: defaults.relative_mouse,
-            pressed_buttons: 0,
-            pressed_keys: HashMap::new(),
-            pointer: None,
             swap_cmd_ctrl: defaults.swap_cmd_ctrl,
             invert_scroll: defaults.invert_scroll,
             generation: 0,
@@ -798,6 +810,7 @@ impl ActiveViewer {
     }
 
     pub(crate) fn stop_async(mut self) {
+        self.secondary.clear();
         self.cancel.cancel();
         if let Some(handle) = self.bg_thread.take() {
             // Detach cleanup onto a short helper thread so UI returns immediately
@@ -814,10 +827,10 @@ impl ActiveViewer {
         lock_state(&self.state).latest.clone()
     }
 
-    pub(crate) fn set_video_norm_rect(&mut self, win: &Window, rect: [f32; 4]) {
-        self.video_norm_rect = rect;
-        // egui-winit may have set the cursor while handling platform output.
-        self.sync_cursor(win);
+    pub(crate) fn sync_cursor(&self, win: &Window) {
+        if let Some((sc, _)) = self.current_screen_id() {
+            self.input.sync_cursor(win, &sc);
+        }
     }
 
     pub(crate) fn top_inset_px(&self) -> f32 {
@@ -841,6 +854,13 @@ impl ActiveViewer {
     }
 
     pub(crate) fn refresh_interval(&self) -> Duration {
+        if self.current_screen_id().is_some_and(|(sc, _)| {
+            let snap = sc.annotation_snapshot();
+            snap.enabled || snap.busy || sc.participants().next_frame().is_some()
+                || sc.participants().pointer_retry().is_some()
+        }) {
+            return Duration::from_millis(16);
+        }
         if matches!(self.drawer, ViewerDrawer::Audio | ViewerDrawer::Files | ViewerDrawer::Ports)
             || self.pulling_clipboard.is_some()
             || self.perf_overlay_open
@@ -852,50 +872,30 @@ impl ActiveViewer {
         }
     }
 
-    fn pointer_over_video(&self, win: &Window) -> bool {
-        self.window_focused
-            && self
-                .pointer
-                .is_some_and(|(x, y)| self.map_cursor_to_remote(win, x, y).is_some())
-    }
-
-    fn sync_cursor(&self, win: &Window) {
-        let mut icon = CursorIcon::Default;
-        let mut visible = true;
-        if self.controlling
-            && self.pointer_over_video(win)
-            && self.is_streaming()
-            && let Some((sc, _)) = self.current_screen_id()
-            && sc.mouse().mode() == MouseMode::Local
-        {
-            if let Some(cursor) = sc.remote_cursor() {
-                icon = map_remote_cursor_icon(cursor.image.system_type);
+    pub(super) fn restore_window(&mut self, win: &Window, embedded: bool) {
+        win.set_window_level(WindowLevel::Normal);
+        if let Some(size) = self.mini_restore.take() {
+            if embedded {
+                win.set_min_inner_size(Some(super::gui::CONTROL_CENTER_MIN));
             }
-            visible = !sc.remote_cursor_hidden();
+            let _ = win.request_inner_size(size);
         }
-        win.set_cursor(icon);
-        win.set_cursor_visible(visible);
     }
 
-    fn map_cursor_to_remote(&self, win: &Window, px_x: f64, px_y: f64) -> Option<(f64, f64)> {
-        let size = win.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return None;
+    fn toggle_mini(&mut self, win: &Window, embedded: bool) {
+        if self.mini_restore.is_some() {
+            self.restore_window(win, embedded);
+            return;
         }
-        let nx = px_x / f64::from(size.width);
-        let ny = px_y / f64::from(size.height);
-        let [left, top, right, bottom] = self.video_norm_rect;
-        let rw = f64::from(right - left);
-        let rh = f64::from(bottom - top);
-        if px_y <= f64::from(self.top_inset_px)
-            || !(f64::from(left)..f64::from(right)).contains(&nx)
-            || !(f64::from(top)..f64::from(bottom)).contains(&ny)
-        {
-            return None;
+        self.mini_restore = Some(win.inner_size().to_logical(win.scale_factor()));
+        if win.fullscreen().is_some() {
+            win.set_fullscreen(None);
         }
-        let ux = ((nx - f64::from(left)) / rw).clamp(0.0, 1.0 - 1e-6);
-        let uy = ((ny - f64::from(top)) / rh).clamp(0.0, 1.0 - 1e-6);
-        Some((ux, uy))
+        win.set_min_inner_size(None::<LogicalSize<f64>>);
+        win.set_window_level(WindowLevel::AlwaysOnTop);
+        let _ = win.request_inner_size(LogicalSize::new(480., 300.));
+        self.hud_expanded = false;
+        self.drawer = ViewerDrawer::None;
     }
 
     fn is_streaming(&self) -> bool {
@@ -1062,16 +1062,13 @@ impl ActiveViewer {
     }
 
     fn maybe_confirm_neutral(&self, sc: &StreamControlHandle) {
-        if sc.mouse().waiting_for_neutral()
-            && self.pressed_buttons == 0
-            && self.pressed_keys.is_empty()
-        {
-            sc.mouse().confirm_neutral(sc.mouse().activation_generation());
+        if self.input.focused {
+            self.input.confirm_neutral(sc.mouse());
         }
     }
 
     fn maybe_auto_enable_control(&mut self, has_frame: bool) {
-        if !has_frame || !self.auto_control_pending || !self.window_focused {
+        if !has_frame || !self.auto_control_pending || !self.input.focused {
             return;
         }
         let Some((sc, _)) = self.current_screen_id() else {
@@ -1212,135 +1209,293 @@ impl ActiveViewer {
         true
     }
 
-    pub(crate) fn handle_window_event(
-        &mut self,
-        win: &Window,
-        event: &WindowEvent,
-        consumed: bool,
-    ) {
-        match event {
-            WindowEvent::CursorLeft { .. } => {
-                self.pointer = None;
-                self.sync_cursor(win);
+    pub(crate) fn handle_window_event(&mut self, win: &Window, event: &WindowEvent, consumed: bool) {
+        if let Some((sc, screen)) = self.current_screen_id() {
+            let result = self.input.handle(win, event, &sc, screen, InputOptions {
+                consumed,
+                block_keys: self.drawer.accepts_text(),
+                swap_cmd_ctrl: self.swap_cmd_ctrl,
+                invert_scroll: self.invert_scroll,
+                tools: self.tools,
+            });
+            if let Err(error) = result {
+                self.set_hud_notice(error.to_string());
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = Some((position.x, position.y));
-                self.sync_cursor(win);
-                if !consumed && self.window_focused && self.sync_control_state() {
-                    if let (Some((ux, uy)), Some((sc, screen_id))) = (
-                        self.map_cursor_to_remote(win, position.x, position.y),
-                        self.current_screen_id(),
-                    ) && !sc.mouse().relative_mode()
-                    {
-                        sc.mouse().absolute(INPUT_OWNER, screen_id, ux, uy);
-                    }
-                }
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let mask = match button {
-                    MouseButton::Left => Some(BUTTONS[0]),
-                    MouseButton::Right => Some(BUTTONS[1]),
-                    MouseButton::Middle => Some(BUTTONS[2]),
-                    MouseButton::Back => Some(BUTTONS[3]),
-                    MouseButton::Forward => Some(BUTTONS[4]),
-                    MouseButton::Other(_) => None,
-                };
-                if let Some(mask) = mask {
-                    let pressed = *state == ElementState::Pressed;
-                    // Confirm neutral BEFORE recording the new press so the very
-                    // first click after control activates is never dropped.
-                    let active = self.sync_control_state();
-                    if pressed {
-                        if consumed || !self.pointer_over_video(win) {
-                            return;
-                        }
-                        self.pressed_buttons |= mask;
-                    } else {
-                        self.pressed_buttons &= !mask;
-                    }
-                    if active && let Some((sc, _)) = self.current_screen_id() {
-                        sc.mouse().button(INPUT_OWNER, mask, pressed);
-                    }
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                if !consumed && self.pointer_over_video(win) && self.sync_control_state() {
-                    let (dx, dy) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => {
-                            ((x * 120.0).round() as i32, (y * 120.0).round() as i32)
-                        }
-                        MouseScrollDelta::PixelDelta(pos) => {
-                            ((pos.x * 3.0).round() as i32, (pos.y * 3.0).round() as i32)
-                        }
-                    };
-                    let (dx, dy) = if self.invert_scroll {
-                        (dx.saturating_neg(), dy.saturating_neg())
-                    } else {
-                        (dx, dy)
-                    };
-                    if (dx != 0 || dy != 0)
-                        && let Some((sc, _)) = self.current_screen_id()
-                    {
-                        sc.mouse().wheel(INPUT_OWNER, dx, dy);
-                    }
-                }
-            }
-            WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(code) = event.physical_key else {
-                    return;
-                };
-                // Confirm neutral before recording the first key. Releases always use
-                // the original press, even across drawer and mapping changes.
-                let forward_allowed = self.sync_control_state()
-                    && self.window_focused
-                    && !self.drawer.accepts_text()
-                    && (self.is_streaming() || !consumed)
-                    && (!event.repeat || self.pressed_keys.contains_key(&code));
-                if let Some((sc, _)) = self.current_screen_id() {
-                    forward_key(
-                        &mut self.pressed_keys,
-                        sc.mouse(),
-                        code,
-                        event.state,
-                        forward_allowed,
-                        self.swap_cmd_ctrl,
-                    );
-                }
-            }
-            WindowEvent::Focused(focused) => {
-                self.window_focused = *focused;
-                self.sync_cursor(win);
-                if !*focused {
-                    self.pressed_buttons = 0;
-                    self.pressed_keys.clear();
-                    if let Some((sc, _)) = self.current_screen_id() {
-                        sc.mouse().pause_owner(INPUT_OWNER);
-                    }
-                }
-            }
-            _ => {}
+        } else if let WindowEvent::Focused(focused) = event {
+            self.input.focused = *focused;
         }
     }
 
     pub(crate) fn handle_device_event(&mut self, event: &DeviceEvent) {
-        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-            && self.window_focused
-            && self
-                .pointer
-                .is_some_and(|(_, y)| y > f64::from(self.top_inset_px))
-            && self.sync_control_state()
-            && let Some((sc, _)) = self.current_screen_id()
-            && sc.mouse().relative_mode()
-        {
-            sc.mouse()
-                .relative(INPUT_OWNER, dx.round() as i32, dy.round() as i32);
+        let DeviceEvent::MouseMotion { delta: (dx, dy) } = event else { return };
+        let Some((sc, _)) = self.current_screen_id() else { return };
+        let focused = self.secondary.values().map(|w| &w.input)
+            .find(|input| input.focused).unwrap_or(&self.input);
+        if focused.position().is_some() && sc.mouse().relative_mode() && !sc.annotation_snapshot().enabled {
+            sc.mouse().relative(focused.owner, dx.round() as i32, dy.round() as i32);
         }
+    }
+}
+
+fn canvas_rect(win: &Window, frame: Option<&CvPixelBuffer>, inset: f32) -> egui::Rect {
+    let Some(pb) = frame else {
+        return egui::Rect::NOTHING;
+    };
+    let size = win.inner_size();
+    let ([left, top, right, bottom], _) =
+        super::metal_view::compute_video_rect(size.width, size.height, pb.width, pb.height, inset);
+    let size = size.to_logical::<f32>(win.scale_factor());
+    egui::Rect::from_min_max(
+        egui::pos2(left * size.width, top * size.height),
+        egui::pos2(right * size.width, bottom * size.height),
+    )
+}
+
+struct InputOptions {
+    consumed: bool,
+    block_keys: bool,
+    swap_cmd_ctrl: bool,
+    invert_scroll: bool,
+    tools: Tools,
+}
+
+struct WindowInput {
+    owner: u64,
+    focused: bool,
+    canvas: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    pressed_buttons: u32,
+    pressed_keys: HashMap<KeyCode, u32>,
+    gesture: Option<Gesture>,
+}
+
+impl WindowInput {
+    fn new(owner: u64) -> Self {
+        Self {
+            owner,
+            focused: true,
+            canvas: egui::Rect::NOTHING,
+            pointer: None,
+            pressed_buttons: 0,
+            pressed_keys: HashMap::new(),
+            gesture: None,
+        }
+    }
+
+    fn position(&self) -> Option<egui::Pos2> {
+        self.pointer.filter(|p| {
+            self.focused
+                && self.canvas.contains(*p)
+                && p.y > self.canvas.top()
+                && p.y < self.canvas.bottom()
+                && p.x < self.canvas.right()
+        })
+    }
+
+    fn normalized(&self) -> Option<[f32; 2]> {
+        let xy = (self.position()? - self.canvas.min) / self.canvas.size();
+        Some([xy.x.min(1. - 1e-6), xy.y.min(1. - 1e-6)])
+    }
+
+    fn overlay(&mut self, ui: &egui::Ui, sc: &StreamControlHandle, screen: i32, rect: egui::Rect) {
+        self.canvas = rect;
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|g| !g.matches(screen, rect) || !sc.annotation_snapshot().enabled)
+        {
+            self.finish(sc, false);
+        }
+        self.share_pointer(sc, screen);
+        if rect.is_positive() {
+            viewer_annotation::paint(ui, sc, screen, rect);
+        }
+    }
+
+    fn share_pointer(&self, sc: &StreamControlHandle, screen: i32) {
+        if !self.focused {
+            return;
+        }
+        if sc.share_pointer()
+            && let Some(position) = self.normalized()
+        {
+            sc.send_pointer(screen, Some(position), None);
+        } else if sc.participants().pointer_screen() == Some(screen) {
+            sc.send_pointer(screen, None, None);
+        }
+    }
+
+    fn sync_cursor(&self, win: &Window, sc: &StreamControlHandle) {
+        let mut icon = CursorIcon::Default;
+        let mut visible = true;
+        if self.position().is_some() {
+            if sc.annotation_snapshot().enabled {
+                icon = CursorIcon::Crosshair;
+            } else if sc.mouse().mode() == MouseMode::Local {
+                if let Some(cursor) = sc.remote_cursor() {
+                    icon = map_remote_cursor_icon(cursor.image.system_type);
+                }
+                visible = !sc.remote_cursor_hidden();
+            }
+        }
+        win.set_cursor(icon);
+        win.set_cursor_visible(visible);
+    }
+
+    fn confirm_neutral(&self, input: &RemoteInput) {
+        if input.waiting_for_neutral() && self.pressed_buttons == 0 && self.pressed_keys.is_empty()
+        {
+            input.confirm_neutral(input.activation_generation());
+        }
+    }
+
+    fn finish(&mut self, sc: &StreamControlHandle, commit: bool) {
+        if let Some(gesture) = self.gesture.take() {
+            gesture.finish(sc, self.owner, commit);
+        }
+    }
+
+    fn handle(
+        &mut self,
+        win: &Window,
+        event: &WindowEvent,
+        sc: &StreamControlHandle,
+        screen: i32,
+        options: InputOptions,
+    ) -> Result<()> {
+        let input = sc.mouse();
+        if self.focused {
+            self.confirm_neutral(input);
+        }
+        let active = input.mode() != MouseMode::View;
+        match event {
+            WindowEvent::Focused(focused) => {
+                self.focused = *focused;
+                if !*focused {
+                    self.finish(sc, false);
+                    self.pressed_buttons = 0;
+                    self.pressed_keys.clear();
+                    input.pause_owner(self.owner);
+                    if sc.participants().pointer_screen() == Some(screen) {
+                        sc.send_pointer(screen, None, None);
+                    }
+                }
+                self.sync_cursor(win, sc);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer = None;
+                self.sync_cursor(win, sc);
+                self.share_pointer(sc, screen);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = position.to_logical::<f32>(win.scale_factor());
+                self.pointer = Some(egui::pos2(pos.x, pos.y));
+                self.sync_cursor(win, sc);
+                self.share_pointer(sc, screen);
+                if let Some(gesture) = &self.gesture {
+                    if let Some(pos) = self.position()
+                        && gesture.matches(screen, self.canvas)
+                    {
+                        win.request_redraw();
+                        gesture.update(sc, self.owner, pos)?;
+                    }
+                } else if active
+                    && !options.consumed
+                    && !input.relative_mode()
+                    && let Some([x, y]) = self.normalized()
+                {
+                    input.absolute(self.owner, screen, x.into(), y.into());
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = *state == ElementState::Pressed;
+                if *button == MouseButton::Left
+                    && (self.gesture.is_some() || sc.annotation_snapshot().enabled)
+                {
+                    win.request_redraw();
+                    if !pressed {
+                        self.finish(sc, true);
+                    } else if let Some(pos) = self.position() {
+                        self.gesture = Some(Gesture::begin(
+                            sc,
+                            self.owner,
+                            screen,
+                            options.tools,
+                            self.canvas,
+                            pos,
+                        )?);
+                    }
+                    return Ok(());
+                }
+                let mask = match button {
+                    MouseButton::Left => BUTTONS[0],
+                    MouseButton::Right => BUTTONS[1],
+                    MouseButton::Middle => BUTTONS[2],
+                    MouseButton::Back => BUTTONS[3],
+                    MouseButton::Forward => BUTTONS[4],
+                    MouseButton::Other(_) => return Ok(()),
+                };
+                if pressed {
+                    if options.consumed || self.position().is_none() {
+                        return Ok(());
+                    }
+                    self.pressed_buttons |= mask;
+                } else {
+                    self.pressed_buttons &= !mask;
+                }
+                if active {
+                    input.button(self.owner, mask, pressed);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. }
+                if !options.consumed && active && self.position().is_some() =>
+            {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        ((x * 120.).round() as i32, (y * 120.).round() as i32)
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        ((pos.x * 3.).round() as i32, (pos.y * 3.).round() as i32)
+                    }
+                };
+                let (dx, dy) = if options.invert_scroll {
+                    (dx.saturating_neg(), dy.saturating_neg())
+                } else {
+                    (dx, dy)
+                };
+                if dx != 0 || dy != 0 {
+                    input.wheel(self.owner, dx, dy);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return Ok(());
+                };
+                let allowed = active
+                    && self.focused
+                    && !options.block_keys
+                    && (self.canvas.is_positive() || !options.consumed)
+                    && (!event.repeat || self.pressed_keys.contains_key(&code));
+                forward_key(
+                    &mut self.pressed_keys,
+                    input,
+                    self.owner,
+                    code,
+                    event.state,
+                    allowed,
+                    options.swap_cmd_ctrl,
+                );
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
 fn forward_key(
     pressed_keys: &mut HashMap<KeyCode, u32>,
     input: &RemoteInput,
+    owner: u64,
     code: KeyCode,
     state: ElementState,
     forward_allowed: bool,
@@ -1348,14 +1503,14 @@ fn forward_key(
 ) {
     if state == ElementState::Released {
         if let Some(usage) = pressed_keys.remove(&code) {
-            input.key(INPUT_OWNER, usage, false);
+            input.key(owner, usage, false);
         }
     } else if forward_allowed {
         let usage = pressed_keys.get(&code).copied().or_else(|| {
             map_macos_key_for_remote(code, input.supports_system_commands(), swap_cmd_ctrl)
         });
         if let Some(usage) = usage
-            && input.key(INPUT_OWNER, usage, true)
+            && input.key(owner, usage, true)
         {
             pressed_keys.insert(code, usage);
         }
@@ -1377,6 +1532,239 @@ pub(crate) fn map_remote_cursor_icon(system_type: i32) -> CursorIcon {
         32650 => CursorIcon::Progress,
         32651 => CursorIcon::Help,
         _ => CursorIcon::Default,
+    }
+}
+
+struct SecondaryWindow {
+    presenter: MetalPresenter,
+    win: Window,
+    ctx: egui::Context,
+    egui: egui_winit::State,
+    input: WindowInput,
+    screen: i32,
+    sc: StreamControlHandle,
+    commands: mpsc::UnboundedSender<ViewerCommand>,
+    state: Arc<Mutex<SharedVideoState>>,
+    ready: oneshot::Receiver<Result<DecodeWorker>>,
+    worker: Option<DecodeWorker>,
+    last_render: Instant,
+}
+
+impl SecondaryWindow {
+    fn open(
+        event_loop: &ActiveEventLoop,
+        screen: i32,
+        sc: StreamControlHandle,
+        commands: mpsc::UnboundedSender<ViewerCommand>,
+    ) -> Result<Self> {
+        let win = event_loop.create_window(
+            WindowAttributes::default()
+                .with_title(format!("Farwing — {} #{screen}", tr("屏幕", "Screen")))
+                .with_inner_size(LogicalSize::new(960., 600.)),
+        )?;
+        let RawWindowHandle::AppKit(handle) = win.window_handle()?.as_raw() else {
+            bail!("无法获取 macOS NSView");
+        };
+        let size = win.inner_size();
+        let scale = win.scale_factor() as f32;
+        let presenter = unsafe {
+            MetalPresenter::new(handle.ns_view.as_ptr(), size.width, size.height, scale)?
+        };
+        let ctx = egui::Context::default();
+        install_macos_fonts(&ctx);
+        let egui = egui_winit::State::new(
+            ctx.clone(),
+            egui::ViewportId::ROOT,
+            &win,
+            Some(scale),
+            None,
+            None,
+        );
+        let state = Arc::new(Mutex::new(SharedVideoState {
+            stream_control: Some(sc.clone()),
+            ..Default::default()
+        }));
+        let (sender, ready) = oneshot::channel();
+        commands
+            .send(ViewerCommand::OpenPopout {
+                screen,
+                window: win.id(),
+                state: state.clone(),
+                ready: sender,
+            })
+            .map_err(|_| anyhow::anyhow!("视频连接已关闭"))?;
+        let mut input = WindowInput::new(INPUT_OWNER + 1 + u64::from(screen as u32));
+        input.focused = win.has_focus();
+        sc.annotation_register(input.owner);
+        win.request_redraw();
+        Ok(Self {
+            presenter,
+            win,
+            ctx,
+            egui,
+            input,
+            screen,
+            sc,
+            commands,
+            state,
+            ready,
+            worker: None,
+            last_render: Instant::now(),
+        })
+    }
+
+    fn poll(&mut self) -> Result<()> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if let Some(worker) = &mut self.worker {
+            match worker.finished.try_recv() {
+                Ok(result) => {
+                    result?;
+                    bail!("视频轨道已关闭");
+                }
+                Err(TryRecvError::Closed) => bail!("解码线程已退出"),
+                Err(TryRecvError::Empty) => {}
+            }
+            let index = lock_state(&self.state).track_index;
+            if self
+                .sc
+                .mouse_screen(index)
+                .is_none_or(|(id, _, _)| id != self.screen)
+            {
+                bail!("远端屏幕已断开");
+            }
+        } else {
+            match self.ready.try_recv() {
+                Ok(worker) => self.worker = Some(worker?),
+                Err(TryRecvError::Closed) => bail!("视频连接已关闭"),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn render(&mut self) {
+        self.last_render = Instant::now();
+        let frame = lock_state(&self.state).latest.clone();
+        let rect = canvas_rect(&self.win, frame.as_ref(), 0.);
+        let raw = self.egui.take_egui_input(&self.win);
+        let output = self.ctx.run_ui(raw, |ui| {
+            self.input.overlay(ui, &self.sc, self.screen, rect);
+            if frame.is_none() {
+                ui.label(tr("等待首帧画面…", "Waiting for video…"));
+            }
+        });
+        self.egui
+            .handle_platform_output(&self.win, output.platform_output);
+        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        self.presenter.apply_textures_delta(&output.textures_delta);
+        self.presenter.render(frame.as_ref(), &primitives, 0.);
+        self.presenter.free_textures(&output.textures_delta.free);
+        self.input.sync_cursor(&self.win, &self.sc);
+    }
+}
+
+impl Drop for SecondaryWindow {
+    fn drop(&mut self) {
+        self.sc.mouse().pause_owner(self.input.owner);
+        self.sc.annotation_leave(self.input.owner);
+        if self.input.focused {
+            self.sc.send_pointer(self.screen, None, None);
+        }
+        let _ = self.commands.send(ViewerCommand::ClosePopout(self.screen));
+    }
+}
+
+impl ActiveViewer {
+    pub(super) fn update_popouts(&mut self, event_loop: &ActiveEventLoop) {
+        if self.secondary.is_empty() && self.popout_request.is_none() {
+            return;
+        }
+        let commands = lock_state(&self.state).commands.clone();
+        let Some(commands) = commands else {
+            self.secondary.clear();
+            self.popout_request = None;
+            return;
+        };
+        let mut failure = None;
+        let refresh = self.refresh_interval();
+        self.secondary.retain(|_, window| {
+            if !window.commands.same_channel(&commands) {
+                return false;
+            }
+            if let Err(error) = window.poll() {
+                failure = Some(error);
+                return false;
+            }
+            if window.last_render.elapsed() >= refresh {
+                window.win.request_redraw();
+            }
+            true
+        });
+        if let Some(error) = failure {
+            self.set_hud_notice(error.to_string());
+        }
+        let Some(screen) = self.popout_request.take() else {
+            return;
+        };
+        if let Some(existing) = self.secondary.values().find(|w| w.screen == screen) {
+            existing.win.focus_window();
+            return;
+        }
+        if let Some((sc, _)) = self.current_screen_id() {
+            match SecondaryWindow::open(event_loop, screen, sc, commands) {
+                Ok(window) => {
+                    self.secondary.insert(window.win.id(), window);
+                }
+                Err(error) => self.set_hud_notice(error.to_string()),
+            }
+        }
+    }
+
+    pub(super) fn redraw_popout(&self, id: WindowId) {
+        if let Some(window) = self.secondary.get(&id) {
+            window.win.request_redraw();
+        }
+    }
+
+    pub(super) fn popout_event(&mut self, id: WindowId, event: &WindowEvent) {
+        if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+            self.secondary.remove(&id);
+            return;
+        }
+        let Some(window) = self.secondary.get_mut(&id) else {
+            return;
+        };
+        let response = window.egui.on_window_event(&window.win, event);
+        match event {
+            WindowEvent::RedrawRequested => window.render(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                let size = window.win.inner_size();
+                window
+                    .presenter
+                    .resize(size.width, size.height, window.win.scale_factor() as f32);
+                window.win.request_redraw();
+            }
+            _ => {
+                if response.repaint {
+                    window.win.request_redraw();
+                }
+                if let Err(error) = window.input.handle(
+                    &window.win,
+                    event,
+                    &window.sc,
+                    window.screen,
+                    InputOptions {
+                        consumed: response.consumed,
+                        block_keys: false,
+                        swap_cmd_ctrl: self.swap_cmd_ctrl,
+                        invert_scroll: self.invert_scroll,
+                        tools: self.tools,
+                    },
+                ) {
+                    self.set_hud_notice(error.to_string());
+                }
+            }
+        }
     }
 }
 
@@ -1410,7 +1798,7 @@ impl MacViewerApp {
 
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             if let Some(viewer) = self.viewer.as_mut() {
-                action = viewer.draw_ui(ui, &win, false);
+                action = viewer.draw_ui(ui, &win, false, frame.as_ref());
             }
         });
 
@@ -1420,14 +1808,15 @@ impl MacViewerApp {
             .tessellate(full_output.shapes, full_output.pixels_per_point);
         presenter.apply_textures_delta(&full_output.textures_delta);
         let top_inset_px = self.viewer.as_ref().map_or(0.0, ActiveViewer::top_inset_px);
-        let norm_rect = presenter.render(frame.as_ref(), &primitives, top_inset_px);
+        presenter.render(frame.as_ref(), &primitives, top_inset_px);
         presenter.free_textures(&full_output.textures_delta.free);
         if let Some(viewer) = self.viewer.as_mut() {
-            viewer.set_video_norm_rect(&win, norm_rect);
+            viewer.sync_cursor(&win);
         }
 
         if action == ViewerAction::Retry {
-            if let Some(prev) = self.viewer.take() {
+            if let Some(mut prev) = self.viewer.take() {
+                prev.restore_window(&win, false);
                 let target = prev.target().clone();
                 prev.stop_async();
                 if let Ok(next) = ActiveViewer::start(target, self.proxy.clone()) {
@@ -1487,6 +1876,11 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ViewerEvent) {
         match event {
+            ViewerEvent::Popout(id) => {
+                if let Some(viewer) = &self.viewer {
+                    viewer.redraw_popout(id);
+                }
+            }
             ViewerEvent::Wake => {
                 if let Some(win) = &self.window {
                     win.request_redraw();
@@ -1498,9 +1892,15 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.window.as_ref().is_none_or(|win| win.id() != window_id) {
+            if let Some(viewer) = &mut self.viewer {
+                viewer.popout_event(window_id, &event);
+            }
+            return;
+        }
         if self.viewer.as_ref().is_none_or(ActiveViewer::is_cancelled) {
             event_loop.exit();
             return;
@@ -1578,6 +1978,7 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
             event_loop.exit();
             return;
         };
+        viewer.update_popouts(event_loop);
         let refresh = viewer.refresh_interval();
         if viewer.poll_new_frame() || self.last_hud_refresh.elapsed() >= refresh {
             self.last_hud_refresh = Instant::now();
@@ -1696,6 +2097,9 @@ async fn run_viewer_session(
                     result = run_video(&peer, &mut forwarder, &state, &proxy) => (result, false),
                     result = &mut signal_task => (result.context("信令任务异常").and_then(|r| r), true),
                 };
+                sc.annotation_leave(INPUT_OWNER);
+                lock_state(&state).commands = None;
+                let _ = proxy.send_event(ViewerEvent::Wake);
                 session_stop.cancel();
                 drop(forwarder);
                 // keep_alive closes the peer before returning. Never poll a completed task twice.
@@ -1801,7 +2205,8 @@ async fn run_video(
         .video_tracks()
         .get(index)
         .context("未找到已注册的视频轨道")?;
-    let mut worker = spawn_decode_worker(&track, state.clone(), proxy.clone()).await?;
+    let mut worker = spawn_decode_worker(&track, state.clone(), proxy.clone(), ViewerEvent::Wake).await?;
+    let mut popouts = HashMap::<i32, Arc<VideoTrackSource>>::new();
     let mut retire_screen = None;
     forwarder.start_audio();
     if let Err(error) = sc.audio().start() {
@@ -1832,7 +2237,39 @@ async fn run_video(
                     bail!("远端视频轨道已关闭");
                 }
                 command = commands.recv() => {
-                    let Some(ViewerCommand::SwitchScreen(screen_id)) = command else { return Ok(()) };
+                    let screen_id = match command {
+                        None => return Ok(()),
+                        Some(ViewerCommand::SwitchScreen(id)) => id,
+                        Some(ViewerCommand::OpenPopout { screen, window, state, ready }) => {
+                            let result = async {
+                                let source = capture_screen(&sc, peer, screen).await?;
+                                lock_state(&state).track_index = source.index;
+                                let worker = spawn_decode_worker(&source, state, proxy.clone(), ViewerEvent::Popout(window)).await?;
+                                source.start();
+                                let _ = peer.request_keyframe(source.metadata.ssrc).await;
+                                popouts.insert(screen, source);
+                                Ok(worker)
+                            }.await;
+                            let _ = ready.send(result);
+                            let _ = proxy.send_event(ViewerEvent::Popout(window));
+                            continue;
+                        }
+                        Some(ViewerCommand::ClosePopout(screen)) => {
+                            let source = popouts.remove(&screen);
+                            if sc.mouse_screen(track.index).is_some_and(|(id, _, _)| id == screen)
+                                || source.as_ref().is_some_and(|s| Arc::ptr_eq(s, &track))
+                            {
+                                continue;
+                            }
+                            if let Some(source) = source {
+                                source.pause();
+                            }
+                            if let Err(error) = sc.set_screen_capture(screen, false).await {
+                                tracing::warn!(%error, screen, "failed to retire popout capture");
+                            }
+                            continue;
+                        }
+                    };
                     match capture_screen(&sc, peer, screen_id).await {
                         Ok(next) => break next,
                         Err(error) => {
@@ -1847,12 +2284,15 @@ async fn run_video(
         };
         if !Arc::ptr_eq(&track, &next) {
             let previous_screen = sc.mouse_screen(track.index);
-            track.pause();
+            let shared = popouts.values().any(|source| Arc::ptr_eq(source, &track));
+            if !shared {
+                track.pause();
+            }
             drop(worker);
             lock_state(state).latest = None;
-            worker = spawn_decode_worker(&next, state.clone(), proxy.clone()).await?;
+            worker = spawn_decode_worker(&next, state.clone(), proxy.clone(), ViewerEvent::Wake).await?;
             track = next;
-            retire_screen = previous_screen.map(|(id, _, _)| id);
+            retire_screen = previous_screen.filter(|_| !shared).map(|(id, _, _)| id);
         }
     }
 }
@@ -1874,18 +2314,19 @@ mod tests {
         input.confirm_neutral(input.activation_generation());
         let mut held = HashMap::new();
         let key = KeyCode::SuperRight;
-        forward_key(&mut held, &input, key, ElementState::Pressed, true, true);
-        forward_key(&mut held, &input, key, ElementState::Pressed, true, false);
+        forward_key(&mut held, &input, INPUT_OWNER, key, ElementState::Pressed, true, true);
+        forward_key(&mut held, &input, INPUT_OWNER, key, ElementState::Pressed, true, false);
         forward_key(
             &mut held,
             &input,
+            INPUT_OWNER,
             KeyCode::KeyP,
             ElementState::Pressed,
             false,
             false,
         );
         assert_eq!(held.len(), 1);
-        forward_key(&mut held, &input, key, ElementState::Released, false, false);
+        forward_key(&mut held, &input, INPUT_OWNER, key, ElementState::Released, false, false);
         assert!(held.is_empty());
         for (down, repeat) in [(true, false), (true, true), (false, false)] {
             let InputWork::Event(event) =
@@ -2039,6 +2480,7 @@ mod tests {
         assert!(ViewerDrawer::Files.accepts_text());
         assert!(ViewerDrawer::Ports.accepts_text());
         assert!(!ViewerDrawer::Clipboard.accepts_text());
+        assert!(!ViewerDrawer::Annotation.accepts_text());
         assert!(!ViewerDrawer::Audio.accepts_text());
         assert!(!ViewerDrawer::None.accepts_text());
     }

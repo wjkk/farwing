@@ -5,6 +5,7 @@ use crate::features::stream_control::{
     RemoteDisplayMode, RemoteScreen, StreamControlSnapshot, StreamQuality, wire::DisplayKind,
 };
 use crate::features::viewing_settings::WeakNetwork;
+use crate::protocol::peer::feature;
 use crate::media::{
     CodecPreference, FrameRateChoice,
     audio::{AudioSnapshot, MAX_VOLUME, encoder::Quality},
@@ -16,8 +17,9 @@ impl ActiveViewer {
         ui: &mut egui::Ui,
         win: &Window,
         embedded: bool,
+        frame: Option<&CvPixelBuffer>,
     ) -> ViewerAction {
-        let (frame, host_name, route, status_line, error_msg, sc_opt, hud_notice, generation, perf) = {
+        let (track_index, host_name, route, status_line, error_msg, sc_opt, hud_notice, generation, perf) = {
             let mut s = lock_state(&self.state);
             if s.hud_notice
                 .as_ref()
@@ -26,7 +28,7 @@ impl ActiveViewer {
                 s.hud_notice = None;
             }
             (
-                s.latest.clone(),
+                s.track_index,
                 s.host_name.clone(),
                 s.route_details.clone(),
                 s.status_line.clone(),
@@ -38,14 +40,22 @@ impl ActiveViewer {
             )
         };
         let sc = sc_opt.as_ref();
+        let screen = sc.and_then(|sc| sc.mouse_screen(track_index)).map_or(0, |s| s.0);
+        if let Some(sc) = sc {
+            sc.annotation_tick();
+            if let Some(error) = sc.annotation_take_error() {
+                self.set_hud_notice(error);
+            }
+        }
         let windows = sc.is_some_and(|sc| sc.mouse().supports_system_commands());
         if sc.is_some() && self.generation != generation {
             self.generation = generation;
             self.auto_unlock_attempted = false;
             self.unlock_in_progress = Arc::new(AtomicBool::new(false));
             self.auto_control_pending = true;
-            self.pressed_keys.clear();
-            self.pressed_buttons = 0;
+            self.input.pressed_keys.clear();
+            self.input.pressed_buttons = 0;
+            self.input.gesture = None;
             self.last_remote_notice_seq = 0;
             self.last_mouse_error = None;
             self.topology_sequence = None;
@@ -104,6 +114,13 @@ impl ActiveViewer {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(self.mini_restore.is_some(), tr("迷你置顶", "Mini")).clicked() {
+                        self.toggle_mini(win, embedded);
+                    }
+                    if self.mini_restore.is_some() {
+                        want_disconnect = ui.button(tr("断开", "Disconnect")).clicked();
+                        return;
+                    }
                     ui.strong(host);
                     if let (Some(sc), Some(snap), Some(audio)) = (sc, snap.as_ref(), audio.as_ref())
                     {
@@ -133,6 +150,12 @@ impl ActiveViewer {
                                     let _ = sc.microphone().refresh_input_devices();
                                 }
                             }
+                        }
+                        if (sc.annotation_snapshot().supported || sc.peer_supports(feature::ANNOTATION))
+                            && ui.selectable_label(self.drawer == ViewerDrawer::Annotation,
+                                tr("批注", "Annotate")).clicked()
+                        {
+                            self.toggle_drawer(ViewerDrawer::Annotation);
                         }
                         for (drawer, label) in [
                             (ViewerDrawer::Files, tr("文件", "Files")),
@@ -223,6 +246,10 @@ impl ActiveViewer {
                         .id_salt(self.drawer)
                         .show(ui, |ui| match self.drawer {
                             ViewerDrawer::Display => self.display_drawer(ui, sc, snap),
+                            ViewerDrawer::Annotation => {
+                                let result = self.tools.drawer(ui, sc, INPUT_OWNER, screen);
+                                self.report_error(result);
+                            }
                             ViewerDrawer::Audio => self.audio_drawer(ui, sc, audio, streaming),
                             ViewerDrawer::Unlock => {
                                 self.unlock_drawer(ui, saved_cred.as_ref(), sc.host_locked())
@@ -237,10 +264,16 @@ impl ActiveViewer {
         // Measure after wrapping and scrolling so Metal and input share the same inset.
         let canvas = ui.available_rect_before_wrap();
         self.top_inset_px = (canvas.top() * ui.ctx().pixels_per_point()).ceil();
+        if let Some(sc) = sc {
+            let rect = canvas_rect(win, frame, self.top_inset_px);
+            self.input.overlay(ui, sc, screen, rect);
+        } else {
+            self.input.canvas = egui::Rect::NOTHING;
+        }
         if self.perf_overlay_open
             && let (Some(perf), Some(audio), Some(pb)) = (&perf, &audio, &frame)
         {
-            performance_overlay(ui, win, self.top_inset_px, pb, perf, audio);
+            performance_overlay(ui, self.input.canvas, pb, perf, audio);
         }
 
         // Center status/error banner when no video frame has arrived yet
@@ -536,6 +569,9 @@ impl ActiveViewer {
                     if ui.selectable_label(active, label).clicked() && !active {
                         self.switch_screen(screen.id);
                     }
+                    if ui.button(tr("独立窗口", "Popout")).clicked() {
+                        self.popout_request = Some(screen.id);
+                    }
                 }
             });
         }
@@ -686,6 +722,16 @@ impl ActiveViewer {
         let mut apply_custom = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(tr("画质", "Quality"));
+            if snap.true_color_supported {
+                ui.checkbox(&mut settings.true_color, "YUV 4:4:4");
+            }
+            if snap.hdr_supported {
+                let hdr = ui.add_enabled(settings.hdr || snap.hdr_unavailable.is_none(),
+                    egui::Checkbox::new(&mut settings.hdr, "HDR"));
+                if let Some(reason) = &snap.hdr_unavailable {
+                    hdr.on_disabled_hover_text(reason);
+                }
+            }
             for (tier, label) in [
                 (StreamQuality::Auto, snap.auto_quality_label.as_str()),
                 (StreamQuality::Fast, tr("流畅", "Fast")),
@@ -937,25 +983,11 @@ pub(super) fn audio_diagnostic_status(audio: &AudioSnapshot, streaming: bool) ->
 
 fn performance_overlay(
     ui: &mut egui::Ui,
-    win: &Window,
-    inset: f32,
+    canvas: egui::Rect,
     frame: &CvPixelBuffer,
     perf: &crate::diagnostics::performance::PerformanceSnapshot,
     audio: &AudioSnapshot,
 ) {
-    let size = win.inner_size();
-    let (rect, _) = super::super::metal_view::compute_video_rect(
-        size.width,
-        size.height,
-        frame.width,
-        frame.height,
-        inset,
-    );
-    let points = egui::vec2(size.width as f32, size.height as f32) / ui.ctx().pixels_per_point();
-    let canvas = egui::Rect::from_min_max(
-        egui::pos2(rect[0] * points.x, rect[1] * points.y),
-        egui::pos2(rect[2] * points.x, rect[3] * points.y),
-    );
     let rtt = perf
         .current_delay_ms
         .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));

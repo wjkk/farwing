@@ -137,26 +137,26 @@ pub(crate) fn inspect_pixel_buffer(buf: &CvPixelBuffer) -> Option<PixelBufferInf
 }
 
 /// Advertise native Apple VideoToolbox hardware decoders during `session.start` negotiation.
+///
+/// `Negotiated::new` matches `(codec, chroma444, bit10)` strictly per entry, so each
+/// supported HEVC profile (8-bit 4:2:0, 10-bit 4:2:0 HDR, 8-bit 4:4:4, 10-bit 4:4:4)
+/// must be declared as its own `SessionDecoder`.
 pub(crate) fn detect_macos_decoder_support(_profile: ConnectionMediaProfile) -> Vec<SessionDecoder> {
+    let make = |codec: SessionCodec, chroma444: bool, bit10: bool| SessionDecoder {
+        codec,
+        chroma444,
+        bit10,
+        width: 3840,
+        height: 2160,
+        hardware: true,
+        av1_visible_size: false,
+    };
     vec![
-        SessionDecoder {
-            codec: SessionCodec::Hevc,
-            chroma444: false,
-            bit10: false,
-            width: 3840,
-            height: 2160,
-            hardware: true,
-            av1_visible_size: false,
-        },
-        SessionDecoder {
-            codec: SessionCodec::H264,
-            chroma444: false,
-            bit10: false,
-            width: 3840,
-            height: 2160,
-            hardware: true,
-            av1_visible_size: false,
-        },
+        make(SessionCodec::Hevc, false, false),
+        make(SessionCodec::Hevc, false, true),
+        make(SessionCodec::Hevc, true, false),
+        make(SessionCodec::Hevc, true, true),
+        make(SessionCodec::H264, false, false),
     ]
 }
 

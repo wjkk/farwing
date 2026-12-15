@@ -1,6 +1,6 @@
 // Farwing macOS native viewer media & GPU bridge:
-// - VideoToolbox hardware H.264 / HEVC Annex-B decoder -> zero-copy IOSurface NV12 CVPixelBuffer
-// - Native Metal (CAMetalLayer + CVMetalTextureCache) zero-copy NV12 BT.709 video + egui HUD presenter
+// - VideoToolbox H.264 / HEVC Annex-B decoder -> IOSurface-backed CVPixelBuffer
+// - Metal SDR / EDR video and egui HUD presentation
 
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -12,6 +12,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -160,24 +161,53 @@ static OSStatus rebuild_vt_decoder(FwVtDecoder* dec) {
     NSDictionary* decoderSpec = @{
         (__bridge NSString*)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
     };
-    NSDictionary* destAttrs = @{
-        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-        (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES,
-        (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
-    };
+    NSDictionary* extensions = (__bridge NSDictionary*)CMFormatDescriptionGetExtensions(dec->format_desc);
+    bool tenBit = false;
+    if (@available(macOS 12.0, *)) {
+        tenBit = [extensions[(__bridge NSString*)kCMFormatDescriptionExtension_BitsPerComponent] intValue] >= 10;
+    }
+    id chroma = extensions[(__bridge NSString*)kCVImageBufferChromaSubsamplingKey];
+    bool fullChroma = [chroma isEqual:@"4:4:4"] || [chroma isEqual:@"444"] || [chroma isEqual:@444];
+    if (dec->is_hevc) {
+        // HEVCDecoderConfigurationRecord: chromaFormat and bitDepthLumaMinus8.
+        // CoreMedia does not always publish the corresponding top-level extensions.
+        NSDictionary* atoms = extensions[(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms];
+        NSData* config = atoms[@"hvcC"];
+        if ([config isKindOfClass:NSData.class] && config.length >= 23) {
+            const auto* bytes = static_cast<const uint8_t*>(config.bytes);
+            fullChroma |= (bytes[16] & 3) == 3;
+            tenBit |= (bytes[17] & 7) >= 2;
+        }
+    }
 
     VTDecompressionOutputCallbackRecord cb;
     cb.decompressionOutputCallback = vt_decode_callback;
     cb.decompressionOutputRefCon = dec;
 
-    status = VTDecompressionSessionCreate(
-        kCFAllocatorDefault,
-        dec->format_desc,
-        (__bridge CFDictionaryRef)decoderSpec,
-        (__bridge CFDictionaryRef)destAttrs,
-        &cb,
-        &dec->session
-    );
+    auto create = [&](OSType format) {
+        NSDictionary* destAttrs = @{
+            (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey : @(format),
+            (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES,
+            (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+        };
+        OSStatus result = VTDecompressionSessionCreate(
+            kCFAllocatorDefault, dec->format_desc, (__bridge CFDictionaryRef)decoderSpec,
+            (__bridge CFDictionaryRef)destAttrs, &cb, &dec->session
+        );
+        if (result != noErr && dec->session) {
+            VTDecompressionSessionInvalidate(dec->session);
+            CFRelease(dec->session);
+            dec->session = nullptr;
+        }
+        return result;
+    };
+    if (fullChroma) {
+        if (tenBit) status = create(kCVPixelFormatType_64RGBAHalf);
+        if (!dec->session) status = create(kCVPixelFormatType_32BGRA);
+    } else if (tenBit) {
+        status = create(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    }
+    if (!dec->session) status = create(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     if (status != noErr || !dec->session) {
         dec->release_session();
         return status != noErr ? status : -1;
@@ -201,7 +231,7 @@ static OSStatus rebuild_vt_decoder(FwVtDecoder* dec) {
 }
 
 // ============================================================================
-// Metal Zero-Copy NV12 + egui HUD Presenter
+// Metal zero-copy video + egui HUD presenter
 // ============================================================================
 
 static NSString* const kFarwingMetalShaders = @R"(
@@ -255,6 +285,54 @@ fragment float4 video_nv12_fs(
     return float4(saturate(float3(r, g, b)), 1.0);
 }
 
+// Transfer 1 = ST 2084 PQ, 2 = HLG. EDR uses 1.0 for reference white (203 nits).
+float3 hdr_to_p3(float3 signal, uint transfer) {
+    signal = saturate(signal);
+    float3 rgb;
+    if (transfer == 1) {
+        float3 p = pow(signal, float3(32.0 / 2523.0));
+        float3 ratio = max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p);
+        rgb = pow(ratio, float3(16384.0 / 2610.0)) * (10000.0 / 203.0);
+    } else {
+        float3 scene = select((exp((signal - 0.55991073) / 0.17883277) + 0.28466892) / 12.0,
+                              signal * signal / 3.0, signal <= 0.5);
+        float luminance = dot(scene, float3(0.2627, 0.6780, 0.0593));
+        rgb = scene * pow(luminance, 0.2) * (1000.0 / 203.0);
+    }
+    // Linear Rec.2020 -> Display P3 (D65), retaining out-of-gamut and >1 values.
+    return float3(dot(rgb, float3(1.343578, -0.282180, -0.061398)),
+                  dot(rgb, float3(-0.065298, 1.075788, -0.010490)),
+                  dot(rgb, float3(0.002822, -0.019598, 1.016777)));
+}
+
+fragment float4 video_p010_fs(
+    VideoOut in [[stage_in]],
+    texture2d<float> texY [[texture(0)]],
+    texture2d<float> texUV [[texture(1)]],
+    sampler samp [[sampler(0)]],
+    constant uint& transfer [[buffer(0)]]
+) {
+    // P010 stores ten video-range bits in the most significant bits of each word.
+    float y = (texY.sample(samp, in.uv).r * (65535.0 / 64.0) - 64.0) / 876.0;
+    float2 uv = (texUV.sample(samp, in.uv).rg * (65535.0 / 64.0) - 512.0) / 896.0;
+    if (transfer == 0) {
+        float3 rgb = y + float3(1.5748 * uv.y, -0.187324 * uv.x - 0.468124 * uv.y, 1.8556 * uv.x);
+        return float4(saturate(rgb), 1.0);
+    }
+    float3 rgb = y + float3(1.4746 * uv.y, -0.164553 * uv.x - 0.571353 * uv.y, 1.8814 * uv.x);
+    return float4(hdr_to_p3(rgb, transfer), 1.0);
+}
+
+fragment float4 video_bgra_fs(
+    VideoOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]],
+    constant uint& transfer [[buffer(0)]]
+) {
+    float3 rgb = tex.sample(samp, in.uv).rgb;
+    return float4(transfer == 0 ? rgb : hdr_to_p3(rgb, transfer), 1.0);
+}
+
 struct EguiVertex {
     packed_float2 pos;
     packed_float2 uv;
@@ -296,15 +374,36 @@ fragment float4 egui_fs(
     float4 t = tex.sample(samp, in.uv);
     return t * in.color;
 }
+
+fragment float4 egui_edr_fs(
+    EguiOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]]
+) {
+    float4 c = tex.sample(samp, in.uv) * in.color;
+    float3 s = c.rgb / max(c.a, 1.0 / 255.0);
+    float3 rgb = select(pow((s + 0.055) / 1.055, float3(2.4)), s / 12.92, s <= 0.04045);
+    float3 p3 = float3(dot(rgb, float3(0.822593, 0.177534, 0.0)),
+                       dot(rgb, float3(0.033200, 0.966784, 0.0)),
+                       dot(rgb, float3(0.017085, 0.072396, 0.910301)));
+    return float4(p3 * c.a, c.a);
+}
 )";
+
+struct Pipelines {
+    id<MTLRenderPipelineState> p010 = nil;
+    id<MTLRenderPipelineState> bgra = nil;
+    id<MTLRenderPipelineState> egui = nil;
+};
 
 struct FwMetalView {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     CAMetalLayer* layer = nil;
     CVMetalTextureCacheRef texture_cache = nullptr;
-    id<MTLRenderPipelineState> video_pipeline = nil;
-    id<MTLRenderPipelineState> egui_pipeline = nil;
+    id<MTLRenderPipelineState> nv12 = nil;
+    Pipelines sdr, edr;
+    bool hdr = false;
     id<MTLSamplerState> linear_sampler = nil;
     NSMutableDictionary<NSNumber*, id<MTLTexture>>* egui_textures = nil;
     uint32_t width_px = 1;
@@ -346,7 +445,25 @@ struct FwEguiMeshC {
     size_t index_count;
 };
 
+// Negotiation also runs on background threads. Keep AppKit access on the UI thread.
+static std::atomic<bool> anyEDR{false};
+
+static void updateEDRDisplays() {
+    bool supported = false;
+    for (NSScreen* screen in NSScreen.screens) {
+        if (screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0) {
+            supported = true;
+            break;
+        }
+    }
+    anyEDR.store(supported);
+}
+
 extern "C" {
+
+bool fw_macos_any_edr() {
+    return anyEDR.load();
+}
 
 // ---- VideoToolbox decoder FFI ----
 
@@ -591,34 +708,44 @@ void* fw_metal_view_create(void* ns_view_ptr, uint32_t width_px, uint32_t height
             return nullptr;
         }
 
-        // Video NV12 pipeline
-        MTLRenderPipelineDescriptor* vdesc = [[MTLRenderPipelineDescriptor alloc] init];
-        vdesc.vertexFunction = [lib newFunctionWithName:@"video_vs"];
-        vdesc.fragmentFunction = [lib newFunctionWithName:@"video_nv12_fs"];
-        vdesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        id<MTLRenderPipelineState> video_pso = [device newRenderPipelineStateWithDescriptor:vdesc error:&err];
-        if (!video_pso) {
-            NSLog(@"Farwing video PSO error: %@", err);
-            return nullptr;
-        }
+        auto pipeline = [&](NSString* fragment, MTLPixelFormat format, bool overlay = false) {
+            MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
+            desc.vertexFunction = [lib newFunctionWithName:(overlay ? @"egui_vs" : @"video_vs")];
+            desc.fragmentFunction = [lib newFunctionWithName:fragment];
+            auto* target = desc.colorAttachments[0];
+            target.pixelFormat = format;
+            if (overlay) {
+                target.blendingEnabled = YES;
+                target.sourceRGBBlendFactor = MTLBlendFactorOne;
+                target.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                target.sourceAlphaBlendFactor = MTLBlendFactorOne;
+                target.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            }
+            NSError* error = nil;
+            auto result = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+            if (!result) NSLog(@"Farwing %@ PSO error: %@", fragment, error);
+            return result;
+        };
+        auto nv12 = pipeline(@"video_nv12_fs", MTLPixelFormatBGRA8Unorm);
+        if (!nv12) return nullptr;
+        Pipelines sdr, edr;
+        auto build = [&](Pipelines& set, MTLPixelFormat format, NSString* hud) {
+            set.p010 = pipeline(@"video_p010_fs", format);
+            set.bgra = pipeline(@"video_bgra_fs", format);
+            set.egui = pipeline(hud, format, true);
+            return set.p010 && set.bgra && set.egui;
+        };
+        if (!build(sdr, MTLPixelFormatBGRA8Unorm, @"egui_fs") ||
+            !build(edr, MTLPixelFormatRGBA16Float, @"egui_edr_fs")) return nullptr;
 
-        // egui overlay pipeline (premultiplied alpha)
-        MTLRenderPipelineDescriptor* edesc = [[MTLRenderPipelineDescriptor alloc] init];
-        edesc.vertexFunction = [lib newFunctionWithName:@"egui_vs"];
-        edesc.fragmentFunction = [lib newFunctionWithName:@"egui_fs"];
-        edesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        edesc.colorAttachments[0].blendingEnabled = YES;
-        edesc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-        edesc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-        edesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-        edesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        edesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-        edesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        id<MTLRenderPipelineState> egui_pso = [device newRenderPipelineStateWithDescriptor:edesc error:&err];
-        if (!egui_pso) {
-            NSLog(@"Farwing egui PSO error: %@", err);
-            return nullptr;
-        }
+        static dispatch_once_t observeScreens;
+        dispatch_once(&observeScreens, ^{
+            updateEDRDisplays();
+            [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) {
+                    updateEDRDisplays();
+                }];
+        });
 
         MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
         sdesc.minFilter = MTLSamplerMinMagFilterLinear;
@@ -649,8 +776,9 @@ void* fw_metal_view_create(void* ns_view_ptr, uint32_t width_px, uint32_t height
         mv->queue = queue;
         mv->layer = layer;
         mv->texture_cache = cache;
-        mv->video_pipeline = video_pso;
-        mv->egui_pipeline = egui_pso;
+        mv->nv12 = nv12;
+        mv->sdr = sdr;
+        mv->edr = edr;
         mv->linear_sampler = sampler;
         mv->egui_textures = [NSMutableDictionary dictionary];
         mv->width_px = std::max<uint32_t>(1, width_px);
@@ -729,6 +857,32 @@ bool fw_metal_view_render(
     if (!handle) return false;
     @autoreleasepool {
         auto* mv = static_cast<FwMetalView*>(handle);
+        auto pb = static_cast<CVPixelBufferRef>(cv_pixel_buffer_or_null);
+        OSType format = pb ? CVPixelBufferGetPixelFormatType(pb) : 0;
+        uint32_t transfer = 0;
+        if (format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+            format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_64RGBAHalf) {
+            CFTypeRef tf = nullptr;
+            if (@available(macOS 12.0, *)) {
+                tf = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nullptr);
+            } else {
+                tf = CVBufferGetAttachment(pb, kCVImageBufferTransferFunctionKey, nullptr);
+                if (tf) CFRetain(tf);
+            }
+            if (tf && CFEqual(tf, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) transfer = 1;
+            if (tf && CFEqual(tf, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) transfer = 2;
+            if (tf) CFRelease(tf);
+        }
+        const bool hdr = transfer != 0;
+        if (hdr != mv->hdr) {
+            mv->layer.pixelFormat = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+            mv->layer.wantsExtendedDynamicRangeContent = hdr;
+            CGColorSpaceRef space = hdr ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3) : nullptr;
+            mv->layer.colorspace = space;
+            if (space) CGColorSpaceRelease(space);
+            mv->hdr = hdr;
+        }
+        const Pipelines& pipelines = hdr ? mv->edr : mv->sdr;
         id<CAMetalDrawable> drawable = [mv->layer nextDrawable];
         if (!drawable) return false;
 
@@ -746,36 +900,35 @@ bool fw_metal_view_render(
         MTLViewport viewport = {0.0, 0.0, static_cast<double>(mv->width_px), static_cast<double>(mv->height_px), 0.0, 1.0};
         [enc setViewport:viewport];
 
-        // 1) Zero-copy NV12 video quad via CVMetalTextureCache
+        // Planar video uses two views. Packed RGB uses one full-resolution view.
         CVMetalTextureRef cv_y = nullptr;
         CVMetalTextureRef cv_uv = nullptr;
-        if (cv_pixel_buffer_or_null && video_rect_ndc) {
-            CVPixelBufferRef pb = static_cast<CVPixelBufferRef>(cv_pixel_buffer_or_null);
-            size_t yw = CVPixelBufferGetWidthOfPlane(pb, 0);
-            size_t yh = CVPixelBufferGetHeightOfPlane(pb, 0);
-            size_t uvw = CVPixelBufferGetWidthOfPlane(pb, 1);
-            size_t uvh = CVPixelBufferGetHeightOfPlane(pb, 1);
-            if (yw > 0 && yh > 0 && uvw > 0 && uvh > 0) {
-                CVReturn ry = CVMetalTextureCacheCreateTextureFromImage(
+        if (pb && video_rect_ndc) {
+            bool packed = format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_64RGBAHalf;
+            bool p010 = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+            MTLPixelFormat first = p010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+            if (packed) {
+                first = format == kCVPixelFormatType_32BGRA ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float;
+            }
+            CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, mv->texture_cache, pb, nullptr, first,
+                CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), 0, &cv_y);
+            if (!packed) {
+                CVMetalTextureCacheCreateTextureFromImage(
                     kCFAllocatorDefault, mv->texture_cache, pb, nullptr,
-                    MTLPixelFormatR8Unorm, yw, yh, 0, &cv_y
-                );
-                CVReturn ruv = CVMetalTextureCacheCreateTextureFromImage(
-                    kCFAllocatorDefault, mv->texture_cache, pb, nullptr,
-                    MTLPixelFormatRG8Unorm, uvw, uvh, 1, &cv_uv
-                );
-                if (ry == kCVReturnSuccess && ruv == kCVReturnSuccess && cv_y && cv_uv) {
-                    id<MTLTexture> texY = CVMetalTextureGetTexture(cv_y);
-                    id<MTLTexture> texUV = CVMetalTextureGetTexture(cv_uv);
-                    if (texY && texUV) {
-                        [enc setRenderPipelineState:mv->video_pipeline];
-                        [enc setVertexBytes:video_rect_ndc length:sizeof(float) * 4 atIndex:0];
-                        [enc setFragmentTexture:texY atIndex:0];
-                        [enc setFragmentTexture:texUV atIndex:1];
-                        [enc setFragmentSamplerState:mv->linear_sampler atIndex:0];
-                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-                    }
-                }
+                    p010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm,
+                    CVPixelBufferGetWidthOfPlane(pb, 1), CVPixelBufferGetHeightOfPlane(pb, 1), 1, &cv_uv);
+            }
+            id<MTLTexture> texY = cv_y ? CVMetalTextureGetTexture(cv_y) : nil;
+            id<MTLTexture> texUV = cv_uv ? CVMetalTextureGetTexture(cv_uv) : nil;
+            if (texY && (packed || texUV)) {
+                [enc setRenderPipelineState:(packed ? pipelines.bgra : p010 ? pipelines.p010 : mv->nv12)];
+                [enc setVertexBytes:video_rect_ndc length:sizeof(float) * 4 atIndex:0];
+                [enc setFragmentTexture:texY atIndex:0];
+                if (texUV) [enc setFragmentTexture:texUV atIndex:1];
+                if (packed || p010) [enc setFragmentBytes:&transfer length:sizeof(transfer) atIndex:0];
+                [enc setFragmentSamplerState:mv->linear_sampler atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             }
         }
 
@@ -785,7 +938,7 @@ bool fw_metal_view_render(
                 static_cast<float>(mv->width_px) / mv->scale,
                 static_cast<float>(mv->height_px) / mv->scale,
             };
-            [enc setRenderPipelineState:mv->egui_pipeline];
+            [enc setRenderPipelineState:pipelines.egui];
             [enc setVertexBytes:screen_points length:sizeof(screen_points) atIndex:1];
             [enc setFragmentSamplerState:mv->linear_sampler atIndex:0];
 

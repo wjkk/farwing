@@ -373,10 +373,21 @@ impl StreamControlHandle {
         })
     }
     pub(crate) fn annotation_strokes(&self, screen: i32) -> Vec<Stroke> {
-        lock(&self.shared)
-            .annotation
-            .strokes
-            .iter()
+        let state = lock(&self.shared);
+        let a = &state.annotation;
+        let strokes = a.strokes.iter();
+        // The native macOS overlay also paints local ink awaiting host confirmation.
+        #[cfg(target_os = "macos")]
+        let strokes = strokes
+            .chain(&a.finishing)
+            .chain(a.drawing.iter().map(|d| &d.stroke))
+            .chain(
+                a.live_shape
+                    .iter()
+                    .filter(|s| s.finish != Some(false))
+                    .map(|s| &s.stroke),
+            );
+        strokes
             .filter(|s| s.screen == screen)
             .cloned()
             .collect()
@@ -771,4 +782,56 @@ fn stroke_id(stroke: &Stroke) -> ann::StrokeId {
         id: stroke.id,
         screen: stroke.screen,
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_canvas_includes_pending_ink_and_excludes_cancelled_previews() {
+    let profile = crate::media::ConnectionMediaOptions::default()
+        .resolve(LocalDisplayInfo::FALLBACK)
+        .unwrap();
+    let (sc, _messages, _echo) = StreamControlHandle::new(profile, PerformanceMonitor::new("test"));
+    let stroke = |id, screen| Stroke {
+        id,
+        screen,
+        points: vec![Point { x: 0.25, y: 0.5 }],
+        style: Style::default(),
+    };
+    {
+        let a = &mut lock(&sc.shared).annotation;
+        a.strokes.extend([stroke(1, 0), stroke(2, 1)]);
+        a.finishing.push_back(stroke(3, 0));
+        a.drawing = Some(Drawing {
+            owner: 1,
+            stroke: stroke(4, 0),
+            sent: 0,
+            finished: false,
+            room: MAX_POINTS,
+        });
+    }
+    assert_eq!(
+        sc.annotation_strokes(0),
+        [stroke(1, 0), stroke(3, 0), stroke(4, 0)]
+    );
+    {
+        let a = &mut lock(&sc.shared).annotation;
+        a.drawing = None;
+        a.live_shape = Some(LiveShape {
+            owner: 1,
+            stroke: stroke(5, 1),
+            revision: 1,
+            sent_revision: 0,
+            shown: false,
+            finish: None,
+            preview_submissions: 0,
+        });
+    }
+    assert_eq!(sc.annotation_strokes(1), [stroke(2, 1), stroke(5, 1)]);
+    lock(&sc.shared)
+        .annotation
+        .live_shape
+        .as_mut()
+        .unwrap()
+        .finish = Some(false);
+    assert_eq!(sc.annotation_strokes(1), [stroke(2, 1)]);
 }
