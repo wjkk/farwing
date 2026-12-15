@@ -148,4 +148,5 @@ export FARWING_CODESIGN_IDENTITY="Apple Development: Your Name (TEAMID)"
 | 主控端窗口 + 硬件 H.264/HEVC 解码 + 零拷贝渲染 | 已支持 | VideoToolbox + Metal + egui HUD |
 | 后台开机驻留服务 | 已支持 | `Farwing service` (`launchd` LaunchAgent) |
 | `.app` / `.dmg` 安装包 | 已支持 | `packaging/macos/package.sh` |
-| 虚拟显示器 / 虚拟音频设备 / 完整图形主界面 | 后续规划 | 当前可通过 CLI + 原生 Viewer 窗口完整使用 |
+| 原生图形主界面（双击启动） | 已支持 | 远程连接 / 本机被控 / 后台服务 / 服务器与硬件自检（`Farwing.app` 默认入口或 `Farwing gui`） |
+| 虚拟显示器 / 虚拟音频设备 | 后续规划 | 当前使用实体显示器与 ScreenCaptureKit 桌面音频 |

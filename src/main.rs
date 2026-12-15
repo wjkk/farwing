@@ -155,11 +155,33 @@ fn main() -> anyhow::Result<()> {
             #[command(subcommand)]
             action: MacServiceAction,
         },
+        /// 打开 Farwing macOS 原生图形主界面（双击 Farwing.app 时的默认入口）
+        Gui,
     }
 
-    let cli = MacCli::parse();
+    // Filter out macOS Finder / LaunchServices process serial number args (`-psn_...`)
+    // so double-clicking Farwing.app never fails CLI argument parsing.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os()
+        .enumerate()
+        .filter(|(idx, arg)| {
+            *idx == 0
+                || !arg
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("-psn_"))
+        })
+        .map(|(_, arg)| arg)
+        .collect();
+    let cli = MacCli::parse_from(raw_args);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
     farwing::product::init_profile(cli.profile.as_deref())?;
-    match cli.command.unwrap_or(MacCommands::Probe) {
+    match cli.command.unwrap_or(MacCommands::Gui) {
+        MacCommands::Gui => farwing::macos_cli::gui(),
         MacCommands::Probe => farwing::macos_cli::probe(),
         MacCommands::Id => farwing::macos_cli::id(),
         MacCommands::Server { action } => match action {

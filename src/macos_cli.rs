@@ -495,6 +495,10 @@ pub async fn host(
     Ok(())
 }
 
+pub fn gui() -> Result<()> {
+    crate::platform::macos::gui::run_gui_window()
+}
+
 pub fn connect(
     target: Option<String>,
     direct: Option<String>,

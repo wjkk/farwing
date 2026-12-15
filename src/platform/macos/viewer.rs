@@ -20,10 +20,12 @@ use crate::transport::rtc::{
     EncodedVideoFrame, IceServer, MediaKind, NativePeer, RtpForwardConfig, VideoFrameSink,
     VideoReceiverFeedback,
 };
-use crate::transport::signal::{SignalRole, SignalSession};
+use crate::transport::signal::{NegotiationEvent, SignalRole, SignalSession};
 use anyhow::{Context, Result, bail};
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::{
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ use winit::{
 
 const INPUT_OWNER: u64 = 1;
 
+#[derive(Clone, Debug)]
 pub enum ConnectTarget {
     Direct {
         address: String,
@@ -50,6 +53,22 @@ pub enum ConnectTarget {
     Server {
         device_query: String,
     },
+}
+
+impl ConnectTarget {
+    pub(crate) fn display_label(&self) -> String {
+        match self {
+            Self::Direct { address, .. } => address.clone(),
+            Self::Server { device_query } => device_query.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewerAction {
+    None,
+    Disconnect,
+    Retry,
 }
 
 pub(crate) struct SharedVideoState {
@@ -91,7 +110,7 @@ impl Default for SharedVideoState {
 }
 
 #[derive(Debug, Clone)]
-enum ViewerEvent {
+pub(crate) enum ViewerEvent {
     Wake,
 }
 
@@ -99,11 +118,107 @@ fn lock_state(s: &Mutex<SharedVideoState>) -> std::sync::MutexGuard<'_, SharedVi
     s.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn set_status(
+    state: &Mutex<SharedVideoState>,
+    proxy: &EventLoopProxy<ViewerEvent>,
+    msg: impl Into<String>,
+) {
+    let msg = msg.into();
+    eprintln!("[viewer] {msg}");
+    lock_state(state).status_line = msg;
+    let _ = proxy.send_event(ViewerEvent::Wake);
+}
+
+/// Install Farwing's bundled Latin/icon fonts plus macOS system CJK font into `egui`.
+///
+/// Farwing builds `egui` with `default-features = false`, so a fresh `egui::Context`
+/// starts with zero fonts until fonts are explicitly installed.
+pub(crate) fn install_macos_fonts(ctx: &egui::Context) -> bool {
+    static FONTS: LazyLock<(egui::FontDefinitions, bool)> = LazyLock::new(|| {
+        let mut fonts = egui::FontDefinitions::empty();
+        macro_rules! load_bundled {
+            ($name:literal, $scale:expr) => {{
+                let mut bytes = Vec::new();
+                flate2::read::ZlibDecoder::new(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".zlib")).as_slice(),
+                )
+                .read_to_end(&mut bytes)
+                .expect("invalid bundled font");
+                let bytes: &'static [u8] = Vec::leak(bytes);
+                fonts.font_data.insert(
+                    $name.into(),
+                    Arc::new(egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+                        scale: $scale,
+                        ..Default::default()
+                    })),
+                );
+            }};
+        }
+        load_bundled!("Hack", 1.0);
+        load_bundled!("Ubuntu-Light", 1.0);
+        load_bundled!("NotoEmoji-Regular", 0.81);
+        load_bundled!("emoji-icon-font", 0.90);
+
+        fonts.families.insert(
+            egui::FontFamily::Monospace,
+            [
+                "Hack",
+                "Ubuntu-Light",
+                "NotoEmoji-Regular",
+                "emoji-icon-font",
+            ]
+            .map(String::from)
+            .into(),
+        );
+        fonts.families.insert(
+            egui::FontFamily::Proportional,
+            ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"]
+                .map(String::from)
+                .into(),
+        );
+
+        let cjk_candidates = [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ];
+        let mut has_cjk = false;
+        for path in cjk_candidates {
+            if !Path::new(path).is_file() {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(path) {
+                let bytes: &'static [u8] = Vec::leak(bytes);
+                let name = "macos-system-cjk".to_owned();
+                fonts
+                    .font_data
+                    .insert(name.clone(), Arc::new(egui::FontData::from_static(bytes)));
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    fonts.families.entry(family).or_default().push(name.clone());
+                }
+                tracing::debug!(path, "installed macOS system CJK font for egui");
+                has_cjk = true;
+                break;
+            }
+        }
+        (fonts, has_cjk)
+    });
+
+    let (fonts, has_cjk) = &*FONTS;
+    ctx.set_fonts(fonts.clone());
+    ctx.set_visuals(egui::Visuals::dark());
+    *has_cjk
+}
+
 /// Establish a controller WebRTC session (direct or server) and return the active peer + forwarder.
 pub(crate) async fn establish_controller_session(
     target: ConnectTarget,
     cancel: CancellationToken,
     state: Arc<Mutex<SharedVideoState>>,
+    proxy: EventLoopProxy<ViewerEvent>,
 ) -> Result<(
     Arc<NativePeer>,
     crate::transport::rtc::RtpForwarder,
@@ -119,7 +234,7 @@ pub(crate) async fn establish_controller_session(
     let (mut signal, local_identity, host_name, host_platform, feature_policy, account_guard) =
         match target {
             ConnectTarget::Direct { address, code, ask } => {
-                lock_state(&state).status_line = format!("正在直连 {address}…");
+                set_status(&state, &proxy, format!("正在直连 {address}…"));
                 let target = Target::parse(&address)?;
                 let local = direct::local_device()?;
                 let auth = match code {
@@ -145,7 +260,7 @@ pub(crate) async fn establish_controller_session(
                 )
             }
             ConnectTarget::Server { device_query } => {
-                lock_state(&state).status_line = format!("正在通过服务器查找 {device_query}…");
+                set_status(&state, &proxy, format!("正在通过服务器查找 {device_query}…"));
                 let client = Arc::new(AuthenticatedClient::from_saved_session()?);
                 let list = client.list_devices().await?;
                 let matched = list
@@ -158,7 +273,7 @@ pub(crate) async fn establish_controller_session(
                     })
                     .with_context(|| format!("未在账号设备列表中找到 `{device_query}`"))?
                     .clone();
-                lock_state(&state).status_line = format!("正在请求信令票据 ({})…", matched.alias);
+                set_status(&state, &proxy, format!("正在请求信令票据 ({})…", matched.alias));
                 let visit = uuid::Uuid::new_v4().to_string();
                 let ticket = client
                     .join_device(&matched.device_id, Purpose::Desktop, &visit)
@@ -182,8 +297,8 @@ pub(crate) async fn establish_controller_session(
     {
         let mut s = lock_state(&state);
         s.host_name = host_name.clone();
-        s.status_line = format!("正在与 {host_name} 协商编解码与 WebRTC…");
     }
+    set_status(&state, &proxy, format!("直连认证通过，正在与 {host_name} 协商编解码…"));
 
     let control = signal
         .start_control(
@@ -244,8 +359,30 @@ pub(crate) async fn establish_controller_session(
         .await
         .context("install RTP forwarder")?;
 
+    set_status(&state, &proxy, format!("正在与 {host_name} 建立 WebRTC ICE/DTLS 连接…"));
+    let neg_state = Arc::clone(&state);
+    let neg_proxy = proxy.clone();
+    let neg_progress = |ev: NegotiationEvent| match ev {
+        NegotiationEvent::OfferSent => {
+            set_status(&neg_state, &neg_proxy, "已发送 SDP Offer，等待远端回应…");
+        }
+        NegotiationEvent::LocalCandidateSent { count: 1 } => {
+            set_status(&neg_state, &neg_proxy, "正在交换 ICE 网络候选地址…");
+        }
+        NegotiationEvent::AnswerInstalled => {
+            set_status(&neg_state, &neg_proxy, "已收到远端 Answer，正在打通 UDP/DTLS…");
+        }
+        NegotiationEvent::RemoteCandidateInstalled { count: 1 } => {
+            set_status(&neg_state, &neg_proxy, "已收到远端 ICE 候选地址，正在连通媒体路径…");
+        }
+        NegotiationEvent::Connected => {
+            set_status(&neg_state, &neg_proxy, "WebRTC 媒体链路已连通！");
+        }
+        _ => {}
+    };
+
     signal
-        .negotiate(&control, &peer, None)
+        .negotiate(&control, &peer, Some(&neg_progress))
         .await
         .context("WebRTC SDP/ICE negotiation failed")?;
 
@@ -254,10 +391,18 @@ pub(crate) async fn establish_controller_session(
 
     {
         let mut s = lock_state(&state);
-        s.route_details = route;
+        s.route_details = route.clone();
         s.stream_control = Some(sc);
-        s.status_line = format!("已连接到 {host_name}，等待视频流…");
     }
+    set_status(
+        &state,
+        &proxy,
+        if route.is_empty() {
+            format!("已连接到 {host_name}，等待视频流…")
+        } else {
+            format!("已连接到 {host_name}（{route}），等待视频流…")
+        },
+    );
 
     let (signal_shutdown, signal_shutdown_rx) = oneshot::channel();
     let signal_peer = Arc::clone(&peer);
@@ -340,25 +485,118 @@ fn spawn_decode_worker(
         .context("spawn macOS VideoToolbox decode thread")
 }
 
-struct MacViewerApp {
-    title: String,
+/// Active remote desktop viewer session, usable both standalone (`Farwing connect`)
+/// and embedded inside the native macOS Control Center (`Farwing gui`).
+pub(crate) struct ActiveViewer {
+    target: ConnectTarget,
     state: Arc<Mutex<SharedVideoState>>,
     cancel: CancellationToken,
-    window: Option<Arc<Window>>,
-    presenter: Option<MetalPresenter>,
-    egui_ctx: egui::Context,
-    egui_state: Option<egui_winit::State>,
+    bg_thread: Option<std::thread::JoinHandle<()>>,
     video_norm_rect: [f32; 4],
     hud_expanded: bool,
     controlling: bool,
     relative_mouse: bool,
     last_frame_count: u64,
-    last_hud_refresh: Instant,
 }
 
-impl MacViewerApp {
-    fn map_cursor_to_remote(&self, px_x: f64, px_y: f64) -> Option<(f64, f64)> {
-        let win = self.window.as_ref()?;
+impl ActiveViewer {
+    pub(crate) fn start(target: ConnectTarget, proxy: EventLoopProxy<ViewerEvent>) -> Result<Self> {
+        let state = Arc::new(Mutex::new(SharedVideoState::default()));
+        let cancel = CancellationToken::new();
+        let bg_target = target.clone();
+        let bg_state = Arc::clone(&state);
+        let bg_cancel = cancel.clone();
+        let bg_proxy = proxy.clone();
+        let bg_thread = std::thread::Builder::new()
+            .name("macos-viewer-net".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Runtime::new() {
+                    Ok(rt) => rt,
+                    Err(error) => {
+                        let msg = format!("Tokio runtime failed: {error}");
+                        eprintln!("[viewer] {msg}");
+                        lock_state(&bg_state).error = Some(msg);
+                        let _ = bg_proxy.send_event(ViewerEvent::Wake);
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let res = run_viewer_session(
+                        bg_target,
+                        bg_cancel.clone(),
+                        Arc::clone(&bg_state),
+                        bg_proxy.clone(),
+                    )
+                    .await;
+                    if let Err(error) = res
+                        && !bg_cancel.is_cancelled()
+                    {
+                        let msg = format!("连接失败：{error:#}");
+                        eprintln!("[viewer] {msg}");
+                        lock_state(&bg_state).error = Some(msg);
+                        let _ = bg_proxy.send_event(ViewerEvent::Wake);
+                    }
+                });
+            })
+            .context("spawn macOS viewer network thread")?;
+
+        Ok(Self {
+            target,
+            state,
+            cancel,
+            bg_thread: Some(bg_thread),
+            video_norm_rect: [0.0, 0.0, 1.0, 1.0],
+            hud_expanded: true,
+            controlling: false,
+            relative_mouse: false,
+            last_frame_count: 0,
+        })
+    }
+
+    pub(crate) fn target(&self) -> &ConnectTarget {
+        &self.target
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn stop_async(mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.bg_thread.take() {
+            // Detach cleanup onto a short helper thread so UI returns immediately
+            // even if a TCP dial or WebRTC close takes a moment to unwind.
+            let _ = std::thread::Builder::new()
+                .name("macos-viewer-cleanup".into())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
+        }
+    }
+
+    pub(crate) fn latest_frame(&self) -> Option<CvPixelBuffer> {
+        lock_state(&self.state).latest.clone()
+    }
+
+    pub(crate) fn set_video_norm_rect(&mut self, rect: [f32; 4]) {
+        self.video_norm_rect = rect;
+    }
+
+    pub(crate) fn poll_new_frame(&mut self) -> bool {
+        let count = lock_state(&self.state).frames_decoded;
+        if count != self.last_frame_count {
+            self.last_frame_count = count;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn map_cursor_to_remote(&self, win: &Window, px_x: f64, px_y: f64) -> Option<(f64, f64)> {
         let size = win.inner_size();
         if size.width == 0 || size.height == 0 {
             return None;
@@ -408,18 +646,12 @@ impl MacViewerApp {
         }
     }
 
-    fn render_frame(&mut self) {
-        let Some(win) = self.window.clone() else {
-            return;
-        };
-        let (Some(presenter), Some(egui_state)) = (
-            self.presenter.as_mut(),
-            self.egui_state.as_mut(),
-        ) else {
-            return;
-        };
-
-        let raw_input = egui_state.take_egui_input(&win);
+    pub(crate) fn draw_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        win: &Window,
+        embedded: bool,
+    ) -> ViewerAction {
         let (frame, host_name, codec_label, hw_dec, fps, dec_ms, route, status_line, error_msg, has_sc) = {
             let s = lock_state(&self.state);
             (
@@ -440,6 +672,7 @@ impl MacViewerApp {
         let mut want_toggle_relative = false;
         let mut want_toggle_fullscreen = false;
         let mut want_disconnect = false;
+        let mut want_retry = false;
         let mut want_toggle_hud = false;
 
         let controlling = self.controlling;
@@ -450,114 +683,112 @@ impl MacViewerApp {
             .map(|pb| format!("{}x{}", pb.width, pb.height))
             .unwrap_or_else(|| "—".to_owned());
 
-        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            // Top compact floating HUD bar
-            egui::Panel::top("farwing_macos_hud")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 215))
-                        .inner_margin(egui::Margin::symmetric(10, 6)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(
-                            egui::RichText::new(if host_name.is_empty() {
-                                "Farwing macOS Viewer"
-                            } else {
-                                &host_name
-                            })
-                            .color(egui::Color32::WHITE),
+        // Top compact floating HUD bar
+        egui::Panel::top("farwing_macos_hud")
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 225))
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(
+                        egui::RichText::new(if host_name.is_empty() {
+                            self.target.display_label()
+                        } else {
+                            host_name.clone()
+                        })
+                        .color(egui::Color32::WHITE),
+                    );
+                    ui.separator();
+                    if hud_expanded {
+                        let dec_tag = if codec_label.is_empty() {
+                            "等待视频".to_owned()
+                        } else if hw_dec {
+                            format!("{codec_label} · VT硬件 · {resolution_label}")
+                        } else {
+                            format!("{codec_label} · {resolution_label}")
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{dec_tag} · {fps:.0} FPS · 解码 {dec_ms:.1} ms"
+                            ))
+                            .color(egui::Color32::LIGHT_GRAY),
                         );
-                        ui.separator();
-                        if hud_expanded {
-                            let dec_tag = if codec_label.is_empty() {
-                                "等待视频".to_owned()
-                            } else if hw_dec {
-                                format!("{codec_label} · VT硬件 · {resolution_label}")
-                            } else {
-                                format!("{codec_label} · {resolution_label}")
-                            };
+                        if !route.is_empty() {
+                            ui.separator();
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{dec_tag} · {fps:.0} FPS · 解码 {dec_ms:.1} ms"
-                                ))
-                                .color(egui::Color32::LIGHT_GRAY),
+                                egui::RichText::new(&route)
+                                    .color(egui::Color32::from_rgb(140, 210, 170)),
                             );
-                            if !route.is_empty() {
-                                ui.separator();
-                                ui.label(
-                                    egui::RichText::new(&route)
-                                        .color(egui::Color32::from_rgb(140, 210, 170)),
-                                );
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let disc_label = if embedded { "断开并返回" } else { "断开" };
+                        if ui.button(disc_label).clicked() {
+                            want_disconnect = true;
+                        }
+                        if ui.button("全屏").clicked() {
+                            want_toggle_fullscreen = true;
+                        }
+                        if has_sc {
+                            if ui.selectable_label(relative, "相对鼠标").clicked() {
+                                want_toggle_relative = true;
+                            }
+                            let ctrl_label = if controlling { "控制中" } else { "仅观看" };
+                            if ui.selectable_label(controlling, ctrl_label).clicked() {
+                                want_toggle_control = true;
                             }
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("断开").clicked() {
-                                want_disconnect = true;
-                            }
-                            if ui.button("全屏").clicked() {
-                                want_toggle_fullscreen = true;
-                            }
-                            if has_sc {
-                                if ui
-                                    .selectable_label(relative, "相对鼠标")
-                                    .clicked()
-                                {
-                                    want_toggle_relative = true;
-                                }
-                                let ctrl_label = if controlling { "控制中" } else { "仅观看" };
-                                if ui
-                                    .selectable_label(controlling, ctrl_label)
-                                    .clicked()
-                                {
-                                    want_toggle_control = true;
-                                }
-                            }
-                            if ui
-                                .button(if hud_expanded { "精简" } else { "详情" })
-                                .clicked()
-                            {
-                                want_toggle_hud = true;
-                            }
-                        });
+                        if ui
+                            .button(if hud_expanded { "精简" } else { "详情" })
+                            .clicked()
+                        {
+                            want_toggle_hud = true;
+                        }
                     });
                 });
+            });
 
-            // Center status/error banner when no video frame has arrived yet
-            if frame.is_none() || error_msg.is_some() {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ui, |ui| {
-                        ui.centered_and_justified(|ui| {
-                            if let Some(err) = &error_msg {
-                                ui.label(
-                                    egui::RichText::new(err)
-                                        .size(16.0)
-                                        .color(egui::Color32::from_rgb(255, 110, 110)),
-                                );
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(if status_line.is_empty() {
-                                        "等待首帧画面…"
-                                    } else {
-                                        &status_line
-                                    })
+        // Center status/error banner when no video frame has arrived yet
+        if frame.is_none() || error_msg.is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.36).max(32.0));
+                        if let Some(err) = &error_msg {
+                            ui.label(
+                                egui::RichText::new(err)
                                     .size(16.0)
-                                    .color(egui::Color32::LIGHT_GRAY),
-                                );
-                            }
-                        });
+                                    .color(egui::Color32::from_rgb(255, 110, 110)),
+                            );
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0));
+                                if ui.button("重试连接").clicked() {
+                                    want_retry = true;
+                                }
+                                ui.add_space(8.0);
+                                let back_label = if embedded { "返回主界面" } else { "关闭窗口" };
+                                if ui.button(back_label).clicked() {
+                                    want_disconnect = true;
+                                }
+                            });
+                        } else {
+                            ui.label(
+                                egui::RichText::new(if status_line.is_empty() {
+                                    "等待首帧画面…"
+                                } else {
+                                    &status_line
+                                })
+                                .size(16.0)
+                                .color(egui::Color32::LIGHT_GRAY),
+                            );
+                        }
                     });
-            }
-        });
-
-        egui_state.handle_platform_output(&win, full_output.platform_output);
-        let primitives = self
-            .egui_ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
-        presenter.apply_textures_delta(&full_output.textures_delta);
-        self.video_norm_rect = presenter.render(frame.as_ref(), &primitives);
-        presenter.free_textures(&full_output.textures_delta.free);
+                });
+        }
 
         if want_toggle_hud {
             self.hud_expanded = !self.hud_expanded;
@@ -585,111 +816,23 @@ impl MacViewerApp {
                 win.set_fullscreen(Some(Fullscreen::Borderless(None)));
             }
         }
-        if want_disconnect {
+
+        if want_retry {
+            ViewerAction::Retry
+        } else if want_disconnect {
             self.cancel.cancel();
-        }
-    }
-}
-
-impl ApplicationHandler<ViewerEvent> for MacViewerApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        let attrs = WindowAttributes::default()
-            .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(1280.0, 760.0));
-        let win = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(error) => {
-                lock_state(&self.state).error = Some(format!("创建 macOS 窗口失败：{error}"));
-                event_loop.exit();
-                return;
-            }
-        };
-        let scale = win.scale_factor() as f32;
-        let size = win.inner_size();
-        let ns_view = match win.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr(),
-            other => {
-                lock_state(&self.state).error = Some(format!("无法获取 macOS NSView：{other:?}"));
-                event_loop.exit();
-                return;
-            }
-        };
-        match unsafe { MetalPresenter::new(ns_view, size.width, size.height, scale) } {
-            Ok(presenter) => self.presenter = Some(presenter),
-            Err(error) => {
-                lock_state(&self.state).error = Some(format!("初始化 Metal 渲染失败：{error:#}"));
-                event_loop.exit();
-                return;
-            }
-        }
-        let egui_state = egui_winit::State::new(
-            self.egui_ctx.clone(),
-            egui::ViewportId::ROOT,
-            &*win,
-            Some(scale),
-            None,
-            None,
-        );
-        self.egui_state = Some(egui_state);
-        win.request_redraw();
-        self.window = Some(win);
-    }
-
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ViewerEvent) {
-        match event {
-            ViewerEvent::Wake => {
-                if let Some(win) = &self.window {
-                    win.request_redraw();
-                }
-            }
-        }
-    }
-
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        if self.cancel.is_cancelled() {
-            event_loop.exit();
-            return;
-        }
-        let consumed = if let (Some(win), Some(egui_state)) =
-            (self.window.as_ref(), self.egui_state.as_mut())
-        {
-            egui_state.on_window_event(win, &event).consumed
+            ViewerAction::Disconnect
         } else {
-            false
-        };
+            ViewerAction::None
+        }
+    }
 
+    pub(crate) fn handle_window_event(&mut self, win: &Window, event: &WindowEvent, consumed: bool) {
         match event {
-            WindowEvent::CloseRequested => {
-                self.cancel.cancel();
-                event_loop.exit();
-            }
-            WindowEvent::Resized(new_size) => {
-                if let (Some(win), Some(presenter)) = (self.window.as_ref(), self.presenter.as_mut())
-                {
-                    presenter.resize(new_size.width, new_size.height, win.scale_factor() as f32);
-                    win.request_redraw();
-                }
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let (Some(win), Some(presenter)) = (self.window.as_ref(), self.presenter.as_mut())
-                {
-                    let sz = win.inner_size();
-                    presenter.resize(sz.width, sz.height, scale_factor as f32);
-                    win.request_redraw();
-                }
-            }
             WindowEvent::CursorMoved { position, .. } => {
                 if !consumed && self.controlling && !self.relative_mouse {
                     if let (Some((ux, uy)), Some((sc, screen_id))) = (
-                        self.map_cursor_to_remote(position.x, position.y),
+                        self.map_cursor_to_remote(win, position.x, position.y),
                         self.current_screen_id(),
                     ) {
                         sc.mouse().absolute(INPUT_OWNER, screen_id, ux, uy);
@@ -708,7 +851,7 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
                     };
                     if let (Some(mask), Some((sc, _))) = (mask, self.current_screen_id()) {
                         sc.mouse()
-                            .button(INPUT_OWNER, mask, state == ElementState::Pressed);
+                            .button(INPUT_OWNER, mask, *state == ElementState::Pressed);
                     }
                 }
             }
@@ -746,19 +889,11 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
                 }
                 self.controlling = false;
             }
-            WindowEvent::RedrawRequested => {
-                self.render_frame();
-            }
             _ => {}
         }
     }
 
-    fn device_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        _device_id: DeviceId,
-        event: DeviceEvent,
-    ) {
+    pub(crate) fn handle_device_event(&mut self, event: &DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.controlling
             && self.relative_mouse
@@ -768,15 +903,195 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
                 .relative(INPUT_OWNER, dx.round() as i32, dy.round() as i32);
         }
     }
+}
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.cancel.is_cancelled() {
+struct MacViewerApp {
+    title: String,
+    proxy: EventLoopProxy<ViewerEvent>,
+    viewer: Option<ActiveViewer>,
+    window: Option<Arc<Window>>,
+    presenter: Option<MetalPresenter>,
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    last_hud_refresh: Instant,
+    startup_error: Option<String>,
+}
+
+impl MacViewerApp {
+    fn render_frame(&mut self) {
+        let Some(win) = self.window.clone() else {
+            return;
+        };
+        let (Some(presenter), Some(egui_state)) = (
+            self.presenter.as_mut(),
+            self.egui_state.as_mut(),
+        ) else {
+            return;
+        };
+
+        let raw_input = egui_state.take_egui_input(&win);
+        let frame = self.viewer.as_ref().and_then(ActiveViewer::latest_frame);
+        let mut action = ViewerAction::None;
+
+        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            if let Some(viewer) = self.viewer.as_mut() {
+                action = viewer.draw_ui(ui, &win, false);
+            }
+        });
+
+        egui_state.handle_platform_output(&win, full_output.platform_output);
+        let primitives = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        presenter.apply_textures_delta(&full_output.textures_delta);
+        let norm_rect = presenter.render(frame.as_ref(), &primitives);
+        presenter.free_textures(&full_output.textures_delta.free);
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.set_video_norm_rect(norm_rect);
+        }
+
+        if action == ViewerAction::Retry {
+            if let Some(prev) = self.viewer.take() {
+                let target = prev.target().clone();
+                prev.stop_async();
+                if let Ok(next) = ActiveViewer::start(target, self.proxy.clone()) {
+                    self.viewer = Some(next);
+                }
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<ViewerEvent> for MacViewerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = WindowAttributes::default()
+            .with_title(self.title.clone())
+            .with_inner_size(LogicalSize::new(1280.0, 760.0));
+        let win = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(error) => {
+                self.startup_error = Some(format!("创建 macOS 窗口失败：{error}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        let scale = win.scale_factor() as f32;
+        let size = win.inner_size();
+        let ns_view = match win.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr(),
+            other => {
+                self.startup_error = Some(format!("无法获取 macOS NSView：{other:?}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        match unsafe { MetalPresenter::new(ns_view, size.width, size.height, scale) } {
+            Ok(presenter) => self.presenter = Some(presenter),
+            Err(error) => {
+                self.startup_error = Some(format!("初始化 Metal 渲染失败：{error:#}"));
+                event_loop.exit();
+                return;
+            }
+        }
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &*win,
+            Some(scale),
+            None,
+            None,
+        );
+        self.egui_state = Some(egui_state);
+        win.request_redraw();
+        self.window = Some(win);
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ViewerEvent) {
+        match event {
+            ViewerEvent::Wake => {
+                if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self.viewer.as_ref().is_none_or(ActiveViewer::is_cancelled) {
             event_loop.exit();
             return;
         }
-        let frame_count = lock_state(&self.state).frames_decoded;
-        if frame_count != self.last_frame_count || self.last_hud_refresh.elapsed() >= Duration::from_millis(250) {
-            self.last_frame_count = frame_count;
+        let consumed = if let (Some(win), Some(egui_state)) =
+            (self.window.as_ref(), self.egui_state.as_mut())
+        {
+            egui_state.on_window_event(win, &event).consumed
+        } else {
+            false
+        };
+
+        match &event {
+            WindowEvent::CloseRequested => {
+                if let Some(viewer) = self.viewer.as_ref() {
+                    viewer.cancel();
+                }
+                event_loop.exit();
+                return;
+            }
+            WindowEvent::Resized(new_size) => {
+                if let (Some(win), Some(presenter)) = (self.window.as_ref(), self.presenter.as_mut())
+                {
+                    presenter.resize(new_size.width, new_size.height, win.scale_factor() as f32);
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let (Some(win), Some(presenter)) = (self.window.as_ref(), self.presenter.as_mut())
+                {
+                    let sz = win.inner_size();
+                    presenter.resize(sz.width, sz.height, *scale_factor as f32);
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_frame();
+            }
+            _ => {
+                if let (Some(win), Some(viewer)) = (self.window.as_ref(), self.viewer.as_mut()) {
+                    viewer.handle_window_event(win, &event, consumed);
+                }
+            }
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.handle_device_event(&event);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.viewer.as_ref().is_none_or(ActiveViewer::is_cancelled) {
+            event_loop.exit();
+            return;
+        }
+        let has_new = self
+            .viewer
+            .as_mut()
+            .is_some_and(ActiveViewer::poll_new_frame);
+        if has_new || self.last_hud_refresh.elapsed() >= Duration::from_millis(250) {
             self.last_hud_refresh = Instant::now();
             if let Some(win) = &self.window {
                 win.request_redraw();
@@ -790,63 +1105,35 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
 
 /// Launch the native macOS Farwing Viewer window (must run on the macOS main thread).
 pub fn run_viewer_window(target: ConnectTarget) -> Result<()> {
-    let title = match &target {
-        ConnectTarget::Direct { address, .. } => format!("Farwing — {address}"),
-        ConnectTarget::Server { device_query } => format!("Farwing — {device_query}"),
-    };
+    let title = format!("Farwing — {}", target.display_label());
     let event_loop = EventLoop::<ViewerEvent>::with_user_event()
         .build()
         .context("failed to create macOS winit EventLoop")?;
     let proxy = event_loop.create_proxy();
-    let state = Arc::new(Mutex::new(SharedVideoState::default()));
-    let cancel = CancellationToken::new();
+    let viewer = ActiveViewer::start(target, proxy.clone())?;
 
-    // Run Tokio async networking + WebRTC + VideoToolbox decode off the main AppKit thread.
-    let bg_state = Arc::clone(&state);
-    let bg_cancel = cancel.clone();
-    let bg_proxy = proxy.clone();
-    let bg_thread = std::thread::Builder::new()
-        .name("macos-viewer-net".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt,
-                Err(error) => {
-                    lock_state(&bg_state).error = Some(format!("Tokio runtime failed: {error}"));
-                    let _ = bg_proxy.send_event(ViewerEvent::Wake);
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                let res = run_viewer_session(target, bg_cancel.clone(), Arc::clone(&bg_state), bg_proxy.clone()).await;
-                if let Err(error) = res
-                    && !bg_cancel.is_cancelled()
-                {
-                    lock_state(&bg_state).error = Some(format!("连接失败：{error:#}"));
-                    let _ = bg_proxy.send_event(ViewerEvent::Wake);
-                }
-            });
-        })
-        .context("spawn macOS viewer network thread")?;
+    let egui_ctx = egui::Context::default();
+    install_macos_fonts(&egui_ctx);
 
     let mut app = MacViewerApp {
         title,
-        state,
-        cancel: cancel.clone(),
+        proxy,
+        viewer: Some(viewer),
         window: None,
         presenter: None,
-        egui_ctx: egui::Context::default(),
+        egui_ctx,
         egui_state: None,
-        video_norm_rect: [0.0, 0.0, 1.0, 1.0],
-        hud_expanded: true,
-        controlling: false,
-        relative_mouse: false,
-        last_frame_count: 0,
         last_hud_refresh: Instant::now(),
+        startup_error: None,
     };
 
     let run_result = event_loop.run_app(&mut app);
-    cancel.cancel();
-    let _ = bg_thread.join();
+    if let Some(viewer) = app.viewer.take() {
+        viewer.stop_async();
+    }
+    if let Some(err) = app.startup_error {
+        bail!("{err}");
+    }
     run_result.context("macOS viewer event loop failed")
 }
 
@@ -857,26 +1144,32 @@ async fn run_viewer_session(
     proxy: EventLoopProxy<ViewerEvent>,
 ) -> Result<()> {
     let (peer, mut forwarder, signal_shutdown, signal_task, _account_guard) =
-        establish_controller_session(target, cancel.clone(), Arc::clone(&state)).await?;
+        establish_controller_session(target, cancel.clone(), Arc::clone(&state), proxy.clone())
+            .await?;
 
-    // Wait for first video track announcement from the host.
-    let video = loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = signal_shutdown.send(());
-                let _ = peer.close().await;
-                return Ok(());
-            }
-            next = forwarder.next_track() => {
-                let Some(track) = next else {
-                    bail!("主机未提供视频轨道即关闭了连接");
-                };
-                if track.kind == MediaKind::Video {
-                    break track;
+    // Wait for first video track announcement from the host (check already-registered track first).
+    let video = if let Some(track) = forwarder.selected_metadata() {
+        track
+    } else {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = signal_shutdown.send(());
+                    let _ = peer.close().await;
+                    return Ok(());
+                }
+                next = forwarder.next_track() => {
+                    let Some(track) = next else {
+                        bail!("主机未提供视频轨道即关闭了连接");
+                    };
+                    if track.kind == MediaKind::Video {
+                        break track;
+                    }
                 }
             }
         }
     };
+    eprintln!("[viewer] 收到视频轨 id={} codec={} ssrc={}", video.id, video.codec, video.ssrc);
 
     let codec = if video.codec.to_ascii_lowercase().contains("h265")
         || video.codec.to_ascii_lowercase().contains("hevc")
@@ -1020,5 +1313,46 @@ mod tests {
         assert!((pillarbox[1] - 0.0).abs() < 1e-6 && (pillarbox[3] - 1.0).abs() < 1e-6);
         assert!((pillarbox[0] - 200.0 / 1600.0).abs() < 1e-5);
         assert!((pillarbox[2] - 1400.0 / 1600.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn macos_viewer_fonts_render_ascii_and_cjk() {
+        let ctx = egui::Context::default();
+        let has_cjk = install_macos_fonts(&ctx);
+        assert!(has_cjk, "expected macOS system CJK font to be loaded");
+
+        let mut ascii_width = 0.0f32;
+        let mut cjk_width = 0.0f32;
+        let mut distinct_cjk_uvs = std::collections::BTreeSet::<(u32, u32)>::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font_id = egui::FontId::proportional(16.0);
+            ascii_width = ui
+                .painter()
+                .layout_no_wrap("Farwing 60 FPS".to_owned(), font_id.clone(), egui::Color32::WHITE)
+                .size()
+                .x;
+            let cjk_galley = ui.painter().layout_no_wrap(
+                "正在直连详情全屏断开".to_owned(),
+                font_id,
+                egui::Color32::WHITE,
+            );
+            cjk_width = cjk_galley.size().x;
+            for row in &cjk_galley.rows {
+                for g in &row.glyphs {
+                    if g.uv_rect.size.x > 0.0 && g.uv_rect.size.y > 0.0 {
+                        distinct_cjk_uvs.insert((u32::from(g.uv_rect.min[0]), u32::from(g.uv_rect.min[1])));
+                    }
+                }
+            }
+        });
+        assert!(!out.textures_delta.set.is_empty(), "expected egui font atlas texture delta");
+        out.textures_delta.clear();
+        assert!(ascii_width > 40.0, "expected non-zero ASCII width, got {ascii_width}");
+        assert!(cjk_width > 120.0, "expected full-width CJK glyphs (~160px for 10 chars at 16pt), got {cjk_width}");
+        assert!(
+            distinct_cjk_uvs.len() >= 9,
+            "expected distinct rasterized CJK glyphs in font atlas, got only {}",
+            distinct_cjk_uvs.len()
+        );
     }
 }

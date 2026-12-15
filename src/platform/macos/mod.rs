@@ -8,6 +8,7 @@ pub(crate) mod device_profile;
 pub(crate) mod display;
 pub(crate) mod display_hdr;
 pub(crate) mod encoder;
+pub(crate) mod gui;
 pub(crate) mod input;
 pub(crate) mod keymap;
 pub(crate) mod lock;
