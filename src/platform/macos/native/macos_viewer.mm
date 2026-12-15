@@ -836,3 +836,64 @@ bool fw_metal_view_render(
 }
 
 } // extern "C"
+
+// The winit event loop owns this target and all its AppKit calls on the main thread.
+typedef void (*FWTrayCallback)(int, void *);
+
+@interface FWTray : NSObject
+@property(nonatomic, strong) NSStatusItem *item;
+@property(nonatomic) FWTrayCallback callback;
+@property(nonatomic) void *userData;
+@end
+
+@implementation FWTray
+- (void)selected:(NSMenuItem *)sender {
+    if (self.callback) self.callback((int)sender.tag, self.userData);
+}
+
+- (NSMenuItem *)add:(NSString *)title tag:(NSInteger)tag {
+    NSMenuItem *entry = [self.item.menu addItemWithTitle:title
+                                                 action:@selector(selected:)
+                                          keyEquivalent:@""];
+    entry.target = self;
+    entry.tag = tag;
+    return entry;
+}
+@end
+
+extern "C" void *fw_macos_tray_create(FWTrayCallback callback, void *user_data) {
+    if (![NSThread isMainThread]) return nullptr;
+    FWTray *tray = [FWTray new];
+    tray.callback = callback;
+    tray.userData = user_data;
+    tray.item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    if (!tray.item) return nullptr;
+    tray.item.button.title = @"FW";
+    tray.item.menu = [[NSMenu alloc] initWithTitle:@"Farwing"];
+    return (__bridge_retained void *)tray;
+}
+
+extern "C" void fw_macos_tray_update(void *handle, const char *show_label, bool host_running,
+                                     const char *host_toggle_label, const char *quit_label,
+                                     const char *recent_labels_json_utf8) {
+    FWTray *tray = (__bridge FWTray *)handle;
+    NSMenu *menu = tray.item.menu;
+    [menu removeAllItems];
+    [tray add:@(show_label) tag:1];
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSData *json = [@(recent_labels_json_utf8) dataUsingEncoding:NSUTF8StringEncoding];
+    NSArray<NSString *> *labels = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+    for (NSUInteger i = 0; i < MIN(labels.count, 5u); ++i) {
+        [tray add:labels[i] tag:100 + i];
+    }
+    if (labels.count) [menu addItem:[NSMenuItem separatorItem]];
+    [tray add:@(host_toggle_label) tag:2].state = host_running ? NSControlStateValueOn : NSControlStateValueOff;
+    [tray add:@(quit_label) tag:3];
+}
+
+extern "C" void fw_macos_tray_destroy(void *handle) {
+    FWTray *tray = (__bridge_transfer FWTray *)handle;
+    tray.callback = nullptr;
+    tray.item.menu = nil;
+    [[NSStatusBar systemStatusBar] removeStatusItem:tray.item];
+}

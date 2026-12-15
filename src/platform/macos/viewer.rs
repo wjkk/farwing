@@ -15,6 +15,7 @@ use crate::features::{file_transfer, port_mapping};
 use super::{
     capture::CvPixelBuffer,
     decoder::VideoToolboxDecoder,
+    gui::tr,
     keymap::map_macos_key_for_remote,
     metal_view::MetalPresenter,
     unlock::{self, UnlockCredential},
@@ -23,9 +24,9 @@ use crate::account::api::Purpose;
 use crate::account::client::AuthenticatedClient;
 use crate::diagnostics::performance::{PerformanceMonitor, RenderedFrameTiming};
 use crate::features::remote_input::{BUTTONS, MouseMode, RemoteInput, SystemCommand};
-use crate::features::stream_control::StreamControlHandle;
+use crate::features::stream_control::{self, StreamControlHandle, StreamControlPreferences, StreamQuality};
 use crate::media::decoder_result::VideoDecodeResult;
-use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, VideoCodec};
+use crate::media::{CodecPreference, ConnectionMediaOptions, LocalDisplayInfo, VideoCodec};
 use crate::transport::direct::{self, Target, client::Auth};
 use crate::transport::rtc::{
     EncodedVideoFrame, FrameSenderTiming, IceServer, MediaKind, NativePeer, RtpForwardConfig,
@@ -54,6 +55,27 @@ use winit::{
 };
 
 const INPUT_OWNER: u64 = 1;
+
+#[derive(Clone, Copy)]
+pub(super) struct ViewerDefaults {
+    pub swap_cmd_ctrl: bool,
+    pub invert_scroll: bool,
+    pub relative_mouse: bool,
+    pub codec: CodecPreference,
+    pub quality: StreamQuality,
+}
+
+impl Default for ViewerDefaults {
+    fn default() -> Self {
+        Self {
+            swap_cmd_ctrl: true,
+            invert_scroll: false,
+            relative_mouse: false,
+            codec: CodecPreference::Auto,
+            quality: StreamQuality::Auto,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum ConnectTarget {
@@ -114,6 +136,7 @@ pub(crate) struct SharedVideoState {
     error: Option<String>,
     host_name: String,
     host_device_id: String,
+    host_platform: String,
     route_details: String,
     hud_notice: Option<(String, Instant)>,
     stream_control: Option<StreamControlHandle>,
@@ -130,10 +153,11 @@ impl Default for SharedVideoState {
             perf: None,
             latest: None,
             frames_decoded: 0,
-            status_line: "正在连接…".to_owned(),
+            status_line: tr("正在连接…", "Connecting…").to_owned(),
             error: None,
             host_name: String::new(),
             host_device_id: String::new(),
+            host_platform: String::new(),
             route_details: String::new(),
             hud_notice: None,
             stream_control: None,
@@ -249,8 +273,9 @@ pub(crate) fn install_macos_fonts(ctx: &egui::Context) -> bool {
 }
 
 /// Establish a controller WebRTC session (direct or server) and return the active peer + forwarder.
-pub(crate) async fn establish_controller_session(
+async fn establish_controller_session(
     target: ConnectTarget,
+    defaults: ViewerDefaults,
     cancel: CancellationToken,
     state: Arc<Mutex<SharedVideoState>>,
     proxy: EventLoopProxy<ViewerEvent>,
@@ -263,13 +288,19 @@ pub(crate) async fn establish_controller_session(
 )> {
     let display_info =
         super::display::detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
-    let options = ConnectionMediaOptions::default();
+    let options = ConnectionMediaOptions {
+        codec: defaults.codec,
+        ..Default::default()
+    };
     let profile = options.resolve(display_info)?;
+    let mut settings = stream_control::default_settings(profile);
+    settings.quality = defaults.quality;
+    let preferences = StreamControlPreferences::from_saved(settings, profile);
 
     let (mut signal, local_identity, host_name, host_device_id, host_platform, feature_policy, account_guard) =
         match target {
             ConnectTarget::Direct { address, code, ask } => {
-                set_status(&state, &proxy, format!("正在直连 {address}…"));
+                set_status(&state, &proxy, format!("{} {address}…", tr("正在直连", "Connecting directly to")));
                 let target = Target::parse(&address)?;
                 let local = direct::local_device()?;
                 let auth = match code {
@@ -297,7 +328,7 @@ pub(crate) async fn establish_controller_session(
                 )
             }
             ConnectTarget::Server { device_query } => {
-                set_status(&state, &proxy, format!("正在通过服务器查找 {device_query}…"));
+                set_status(&state, &proxy, format!("{} {device_query}…", tr("正在通过服务器查找", "Looking up")));
                 let client = Arc::new(AuthenticatedClient::from_saved_session()?);
                 let list = client.list_devices().await?;
                 let matched = list
@@ -308,9 +339,9 @@ pub(crate) async fn establish_controller_session(
                         d.device_id.eq_ignore_ascii_case(&device_query)
                             || d.alias.eq_ignore_ascii_case(&device_query)
                     })
-                    .with_context(|| format!("未在账号设备列表中找到 `{device_query}`"))?
+                    .with_context(|| format!("{} {device_query}", tr("未找到账号设备", "Account device not found")))?
                     .clone();
-                set_status(&state, &proxy, format!("正在请求信令票据 ({})…", matched.alias));
+                set_status(&state, &proxy, format!("{} ({})…", tr("正在请求信令票据", "Requesting a session ticket"), matched.alias));
                 let visit = uuid::Uuid::new_v4().to_string();
                 let ticket = client
                     .join_device(&matched.device_id, Purpose::Desktop, &visit)
@@ -336,14 +367,15 @@ pub(crate) async fn establish_controller_session(
         let mut s = lock_state(&state);
         s.host_name = host_name.clone();
         s.host_device_id = host_device_id;
+        s.host_platform = host_platform.map(|os| os.as_str().to_string()).unwrap_or_default();
     }
-    set_status(&state, &proxy, format!("直连认证通过，正在与 {host_name} 协商编解码…"));
+    set_status(&state, &proxy, format!("{} {host_name}…", tr("已认证，正在协商编解码", "Authenticated. Negotiating codecs with")));
 
     let control = signal
         .start_control(
             local_identity,
             profile,
-            None,
+            Some(preferences),
             crate::session::negotiation::ControlPurpose::Viewing,
         )
         .await
@@ -376,6 +408,7 @@ pub(crate) async fn establish_controller_session(
     let sc = peer.stream_control_handle();
     sc.set_feature_policy(feature_policy);
     sc.set_offer(&control.offer);
+    sc.restore_preferences(preferences)?;
     sc.set_viewing_enabled(true);
     sc.mouse().set_host_input_allowed(true);
     if let Some(platform) = host_platform {
@@ -398,24 +431,24 @@ pub(crate) async fn establish_controller_session(
         .await
         .context("install RTP forwarder")?;
 
-    set_status(&state, &proxy, format!("正在与 {host_name} 建立 WebRTC ICE/DTLS 连接…"));
+    set_status(&state, &proxy, format!("{} {host_name}…", tr("正在建立 WebRTC 连接", "Connecting via WebRTC to")));
     let neg_state = Arc::clone(&state);
     let neg_proxy = proxy.clone();
     let neg_progress = |ev: NegotiationEvent| match ev {
         NegotiationEvent::OfferSent => {
-            set_status(&neg_state, &neg_proxy, "已发送 SDP Offer，等待远端回应…");
+            set_status(&neg_state, &neg_proxy, tr("已发送 SDP Offer，等待远端回应…", "SDP offer sent, waiting for a reply…"));
         }
         NegotiationEvent::LocalCandidateSent { count: 1 } => {
-            set_status(&neg_state, &neg_proxy, "正在交换 ICE 网络候选地址…");
+            set_status(&neg_state, &neg_proxy, tr("正在交换 ICE 网络候选地址…", "Exchanging ICE candidates…"));
         }
         NegotiationEvent::AnswerInstalled => {
-            set_status(&neg_state, &neg_proxy, "已收到远端 Answer，正在打通 UDP/DTLS…");
+            set_status(&neg_state, &neg_proxy, tr("已收到远端 Answer，正在打通 UDP/DTLS…", "SDP answer received, connecting via UDP/DTLS…"));
         }
         NegotiationEvent::RemoteCandidateInstalled { count: 1 } => {
-            set_status(&neg_state, &neg_proxy, "已收到远端 ICE 候选地址，正在连通媒体路径…");
+            set_status(&neg_state, &neg_proxy, tr("已收到远端 ICE 候选地址，正在连通媒体路径…", "Connecting media via remote ICE candidates…"));
         }
         NegotiationEvent::Connected => {
-            set_status(&neg_state, &neg_proxy, "WebRTC 媒体链路已连通！");
+            set_status(&neg_state, &neg_proxy, tr("WebRTC 媒体链路已连通！", "WebRTC media connected"));
         }
         _ => {}
     };
@@ -439,9 +472,9 @@ pub(crate) async fn establish_controller_session(
         &state,
         &proxy,
         if route.is_empty() {
-            format!("已连接到 {host_name}，等待视频流…")
+            format!("{host_name} · {}", tr("已连接，等待视频流…", "Connected, waiting for video…"))
         } else {
-            format!("已连接到 {host_name}（{route}），等待视频流…")
+            format!("{host_name} ({route}) · {}", tr("已连接，等待视频流…", "Connected, waiting for video…"))
         },
     );
 
@@ -653,6 +686,14 @@ pub(crate) struct ActiveViewer {
 
 impl ActiveViewer {
     pub(crate) fn start(target: ConnectTarget, proxy: EventLoopProxy<ViewerEvent>) -> Result<Self> {
+        Self::start_with_defaults(target, proxy, ViewerDefaults::default())
+    }
+
+    pub(super) fn start_with_defaults(
+        target: ConnectTarget,
+        proxy: EventLoopProxy<ViewerEvent>,
+        defaults: ViewerDefaults,
+    ) -> Result<Self> {
         let state = Arc::new(Mutex::new(SharedVideoState::default()));
         let cancel = CancellationToken::new();
         let bg_target = target.clone();
@@ -675,6 +716,7 @@ impl ActiveViewer {
                 rt.block_on(async move {
                     let res = run_viewer_session(
                         bg_target,
+                        defaults,
                         bg_cancel.clone(),
                         Arc::clone(&bg_state),
                         bg_proxy.clone(),
@@ -683,7 +725,7 @@ impl ActiveViewer {
                     if let Err(error) = res
                         && !bg_cancel.is_cancelled()
                     {
-                        let msg = format!("连接失败：{error:#}");
+                        let msg = format!("{} · {error:#}", tr("连接失败", "Connection failed"));
                         eprintln!("[viewer] {msg}");
                         lock_state(&bg_state).error = Some(msg);
                         let _ = bg_proxy.send_event(ViewerEvent::Wake);
@@ -704,12 +746,12 @@ impl ActiveViewer {
             controlling: false,
             auto_control_pending: true,
             window_focused: true,
-            relative_mouse: false,
+            relative_mouse: defaults.relative_mouse,
             pressed_buttons: 0,
             pressed_keys: HashMap::new(),
             pointer: None,
-            swap_cmd_ctrl: false,
-            invert_scroll: false,
+            swap_cmd_ctrl: defaults.swap_cmd_ctrl,
+            invert_scroll: defaults.invert_scroll,
             generation: 0,
             topology_sequence: None,
             last_remote_notice_seq: 0,
@@ -733,6 +775,18 @@ impl ActiveViewer {
 
     pub(crate) fn target(&self) -> &ConnectTarget {
         &self.target
+    }
+
+    pub(super) fn connection_result(&self) -> Option<(&'static str, String, String, String)> {
+        let state = lock_state(&self.state);
+        let outcome = if state.generation > 0 {
+            "connected"
+        } else if state.error.is_some() {
+            "failed"
+        } else {
+            return None;
+        };
+        Some((outcome, state.host_name.clone(), state.host_device_id.clone(), state.host_platform.clone()))
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -1537,6 +1591,7 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
 
 /// Launch the native macOS Farwing Viewer window (must run on the macOS main thread).
 pub fn run_viewer_window(target: ConnectTarget) -> Result<()> {
+    crate::i18n::init();
     let title = format!("Farwing — {}", target.display_label());
     let event_loop = EventLoop::<ViewerEvent>::with_user_event()
         .build()
@@ -1604,6 +1659,7 @@ pub(crate) fn should_auto_reconnect(
 
 async fn run_viewer_session(
     target: ConnectTarget,
+    defaults: ViewerDefaults,
     cancel: CancellationToken,
     state: Arc<Mutex<SharedVideoState>>,
     proxy: EventLoopProxy<ViewerEvent>,
@@ -1614,7 +1670,7 @@ async fn run_viewer_session(
         let session = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             session = establish_controller_session(
-                target.clone(), cancel.clone(), state.clone(), proxy.clone(),
+                target.clone(), defaults, cancel.clone(), state.clone(), proxy.clone(),
             ) => session,
         };
         let result = match session {
@@ -1671,14 +1727,14 @@ async fn run_viewer_session(
         let message = result.as_ref().err().map(|error| format!("{error:#}"));
         if !should_auto_reconnect(ever_connected, message.as_deref(), attempt) {
             result?;
-            bail!("远端连接已断开");
+            bail!("{}", tr("远端连接已断开", "Disconnected"));
         }
         let delay = Duration::from_secs(RECONNECT_SECONDS[attempt as usize]);
         attempt += 1;
         set_status(
             &state,
             &proxy,
-            format!("远端会话切换或断开，正在自动重连 ({attempt}/5)…"),
+            format!("{} ({attempt}/5)…", tr("正在自动重连", "Reconnecting")),
         );
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),

@@ -889,7 +889,7 @@ impl AuthenticatedClient {
             .await;
         match result {
             Ok(mut receipt) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if action == crate::account::power::PowerAction::Wake
                     && receipt.current_device_in_same_network == Some(true)
                     && let Some(target) = &receipt.target
@@ -903,7 +903,7 @@ impl AuthenticatedClient {
                             }
                         };
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let _ = &mut receipt;
                 Ok(receipt)
             }

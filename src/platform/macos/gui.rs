@@ -5,12 +5,19 @@
 //! Trusted devices, TCC permissions, `launchd` LaunchAgent, Server & hardware
 //! diagnostics) with seamless transition into the embedded zero-copy Metal
 //! [`ActiveViewer`] remote desktop canvas.
+#[path = "gui_devices.rs"]
+mod gui_devices;
+#[path = "gui_settings.rs"]
+mod gui_settings;
+
+use gui_devices::{ConnectionRecordStore, RecentMetaStore};
 use super::{
     device_profile,
     metal_view::MetalPresenter,
     service::{self, InstallOptions, ServiceStatus},
     tcc::{self, Permissions},
-    viewer::{ActiveViewer, ConnectTarget, ViewerAction, ViewerEvent, install_macos_fonts},
+    tray::{MacTray, TrayAction},
+    viewer::{ActiveViewer, ConnectTarget, ViewerAction, ViewerDefaults, ViewerEvent, install_macos_fonts},
 };
 use crate::account::{
     api::{DeviceInfo, ServerApi},
@@ -49,7 +56,8 @@ enum NavTab {
     Connect,
     Host,
     Service,
-    ServerAndDiag,
+    Diagnostics,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -60,24 +68,28 @@ enum DirectAuthMode {
     Ask,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct GuiPrefs {
-    #[serde(default)]
-    direct_address: String,
-    #[serde(default)]
-    auth_mode: DirectAuthMode,
-    #[serde(default = "default_true")]
-    host_serverless: bool,
-    #[serde(default = "default_port_str")]
-    host_port: String,
-    #[serde(default = "default_true")]
-    service_serverless: bool,
-    #[serde(default = "default_port_str")]
-    service_port: String,
+pub(super) fn tr<'a>(zh: &'a str, en: &'a str) -> &'a str {
+    match crate::i18n::language() {
+        crate::i18n::Language::ZhCn => zh,
+        crate::i18n::Language::En => en,
+    }
 }
 
-fn default_true() -> bool {
-    true
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct GuiPrefs {
+    direct_address: String,
+    auth_mode: DirectAuthMode,
+    host_serverless: bool,
+    host_port: String,
+    service_serverless: bool,
+    service_port: String,
+    minimize_to_tray: bool,
+    default_swap_cmd_ctrl: bool,
+    default_invert_scroll: bool,
+    default_relative_mouse: bool,
+    default_codec: String,
+    default_quality: String,
 }
 
 fn default_port_str() -> String {
@@ -93,6 +105,12 @@ impl Default for GuiPrefs {
             host_port: default_port_str(),
             service_serverless: true,
             service_port: default_port_str(),
+            minimize_to_tray: true,
+            default_swap_cmd_ctrl: true,
+            default_invert_scroll: false,
+            default_relative_mouse: false,
+            default_codec: "auto".into(),
+            default_quality: "auto".into(),
         }
     }
 }
@@ -112,10 +130,8 @@ impl GuiPrefs {
     }
 
     fn save(&self) {
-        if let Some(path) = Self::path()
-            && let Ok(raw) = serde_json::to_string_pretty(self)
-        {
-            let _ = std::fs::write(path, raw);
+        if let Some(path) = Self::path() {
+            let _ = crate::storage::write(&path, self);
         }
     }
 }
@@ -124,10 +140,10 @@ impl GuiPrefs {
 struct HostRuntimeState {
     running: bool,
     starting: bool,
-    mode_label: String,
+    mode_label: (&'static str, &'static str),
     listening_port: Option<u16>,
     codecs_label: String,
-    presence_label: String,
+    presence_label: (&'static str, &'static str),
     last_error: Option<String>,
 }
 
@@ -142,6 +158,8 @@ struct AsyncSharedState {
     server_shared: Vec<DeviceInfo>,
     server_devices_error: Option<String>,
     server_busy: bool,
+    power_busy: bool,
+    host_handle: Option<crate::features::host::Handle>,
     server_probe_output: Option<String>,
     server_probe_sha256: Option<String>,
     diag_running: bool,
@@ -158,14 +176,16 @@ fn set_toast(shared: &Mutex<AsyncSharedState>, proxy: &EventLoopProxy<ViewerEven
     let _ = proxy.send_event(ViewerEvent::Wake);
 }
 
-/// Check whether a saved Farwing Server login session exists without starting a
+/// Read the current server's saved account without starting a
 /// Tokio-backed [`AuthenticatedClient`] (safe to call on the AppKit main thread).
-fn has_saved_session() -> bool {
+fn saved_account(server: Option<&ServerConfig>) -> Option<String> {
+    let key = server?.key();
     KeyringSessionStore::new()
         .ok()
         .and_then(|store| store.load().ok())
         .flatten()
-        .is_some()
+        .filter(|session| session.server() == key)
+        .map(|session| session.user_id().to_string())
 }
 
 struct MacGuiApp {
@@ -174,6 +194,9 @@ struct MacGuiApp {
     shared: Arc<Mutex<AsyncSharedState>>,
     host_cancel: Option<CancellationToken>,
     viewer: Option<ActiveViewer>,
+    tray: Option<MacTray>,
+    tray_keys: Vec<String>,
+    force_quit: bool,
     window: Option<Arc<Window>>,
     presenter: Option<MetalPresenter>,
     egui_ctx: egui::Context,
@@ -190,6 +213,15 @@ struct MacGuiApp {
     tcc_perms: Permissions,
     trusted_devices: Vec<TrustedDevice>,
     known_hosts: Vec<KnownHost>,
+    recents: RecentMetaStore,
+    records: ConnectionRecordStore,
+    details: Option<String>,
+    confirm_power: Option<(DeviceInfo, crate::account::power::PowerAction)>,
+    record_search: String,
+    export: Option<crate::diagnostics::bundle::Task>,
+    export_result: Option<Result<PathBuf, String>>,
+    language: crate::i18n::Choice,
+    idle_host: Option<crate::features::host::Handle>,
     service_status: Option<ServiceStatus>,
     server_config: Option<ServerConfig>,
     logged_in: bool,
@@ -229,9 +261,11 @@ impl MacGuiApp {
         let tcc_perms = tcc::preflight();
         let trusted_devices = direct::store::trusted();
         let known_hosts = direct::store::known_hosts();
+        let mut recents = RecentMetaStore::load();
+        recents.merge_known(&known_hosts);
         let service_status = service::status().ok();
         let server_config = ServerConfig::load().ok().flatten();
-        let logged_in = has_saved_session();
+        let logged_in = saved_account(server_config.as_ref()).is_some();
         let server_addr_input = server_config
             .as_ref()
             .map(|c| c.origin().to_owned())
@@ -247,6 +281,9 @@ impl MacGuiApp {
             shared: Arc::new(Mutex::new(AsyncSharedState::default())),
             host_cancel: None,
             viewer: None,
+            tray: None,
+            tray_keys: Vec::new(),
+            force_quit: false,
             window: None,
             presenter: None,
             egui_ctx,
@@ -261,6 +298,15 @@ impl MacGuiApp {
             tcc_perms,
             trusted_devices,
             known_hosts,
+            recents,
+            records: ConnectionRecordStore::load(),
+            details: None,
+            confirm_power: None,
+            record_search: String::new(),
+            export: None,
+            export_result: None,
+            language: crate::i18n::choice(),
+            idle_host: None,
             service_status,
             server_config,
             logged_in,
@@ -292,18 +338,21 @@ impl MacGuiApp {
             .collect();
         self.trusted_devices = direct::store::trusted();
         self.known_hosts = direct::store::known_hosts();
+        self.recents.merge_known(&self.known_hosts);
+        self.sync_tray();
         self.service_status = service::status().ok();
         self.server_config = ServerConfig::load().ok().flatten();
-        self.logged_in = has_saved_session();
+        self.logged_in = saved_account(self.server_config.as_ref()).is_some();
         self.unlock_loaded_key.clear();
     }
 
     fn start_viewer(&mut self, target: ConnectTarget) {
-        if let Some(prev) = self.viewer.take() {
-            prev.stop_async();
+        if self.viewer.is_some() {
+            self.stop_viewer_and_return();
         }
+        self.record_launch(&target);
         let label = target.display_label();
-        match ActiveViewer::start(target, self.proxy.clone()) {
+        match ActiveViewer::start_with_defaults(target, self.proxy.clone(), self.prefs.viewer_defaults()) {
             Ok(viewer) => {
                 if let Some(win) = &self.window {
                     win.set_title(&format!("Farwing — {label}"));
@@ -312,12 +361,14 @@ impl MacGuiApp {
                 self.viewer = Some(viewer);
             }
             Err(error) => {
-                set_toast(&self.shared, &self.proxy, format!("启动连接失败：{error:#}"), true);
+                self.update_record(true);
+                set_toast(&self.shared, &self.proxy, format!("{} {error:#}", tr("启动连接失败", "Connection failed")), true);
             }
         }
     }
 
     fn stop_viewer_and_return(&mut self) {
+        self.update_record(true);
         if let Some(viewer) = self.viewer.take() {
             viewer.stop_async();
         }
@@ -336,11 +387,11 @@ impl MacGuiApp {
     fn trigger_direct_connect(&mut self) {
         let addr = self.prefs.direct_address.trim().to_owned();
         if addr.is_empty() {
-            set_toast(&self.shared, &self.proxy, "请先填写目标 IP 或 主机名:端口", true);
+            set_toast(&self.shared, &self.proxy, tr("请先填写目标 IP 或 主机名:端口", "Enter an IP address or hostname and port"), true);
             return;
         }
         if let Err(err) = direct::Target::parse(&addr) {
-            set_toast(&self.shared, &self.proxy, format!("目标地址格式不正确：{err:#}"), true);
+            set_toast(&self.shared, &self.proxy, format!("{} {err:#}", tr("目标地址格式不正确", "Invalid address")), true);
             return;
         }
         let (code, ask) = match self.prefs.auth_mode {
@@ -348,7 +399,7 @@ impl MacGuiApp {
             DirectAuthMode::Code => {
                 let c = self.access_code.trim().to_owned();
                 if c.is_empty() {
-                    set_toast(&self.shared, &self.proxy, "请填写访问码，或切换为「信任密钥 / 本机确认」", true);
+                    set_toast(&self.shared, &self.proxy, tr("请填写访问码，或切换为「信任密钥 / 本机确认」", "Enter an access code or select a different authentication method"), true);
                     return;
                 }
                 (Some(c), false)
@@ -380,13 +431,14 @@ impl MacGuiApp {
             s.lan_scanning = false;
             match res {
                 Ok(hosts) => s.lan_hosts = hosts,
-                Err(error) => s.lan_error = Some(format!("局域网发现失败：{error:#}")),
+                Err(error) => s.lan_error = Some(format!("{} {error:#}", tr("局域网发现失败", "LAN discovery failed"))),
             }
             let _ = proxy.send_event(ViewerEvent::Wake);
         });
     }
 
     fn refresh_server_devices(&mut self) {
+        self.confirm_power = None;
         {
             let mut s = lock_shared(&self.shared);
             if s.server_devices_loading {
@@ -427,11 +479,12 @@ impl MacGuiApp {
         let port = match self.prefs.host_port.trim().parse::<u16>() {
             Ok(p) if p >= 1024 => p,
             _ => {
-                set_toast(&self.shared, &self.proxy, "直连端口需为 1024–65535 的整数", true);
+                set_toast(&self.shared, &self.proxy, tr("直连端口需为 1024–65535 的整数", "Enter a port from 1024 to 65535"), true);
                 return;
             }
         };
         self.prefs.save();
+        self.idle_host = None;
         let serverless = self.prefs.host_serverless;
         let cancel = CancellationToken::new();
         self.host_cancel = Some(cancel.clone());
@@ -440,17 +493,14 @@ impl MacGuiApp {
             s.host = HostRuntimeState {
                 running: false,
                 starting: true,
-                mode_label: if serverless {
-                    "无服务器直连模式".to_owned()
-                } else {
-                    "服务器 + 直连双通道模式".to_owned()
-                },
+                mode_label: Default::default(),
                 listening_port: None,
-                codecs_label: "正在预检 VideoToolbox 硬件编码…".to_owned(),
-                presence_label: "启动中…".to_owned(),
+                codecs_label: tr("正在预检 VideoToolbox 硬件编码…", "Checking VideoToolbox hardware encoding…").to_owned(),
+                presence_label: ("启动中…", "Starting…"),
                 last_error: None,
             };
         }
+        self.sync_tray();
         let shared = Arc::clone(&self.shared);
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
@@ -468,6 +518,7 @@ impl MacGuiApp {
                         Err(_) => HostClient::local()?,
                     }
                 };
+                lock_shared(&shared).host_handle = Some(client.host.clone());
                 client.host.set_allowed(true);
                 client.host.persist_settings().await;
 
@@ -484,7 +535,7 @@ impl MacGuiApp {
                     }
                     Err(error) => {
                         lock_shared(&shared).host.codecs_label =
-                            format!("预检警告（连接时重试）：{error:#}");
+                            format!("{} {error:#}", tr("预检警告（连接时重试）", "Preflight failed, retrying at connection"));
                     }
                 }
                 if cancel.is_cancelled() {
@@ -492,9 +543,9 @@ impl MacGuiApp {
                 }
 
                 let mode_label = if client.offline() {
-                    "无服务器直连模式".to_owned()
+                    ("无服务器直连模式", "Direct only")
                 } else {
-                    "服务器 + 直连双通道模式".to_owned()
+                    ("服务器 + 直连双通道模式", "Server and direct")
                 };
                 let presence = ActivePresence::start(client.clone());
 
@@ -513,9 +564,9 @@ impl MacGuiApp {
                     s.host.mode_label = mode_label;
                     s.host.listening_port = bound_port;
                     s.host.presence_label = if client.offline() {
-                        "直连监听中，等待主控端接入".to_owned()
+                        ("直连监听中，等待主控端接入", "Listening for direct connections")
                     } else {
-                        "正在连接服务器…".to_owned()
+                        ("正在连接服务器…", "Connecting to server…")
                     };
                 }
                 let _ = proxy.send_event(ViewerEvent::Wake);
@@ -530,15 +581,15 @@ impl MacGuiApp {
                                 let mut s = lock_shared(&shared);
                                 match ev {
                                     PresenceEvent::State(PresenceState::Online) => {
-                                        s.host.presence_label = "已在线（服务器 + 直连）".to_owned();
+                                        s.host.presence_label = ("已在线（服务器 + 直连）", "Online (server and direct)");
                                         changed = true;
                                     }
                                     PresenceEvent::State(PresenceState::Reconnecting) => {
-                                        s.host.presence_label = "正在重连服务器（直连仍可用）…".to_owned();
+                                        s.host.presence_label = ("正在重连服务器（直连仍可用）…", "Reconnecting to server (direct available)…");
                                         changed = true;
                                     }
                                     PresenceEvent::State(PresenceState::Offline) => {
-                                        s.host.presence_label = "纯直连监听中".to_owned();
+                                        s.host.presence_label = ("纯直连监听中", "Direct listener active");
                                         changed = true;
                                     }
                                     PresenceEvent::Warning(w) => {
@@ -546,7 +597,7 @@ impl MacGuiApp {
                                         changed = true;
                                     }
                                     PresenceEvent::AccountEnded => {
-                                        s.host.presence_label = "账号会话已结束".to_owned();
+                                        s.host.presence_label = ("账号会话已结束", "Account session ended");
                                         cancel.cancel();
                                         changed = true;
                                     }
@@ -570,25 +621,49 @@ impl MacGuiApp {
             s.host.running = false;
             s.host.starting = false;
             s.host.listening_port = None;
+            s.host_handle = None;
             if let Err(error) = result {
-                s.host.last_error = Some(format!("被控端启动失败：{error:#}"));
-                s.host.presence_label = "已停止".to_owned();
-            } else {
-                s.host.presence_label = "已停止".to_owned();
+                s.host.last_error = Some(format!("{} {error:#}", tr("被控端启动失败", "Host failed to start")));
             }
             let _ = proxy.send_event(ViewerEvent::Wake);
         });
     }
 
     fn stop_local_host(&mut self) {
-        if let Some(cancel) = self.host_cancel.take() {
+        if let Some(cancel) = &self.host_cancel {
             cancel.cancel();
         }
-        let mut s = lock_shared(&self.shared);
-        s.host.running = false;
-        s.host.starting = false;
-        s.host.presence_label = "正在停止…".to_owned();
-        let _ = self.proxy.send_event(ViewerEvent::Wake);
+    }
+
+    fn sync_tray(&mut self) {
+        if let Some(tray) = &self.tray {
+            let (keys, labels): (Vec<_>, Vec<_>) = self.recents.tray_items().into_iter().unzip();
+            self.tray_keys = keys;
+            tray.update(self.host_cancel.is_some(), &labels);
+        }
+    }
+
+    fn show_window(&self) {
+        if let Some(win) = &self.window {
+            win.set_visible(true);
+            win.set_minimized(false);
+            win.focus_window();
+            win.request_redraw();
+        }
+    }
+
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.force_quit = true;
+        if self.viewer.is_some() {
+            self.update_record(true);
+            if let Some(viewer) = self.viewer.take() {
+                viewer.stop_async();
+            }
+        }
+        self.stop_local_host();
+        self.tray = None;
+        self.prefs.save();
+        event_loop.exit();
     }
 
     fn run_hardware_diag(&mut self) {
@@ -598,7 +673,7 @@ impl MacGuiApp {
                 return;
             }
             s.diag_running = true;
-            s.diag_output = Some("正在检测硬件与 VideoToolbox H.264/HEVC 编解码…".to_owned());
+            s.diag_output = Some(tr("正在检测硬件与 VideoToolbox H.264/HEVC 编解码…", "Testing hardware and VideoToolbox H.264/HEVC…").to_owned());
         }
         let shared = Arc::clone(&self.shared);
         let proxy = self.proxy.clone();
@@ -635,17 +710,18 @@ impl MacGuiApp {
                             .color(egui::Color32::WHITE),
                     );
                     ui.label(
-                        egui::RichText::new(format!("v{} · macOS 原生版", env!("CARGO_PKG_VERSION")))
+                        egui::RichText::new(format!("v{} · {}", env!("CARGO_PKG_VERSION"), tr("macOS 原生版", "macOS")))
                             .size(11.5)
                             .color(egui::Color32::from_rgb(138, 150, 168)),
                     );
                     ui.add_space(18.0);
 
                     for (tab, label) in [
-                        (NavTab::Connect, "远程连接"),
-                        (NavTab::Host, "本机被控"),
-                        (NavTab::Service, "后台服务"),
-                        (NavTab::ServerAndDiag, "服务器与诊断"),
+                        (NavTab::Connect, tr("连接与设备", "Connect")),
+                        (NavTab::Host, tr("本机被控", "Host")),
+                        (NavTab::Service, tr("后台服务", "Service")),
+                        (NavTab::Diagnostics, tr("记录与诊断", "Records & Diag")),
+                        (NavTab::Settings, tr("设置", "Settings")),
                     ] {
                         let selected = self.tab == tab;
                         let btn = egui::Button::new(
@@ -666,6 +742,8 @@ impl MacGuiApp {
                         .min_size(egui::vec2(160.0, 34.0));
                         if ui.add(btn).clicked() {
                             self.tab = tab;
+                            self.confirm_power = None;
+                            self.idle_host = None;
                             self.refresh_local_snapshots();
                         }
                         ui.add_space(6.0);
@@ -676,9 +754,9 @@ impl MacGuiApp {
                         let tcc_ok = self.tcc_perms.screen_recording && self.tcc_perms.accessibility;
                         ui.label(
                             egui::RichText::new(if tcc_ok {
-                                "● 录屏/辅助权限已就绪"
+                                tr("● 录屏/辅助权限已就绪", "● Permissions ready")
                             } else {
-                                "○ 被控权限未完整授予"
+                                tr("○ 被控权限未完整授予", "○ Permissions needed")
                             })
                             .size(11.5)
                             .color(if tcc_ok {
@@ -690,15 +768,15 @@ impl MacGuiApp {
                         ui.add_space(4.0);
                         let host_badge = if host_state.running {
                             format!(
-                                "● 本机被控运行中 (:{} )",
+                                "● {} (:{})", tr("本机被控运行中", "Host active"),
                                 host_state
                                     .listening_port
                                     .unwrap_or(farwing_protocol::direct::DEFAULT_PORT)
                             )
                         } else if host_state.starting {
-                            "◐ 被控启动中…".to_owned()
+                            tr("◐ 被控启动中…", "◐ Starting host…").to_owned()
                         } else {
-                            "○ 本机被控未开启".to_owned()
+                            tr("○ 本机被控未开启", "○ Host stopped").to_owned()
                         };
                         ui.label(
                             egui::RichText::new(host_badge)
@@ -746,11 +824,12 @@ impl MacGuiApp {
                     ui.add_space(12.0);
                 }
 
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                egui::ScrollArea::vertical().id_salt(self.tab as u8).show(ui, |ui| match self.tab {
                     NavTab::Connect => self.draw_connect_tab(ui),
                     NavTab::Host => self.draw_host_tab(ui, &host_state),
                     NavTab::Service => self.draw_service_tab(ui),
-                    NavTab::ServerAndDiag => self.draw_server_diag_tab(ui),
+                    NavTab::Diagnostics => self.draw_diagnostics(ui),
+                    NavTab::Settings => self.draw_settings(ui),
                 });
             });
     }
@@ -775,9 +854,9 @@ impl MacGuiApp {
 
     fn draw_connect_tab(&mut self, ui: &mut egui::Ui) {
         self.sync_unlock_form_for_current_address();
-        ui.heading(egui::RichText::new("远程连接").size(20.0).color(egui::Color32::WHITE));
+        ui.heading(egui::RichText::new(tr("远程连接", "Connect")).size(20.0).color(egui::Color32::WHITE));
         ui.label(
-            egui::RichText::new("通过公网 IP、Tailscale IP、局域网地址或 Farwing Server 连接 Windows / macOS 设备")
+            egui::RichText::new(tr("通过公网 IP、Tailscale IP、局域网地址或 Farwing Server 连接 Windows / macOS 设备", "Connect to Windows or macOS via public IP, Tailscale, LAN or Farwing Server."))
                 .color(egui::Color32::from_rgb(155, 166, 182)),
         );
         ui.add_space(14.0);
@@ -785,14 +864,14 @@ impl MacGuiApp {
         // Card 1: Direct connect
         let mut trigger_connect = false;
         card_frame().show(ui, |ui| {
-            ui.strong(egui::RichText::new("直连目标地址（无需服务器）").size(15.0).color(egui::Color32::WHITE));
+            ui.strong(egui::RichText::new(tr("直连目标地址（无需服务器）", "Direct connection")).size(15.0).color(egui::Color32::WHITE));
             ui.add_space(10.0);
 
             ui.horizontal(|ui| {
-                ui.label("目标地址：");
+                ui.label(tr("目标地址：", "Address"));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.prefs.direct_address)
-                        .hint_text("例如 154.40.43.66:28890 或 192.168.1.20")
+                        .hint_text(tr("例如 154.40.43.66:28890 或 192.168.1.20", "e.g. 154.40.43.66:28890 or 192.168.1.20"))
                         .desired_width(340.0),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -802,19 +881,19 @@ impl MacGuiApp {
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                ui.label("认证方式：");
-                ui.radio_value(&mut self.prefs.auth_mode, DirectAuthMode::Code, "访客访问码");
-                ui.radio_value(&mut self.prefs.auth_mode, DirectAuthMode::Key, "已信任设备（免密）");
-                ui.radio_value(&mut self.prefs.auth_mode, DirectAuthMode::Ask, "请对方本机确认");
+                ui.label(tr("认证方式：", "Authentication"));
+                ui.radio_value(&mut self.prefs.auth_mode, DirectAuthMode::Code, tr("访客访问码", "Access code"));
+                ui.radio_value(&mut self.prefs.auth_mode, DirectAuthMode::Key, tr("已信任设备（免密）", "Trusted key"));
+                ui.radio_value(&mut self.prefs.auth_mode, DirectAuthMode::Ask, tr("请对方本机确认", "Ask for approval"));
             });
 
             if self.prefs.auth_mode == DirectAuthMode::Code {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label("访问码：　");
+                    ui.label(tr("访问码：　", "Access code"));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.access_code)
-                            .hint_text("输入被控端显示的访问码")
+                            .hint_text(tr("输入被控端显示的访问码", "Code shown on the host"))
                             .desired_width(220.0),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -825,12 +904,12 @@ impl MacGuiApp {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label("锁屏解锁：");
+                ui.label(tr("锁屏解锁：", "Windows unlock"));
                 if self.unlock_has_saved {
                     let badge = if self.unlock_auto_enabled {
-                        "已保存 Windows 密码（锁屏自动解锁：开）"
+                        tr("已保存 Windows 密码（锁屏自动解锁：开）", "Password saved (auto-unlock on)")
                     } else {
-                        "已保存 Windows 密码（仅手动一键解锁）"
+                        tr("已保存 Windows 密码（仅手动一键解锁）", "Password saved (manual unlock)")
                     };
                     ui.label(
                         egui::RichText::new(badge)
@@ -839,52 +918,52 @@ impl MacGuiApp {
                     );
                 } else {
                     ui.label(
-                        egui::RichText::new("未设置默认密码")
+                        egui::RichText::new(tr("未设置默认密码", "No saved password"))
                             .size(12.5)
                             .color(egui::Color32::from_rgb(142, 152, 168)),
                     );
                 }
                 if ui
                     .button(if self.unlock_edit_open {
-                        "收起"
+                        tr("收起", "Close")
                     } else if self.unlock_has_saved {
-                        "修改密码"
+                        tr("修改密码", "Change password")
                     } else {
-                        "设置自动解锁密码"
+                        tr("设置自动解锁密码", "Set auto-unlock password")
                     })
                     .clicked()
                 {
                     self.unlock_edit_open = !self.unlock_edit_open;
                 }
-                if self.unlock_has_saved && ui.button("清除").clicked() {
+                if self.unlock_has_saved && ui.button(tr("清除", "Clear")).clicked() {
                     if let Some(key) = super::unlock::direct_target_key(&self.prefs.direct_address) {
                         let _ = super::unlock::delete(&key);
                     }
                     self.unlock_has_saved = false;
                     self.unlock_password_input.clear();
                     self.unlock_edit_open = false;
-                    set_toast(&self.shared, &self.proxy, "已清除该主机的 Windows 解锁密码", false);
+                    set_toast(&self.shared, &self.proxy, tr("已清除该主机的 Windows 解锁密码", "Saved Windows password removed"), false);
                 }
             });
 
             if self.unlock_edit_open {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("登录密码：");
+                    ui.label(tr("登录密码：", "Password"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.unlock_password_input)
                             .password(true)
                             .hint_text(if self.unlock_has_saved {
-                                "留空沿用旧密码，输入则更新"
+                                tr("留空沿用旧密码，输入则更新", "Leave blank to keep saved password")
                             } else {
-                                "输入 Windows 登录密码（仅存本机 0600 保险库）"
+                                tr("输入 Windows 登录密码（仅存本机 0600 保险库）", "Windows password (local vault only)")
                             })
                             .desired_width(240.0),
                     );
-                    ui.checkbox(&mut self.unlock_auto_enabled, "连接时检测到锁屏自动解锁");
-                    if ui.button("保存").clicked() {
+                    ui.checkbox(&mut self.unlock_auto_enabled, tr("连接时检测到锁屏自动解锁", "Auto-unlock on connection"));
+                    if ui.button(tr("保存", "Save")).clicked() {
                         let Some(key) = super::unlock::direct_target_key(&self.prefs.direct_address) else {
-                            set_toast(&self.shared, &self.proxy, "请先填写目标地址", true);
+                            set_toast(&self.shared, &self.proxy, tr("请先填写目标地址", "Enter the target address"), true);
                             return;
                         };
                         let effective = if !self.unlock_password_input.is_empty() {
@@ -906,17 +985,17 @@ impl MacGuiApp {
                                         set_toast(
                                             &self.shared,
                                             &self.proxy,
-                                            "已保存 Windows 自动解锁密码（本机 0600 保险库）",
+                                            tr("已保存 Windows 自动解锁密码（本机 0600 保险库）", "Windows password saved in the local vault"),
                                             false,
                                         );
                                     }
                                     Err(error) => {
-                                        set_toast(&self.shared, &self.proxy, format!("保存失败：{error:#}"), true);
+                                        set_toast(&self.shared, &self.proxy, format!("{} {error:#}", tr("保存失败", "Save failed")), true);
                                     }
                                 }
                             }
                             None => {
-                                set_toast(&self.shared, &self.proxy, "请先输入 Windows 登录密码", true);
+                                set_toast(&self.shared, &self.proxy, tr("请先输入 Windows 登录密码", "Enter the Windows password"), true);
                             }
                         }
                     }
@@ -926,7 +1005,7 @@ impl MacGuiApp {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let connect_btn = egui::Button::new(
-                    egui::RichText::new("立即连接").size(14.5).strong().color(egui::Color32::WHITE),
+                    egui::RichText::new(tr("立即连接", "Connect")).size(14.5).strong().color(egui::Color32::WHITE),
                 )
                 .fill(egui::Color32::from_rgb(41, 102, 214))
                 .corner_radius(6.0)
@@ -936,7 +1015,7 @@ impl MacGuiApp {
                 }
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new("公网直连需放行 TCP/UDP 28890；连入后自动开启键鼠控制，支持 Windows 锁屏自动/一键解锁")
+                    egui::RichText::new(tr("公网直连需放行 TCP/UDP 28890；连入后自动开启键鼠控制，支持 Windows 锁屏自动/一键解锁", "Allow TCP/UDP 28890 for public direct access. Keyboard and mouse control start automatically."))
                         .size(12.0)
                         .color(egui::Color32::from_rgb(142, 152, 168)),
                 );
@@ -958,10 +1037,10 @@ impl MacGuiApp {
         let mut connect_lan: Option<(String, bool)> = None;
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(egui::RichText::new("局域网附近设备").size(15.0).color(egui::Color32::WHITE));
+                ui.strong(egui::RichText::new(tr("局域网附近设备", "Nearby LAN devices")).size(15.0).color(egui::Color32::WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!lan_scanning, egui::Button::new(if lan_scanning { "扫描中…" } else { "扫描局域网" }))
+                        .add_enabled(!lan_scanning, egui::Button::new(if lan_scanning { tr("扫描中…", "Scanning…") } else { tr("扫描局域网", "Scan LAN") }))
                         .clicked()
                     {
                         self.scan_lan();
@@ -973,7 +1052,7 @@ impl MacGuiApp {
                 ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(255, 130, 130)));
             } else if lan_hosts.is_empty() {
                 ui.label(
-                    egui::RichText::new("点击「扫描局域网」自动发现同一局域网内开启的 Farwing 被控端。")
+                    egui::RichText::new(tr("点击「扫描局域网」自动发现同一局域网内开启的 Farwing 被控端。", "Scan the LAN to find nearby Farwing hosts."))
                         .color(egui::Color32::from_rgb(142, 152, 168)),
                 );
             } else {
@@ -991,11 +1070,11 @@ impl MacGuiApp {
                             .color(egui::Color32::from_rgb(155, 166, 182)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("填入地址").clicked() {
+                            if ui.button(tr("填入地址", "Use address")).clicked() {
                                 self.prefs.direct_address = addr.clone();
                                 self.prefs.save();
                             }
-                            if ui.button("直连").clicked() {
+                            if ui.button(tr("直连", "Direct")).clicked() {
                                 connect_lan = Some((addr.clone(), host.announce.methods.iter().any(|m| m == "key")));
                             }
                         });
@@ -1022,65 +1101,7 @@ impl MacGuiApp {
 
         ui.add_space(14.0);
 
-        // Card 3: Known / Recent direct hosts
-        let mut connect_known: Option<(String, bool)> = None;
-        let mut forget_id: Option<String> = None;
-        card_frame().show(ui, |ui| {
-            ui.strong(egui::RichText::new("最近连接过的设备").size(15.0).color(egui::Color32::WHITE));
-            ui.add_space(8.0);
-            if self.known_hosts.is_empty() {
-                ui.label(
-                    egui::RichText::new("暂无连接记录，成功连接一次后会自动保存在这里。")
-                        .color(egui::Color32::from_rgb(142, 152, 168)),
-                );
-            } else {
-                for host in &self.known_hosts {
-                    ui.horizontal(|ui| {
-                        ui.strong(&host.name);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {}",
-                                if host.address.is_empty() { &host.device_id } else { &host.address },
-                                if host.trusted { "对方信任本机" } else { "访客" }
-                            ))
-                            .color(egui::Color32::from_rgb(155, 166, 182)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("删除").clicked() {
-                                forget_id = Some(host.device_id.clone());
-                            }
-                            if !host.address.is_empty() && ui.button("连接").clicked() {
-                                connect_known = Some((host.address.clone(), host.trusted));
-                            }
-                        });
-                    });
-                    ui.separator();
-                }
-            }
-        });
-        if let Some(id) = forget_id {
-            let _ = direct::store::forget_host(&id);
-            self.known_hosts = direct::store::known_hosts();
-        }
-        if let Some((addr, trusted)) = connect_known {
-            self.prefs.direct_address = addr.clone();
-            self.prefs.auth_mode = if trusted {
-                DirectAuthMode::Key
-            } else {
-                DirectAuthMode::Code
-            };
-            self.prefs.save();
-            if trusted {
-                self.start_viewer(ConnectTarget::Direct {
-                    address: addr,
-                    code: None,
-                    ask: false,
-                });
-                return;
-            } else {
-                set_toast(&self.shared, &self.proxy, "已填入历史地址，请输入当前访问码后点击「立即连接」", false);
-            }
-        }
+        self.draw_recent(ui);
 
         // Card 4: Server devices (if logged in)
         if self.logged_in {
@@ -1094,12 +1115,11 @@ impl MacGuiApp {
                     s.server_devices_error.clone(),
                 )
             };
-            let mut connect_server_id: Option<String> = None;
             card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(egui::RichText::new("服务器账号设备").size(15.0).color(egui::Color32::WHITE));
+                    ui.strong(egui::RichText::new(tr("服务器账号设备", "Server devices")).size(15.0).color(egui::Color32::WHITE));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!loading, egui::Button::new("刷新列表")).clicked() {
+                        if ui.add_enabled(!loading, egui::Button::new(tr("刷新列表", "Refresh"))).clicked() {
                             self.refresh_server_devices();
                         }
                     });
@@ -1109,49 +1129,34 @@ impl MacGuiApp {
                     ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(255, 130, 130)));
                 } else if devices.is_empty() && shared_devs.is_empty() {
                     ui.label(
-                        egui::RichText::new(if loading { "正在获取账号设备…" } else { "当前账号下暂无其他设备" })
+                        egui::RichText::new(if loading { tr("正在获取账号设备…", "Loading devices…") } else { tr("当前账号下暂无其他设备", "No other devices on this account") })
                             .color(egui::Color32::from_rgb(142, 152, 168)),
                     );
                 } else {
-                    for dev in devices.iter().chain(shared_devs.iter()) {
-                        ui.horizontal(|ui| {
-                            ui.strong(&dev.alias);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "[{}] · {} · {}",
-                                    dev.device_id,
-                                    dev.status_label(),
-                                    dev.platform_label()
-                                ))
-                                .color(egui::Color32::from_rgb(155, 166, 182)),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("经服务器连接").clicked() {
-                                    connect_server_id = Some(dev.device_id.clone());
-                                }
-                            });
-                        });
+                    for dev in &devices {
+                        self.draw_server_device(ui, dev, true);
+                        ui.separator();
+                    }
+                    for dev in &shared_devs {
+                        self.draw_server_device(ui, dev, false);
                         ui.separator();
                     }
                 }
             });
-            if let Some(device_query) = connect_server_id {
-                self.start_viewer(ConnectTarget::Server { device_query });
-            }
         }
     }
 
     fn draw_host_tab(&mut self, ui: &mut egui::Ui, host_state: &HostRuntimeState) {
-        ui.heading(egui::RichText::new("本机被控（macOS Host）").size(20.0).color(egui::Color32::WHITE));
+        ui.heading(egui::RichText::new(tr("本机被控（macOS Host）", "Host on this Mac")).size(20.0).color(egui::Color32::WHITE));
         ui.label(
-            egui::RichText::new("允许 Windows 或其他 macOS 客户端连接并控制这台 Mac（ScreenCaptureKit + VideoToolbox 硬件编码）")
+            egui::RichText::new(tr("允许 Windows 或其他 macOS 客户端连接并控制这台 Mac（ScreenCaptureKit + VideoToolbox 硬件编码）", "Allow Windows or macOS clients to control this Mac using ScreenCaptureKit and VideoToolbox."))
                 .color(egui::Color32::from_rgb(155, 166, 182)),
         );
         ui.add_space(14.0);
 
         // Card 1: Local identity
         card_frame().show(ui, |ui| {
-            ui.strong(egui::RichText::new("本机设备身份").size(15.0).color(egui::Color32::WHITE));
+            ui.strong(egui::RichText::new(tr("本机设备身份", "Local device")).size(15.0).color(egui::Color32::WHITE));
             ui.add_space(8.0);
             if let Some(dev) = &self.local_device {
                 let pubkey = dev.identity.public_key();
@@ -1160,18 +1165,18 @@ impl MacGuiApp {
                     dev.identity.device_id, pubkey, dev.name
                 );
                 egui::Grid::new("mac_local_id_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label("设备名称：");
+                    ui.label(tr("设备名称：", "Name"));
                     ui.strong(&dev.name);
                     ui.end_row();
-                    ui.label("设备 ID：");
+                    ui.label(tr("设备 ID：", "Device ID"));
                     ui.monospace(&dev.identity.device_id);
                     ui.end_row();
-                    ui.label("设备公钥：");
+                    ui.label(tr("设备公钥：", "Public key"));
                     ui.monospace(&pubkey);
                     ui.end_row();
-                    ui.label("局域网 IP：");
+                    ui.label(tr("局域网 IP：", "LAN IP"));
                     ui.monospace(if self.local_ips.is_empty() {
-                        "未检测到".to_owned()
+                        tr("未检测到", "Unavailable").to_owned()
                     } else {
                         self.local_ips.join(", ")
                     });
@@ -1179,18 +1184,18 @@ impl MacGuiApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("复制信任命令（发给对方免密直连本机）").clicked() {
+                    if ui.button(tr("复制信任命令（发给对方免密直连本机）", "Copy trust command")).clicked() {
                         ui.ctx().copy_text(trust_cmd);
-                        set_toast(&self.shared, &self.proxy, "已复制信任命令到剪贴板", false);
+                        set_toast(&self.shared, &self.proxy, tr("已复制信任命令到剪贴板", "Trust command copied"), false);
                     }
-                    if ui.button("复制设备 ID").clicked() {
+                    if ui.button(tr("复制设备 ID", "Copy device ID")).clicked() {
                         ui.ctx().copy_text(dev.identity.device_id.clone());
-                        set_toast(&self.shared, &self.proxy, "已复制本机设备 ID", false);
+                        set_toast(&self.shared, &self.proxy, tr("已复制本机设备 ID", "Device ID copied"), false);
                     }
                 });
             } else {
                 ui.label(
-                    egui::RichText::new("未能从 macOS 钥匙串读取设备密钥，请检查钥匙串访问权限。")
+                    egui::RichText::new(tr("未能从 macOS 钥匙串读取设备密钥，请检查钥匙串访问权限。", "Check access to the device key in macOS Keychain."))
                         .color(egui::Color32::from_rgb(255, 130, 130)),
                 );
             }
@@ -1201,9 +1206,9 @@ impl MacGuiApp {
         // Card 2: TCC Permissions
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(egui::RichText::new("macOS 系统权限（TCC）").size(15.0).color(egui::Color32::WHITE));
+                ui.strong(egui::RichText::new(tr("macOS 系统权限（TCC）", "macOS permissions (TCC)")).size(15.0).color(egui::Color32::WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("重新检测").clicked() {
+                    if ui.button(tr("重新检测", "Refresh")).clicked() {
                         self.tcc_perms = tcc::preflight();
                     }
                 });
@@ -1212,7 +1217,7 @@ impl MacGuiApp {
             ui.horizontal(|ui| {
                 let sr = self.tcc_perms.screen_recording;
                 ui.label(
-                    egui::RichText::new(if sr { "● 录屏与系统录音：已授权" } else { "● 录屏与系统录音：未授权" })
+                    egui::RichText::new(if sr { tr("● 录屏与系统录音：已授权", "● Screen and audio allowed") } else { tr("● 录屏与系统录音：未授权", "● Screen and audio blocked") })
                         .color(if sr {
                             egui::Color32::from_rgb(112, 214, 154)
                         } else {
@@ -1221,11 +1226,11 @@ impl MacGuiApp {
                 );
                 ui.add_space(12.0);
                 if !sr {
-                    if ui.button("请求录屏权限").clicked() {
+                    if ui.button(tr("请求录屏权限", "Request screen access")).clicked() {
                         let _ = tcc::request_screen_recording();
                         self.tcc_perms = tcc::preflight();
                     }
-                    if ui.button("打开系统设置").clicked() {
+                    if ui.button(tr("打开系统设置", "System Settings")).clicked() {
                         open_macos_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
                     }
                 }
@@ -1234,7 +1239,7 @@ impl MacGuiApp {
             ui.horizontal(|ui| {
                 let ax = self.tcc_perms.accessibility;
                 ui.label(
-                    egui::RichText::new(if ax { "● 辅助功能（键鼠控制）：已授权" } else { "● 辅助功能（键鼠控制）：未授权" })
+                    egui::RichText::new(if ax { tr("● 辅助功能（键鼠控制）：已授权", "● Accessibility allowed") } else { tr("● 辅助功能（键鼠控制）：未授权", "● Accessibility blocked") })
                         .color(if ax {
                             egui::Color32::from_rgb(112, 214, 154)
                         } else {
@@ -1243,11 +1248,11 @@ impl MacGuiApp {
                 );
                 ui.add_space(12.0);
                 if !ax {
-                    if ui.button("请求辅助功能").clicked() {
+                    if ui.button(tr("请求辅助功能", "Request accessibility")).clicked() {
                         let _ = tcc::request_accessibility();
                         self.tcc_perms = tcc::preflight();
                     }
-                    if ui.button("打开系统设置").clicked() {
+                    if ui.button(tr("打开系统设置", "System Settings")).clicked() {
                         open_macos_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
                     }
                 }
@@ -1258,13 +1263,13 @@ impl MacGuiApp {
 
         // Card 3: Live Host toggle
         card_frame().show(ui, |ui| {
-            ui.strong(egui::RichText::new("被控服务开关（当前窗口内运行）").size(15.0).color(egui::Color32::WHITE));
+            ui.strong(egui::RichText::new(tr("被控服务开关（当前窗口内运行）", "Local host")).size(15.0).color(egui::Color32::WHITE));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let busy = host_state.running || host_state.starting;
-                ui.add_enabled(!busy, egui::Checkbox::new(&mut self.prefs.host_serverless, "仅直连模式（不连服务器）"));
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut self.prefs.host_serverless, tr("仅直连模式（不连服务器）", "Direct only")));
                 ui.add_space(12.0);
-                ui.label("直连端口：");
+                ui.label(tr("直连端口：", "Direct port"));
                 ui.add_enabled(
                     !busy,
                     egui::TextEdit::singleline(&mut self.prefs.host_port).desired_width(80.0),
@@ -1274,7 +1279,7 @@ impl MacGuiApp {
             ui.horizontal(|ui| {
                 if host_state.running || host_state.starting {
                     let stop_btn = egui::Button::new(
-                        egui::RichText::new("停止被控端").color(egui::Color32::WHITE),
+                        egui::RichText::new(tr("停止被控端", "Stop Host")).color(egui::Color32::WHITE),
                     )
                     .fill(egui::Color32::from_rgb(178, 56, 56))
                     .corner_radius(6.0)
@@ -1284,7 +1289,7 @@ impl MacGuiApp {
                     }
                 } else {
                     let start_btn = egui::Button::new(
-                        egui::RichText::new("启动被控端").color(egui::Color32::WHITE),
+                        egui::RichText::new(tr("启动被控端", "Start Host")).color(egui::Color32::WHITE),
                     )
                     .fill(egui::Color32::from_rgb(36, 136, 86))
                     .corner_radius(6.0)
@@ -1296,24 +1301,24 @@ impl MacGuiApp {
                 ui.add_space(10.0);
                 let status_text = if host_state.running {
                     format!(
-                        "{} · 端口 {} · {}",
-                        host_state.mode_label,
+                        "{} · {} {} · {}",
+                        tr(host_state.mode_label.0, host_state.mode_label.1), tr("端口", "Port"),
                         host_state
                             .listening_port
-                            .map_or_else(|| "未开启".to_owned(), |p| p.to_string()),
-                        host_state.presence_label
+                            .map_or_else(|| tr("未开启", "Closed").to_owned(), |p| p.to_string()),
+                        tr(host_state.presence_label.0, host_state.presence_label.1)
                     )
                 } else if host_state.starting {
                     host_state.codecs_label.clone()
                 } else {
-                    "未启动（关闭窗口后停止；需开机常驻请前往「后台服务」页）".to_owned()
+                    tr("未启动。运行时关闭窗口将保留被控端。", "Stopped. Closing the window keeps a running host active.").to_owned()
                 };
                 ui.label(egui::RichText::new(status_text).color(egui::Color32::from_rgb(175, 186, 200)));
             });
             if host_state.running && !host_state.codecs_label.is_empty() {
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(format!("硬件编码能力：{}", host_state.codecs_label))
+                    egui::RichText::new(format!("{} {}", tr("硬件编码能力", "Hardware encoding"), host_state.codecs_label))
                         .size(12.0)
                         .color(egui::Color32::from_rgb(138, 198, 165)),
                 );
@@ -1330,9 +1335,9 @@ impl MacGuiApp {
         let mut remove_id: Option<String> = None;
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(egui::RichText::new("受信任的主控设备（可免确认直连本机）").size(15.0).color(egui::Color32::WHITE));
+                ui.strong(egui::RichText::new(tr("受信任的主控设备（可免确认直连本机）", "Trusted controllers")).size(15.0).color(egui::Color32::WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(if self.add_trusted_open { "收起表单" } else { "+ 添加信任设备" }).clicked() {
+                    if ui.button(if self.add_trusted_open { tr("收起表单", "Close form") } else { tr("+ 添加信任设备", "+ Trust device") }).clicked() {
                         self.add_trusted_open = !self.add_trusted_open;
                     }
                 });
@@ -1340,18 +1345,18 @@ impl MacGuiApp {
             if self.add_trusted_open {
                 ui.add_space(8.0);
                 egui::Grid::new("mac_add_trusted_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("对方设备 ID：");
+                    ui.label(tr("对方设备 ID：", "Device ID"));
                     ui.add(egui::TextEdit::singleline(&mut self.trust_device_id).desired_width(280.0));
                     ui.end_row();
-                    ui.label("对方公钥：");
+                    ui.label(tr("对方公钥：", "Public key"));
                     ui.add(egui::TextEdit::singleline(&mut self.trust_public_key).desired_width(360.0));
                     ui.end_row();
-                    ui.label("备注名称：");
-                    ui.add(egui::TextEdit::singleline(&mut self.trust_name).hint_text("可选，如 My-Windows-PC").desired_width(240.0));
+                    ui.label(tr("备注名称：", "Name"));
+                    ui.add(egui::TextEdit::singleline(&mut self.trust_name).hint_text(tr("可选，如 My-Windows-PC", "Optional, e.g. My-Windows-PC")).desired_width(240.0));
                     ui.end_row();
                 });
                 ui.add_space(6.0);
-                if ui.button("确认添加").clicked() {
+                if ui.button(tr("确认添加", "Add device")).clicked() {
                     let id = self.trust_device_id.trim();
                     let key = self.trust_public_key.trim();
                     let name = self.trust_name.trim();
@@ -1373,10 +1378,10 @@ impl MacGuiApp {
                                     self.trust_public_key.clear();
                                     self.trust_name.clear();
                                     self.add_trusted_open = false;
-                                    set_toast(&self.shared, &self.proxy, "已添加受信任主控设备", false);
+                                    set_toast(&self.shared, &self.proxy, tr("已添加受信任主控设备", "Trusted controller added"), false);
                                 }
                                 Err(err) => {
-                                    set_toast(&self.shared, &self.proxy, format!("保存失败：{err:#}"), true);
+                                    set_toast(&self.shared, &self.proxy, format!("{} {err:#}", tr("保存失败", "Save failed")), true);
                                 }
                             }
                         }
@@ -1384,12 +1389,12 @@ impl MacGuiApp {
                             set_toast(
                                 &self.shared,
                                 &self.proxy,
-                                format!("设备 ID 与公钥不匹配（该公钥对应的 ID 为 {expected}）"),
+                                format!("{} {expected}", tr("公钥对应的设备 ID 应为", "Expected device ID for key")),
                                 true,
                             );
                         }
                         None => {
-                            set_toast(&self.shared, &self.proxy, "公钥格式无效（应为 Base64 Ed25519 公钥）", true);
+                            set_toast(&self.shared, &self.proxy, tr("公钥格式无效（应为 Base64 Ed25519 公钥）", "Expected a Base64 Ed25519 public key"), true);
                         }
                     }
                 }
@@ -1398,7 +1403,7 @@ impl MacGuiApp {
             ui.add_space(6.0);
             if self.trusted_devices.is_empty() {
                 ui.label(
-                    egui::RichText::new("当前没有已信任的主控设备。在对方电脑运行 `Farwing id` 可查看其设备 ID 与公钥。")
+                    egui::RichText::new(tr("当前没有已信任的主控设备。在对方电脑运行 `Farwing id` 可查看其设备 ID 与公钥。", "Run Farwing id on the controller to find its device ID and public key."))
                         .color(egui::Color32::from_rgb(142, 152, 168)),
                 );
             } else {
@@ -1406,11 +1411,11 @@ impl MacGuiApp {
                     ui.horizontal(|ui| {
                         ui.strong(&dev.name);
                         ui.label(
-                            egui::RichText::new(format!("[{}] · 权限：{}", dev.device_id, dev.grants.join(",")))
+                            egui::RichText::new(format!("[{}] · {} {}", dev.device_id, tr("权限", "Grants"), dev.grants.join(",")))
                                 .color(egui::Color32::from_rgb(155, 166, 182)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("移除").clicked() {
+                            if ui.button(tr("移除", "Remove")).clicked() {
                                 remove_id = Some(dev.device_id.clone());
                             }
                         });
@@ -1422,23 +1427,23 @@ impl MacGuiApp {
         if let Some(id) = remove_id {
             let _ = direct::store::remove_trusted(&id);
             self.trusted_devices = direct::store::trusted();
-            set_toast(&self.shared, &self.proxy, format!("已移除信任设备 {id}"), false);
+            set_toast(&self.shared, &self.proxy, format!("{} {id}", tr("已移除信任设备", "Removed trusted device")), false);
         }
     }
 
     fn draw_service_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(egui::RichText::new("后台常驻服务（launchd LaunchAgent）").size(20.0).color(egui::Color32::WHITE));
+        ui.heading(egui::RichText::new(tr("后台常驻服务（launchd LaunchAgent）", "Background service (LaunchAgent)")).size(20.0).color(egui::Color32::WHITE));
         ui.label(
-            egui::RichText::new("在当前登录用户的 Aqua 桌面会话中自动驻留被控端，退出本窗口或重启登录后仍保持可连")
+            egui::RichText::new(tr("在当前登录用户的 Aqua 桌面会话中自动驻留被控端，退出本窗口或重启登录后仍保持可连", "Run the host in your desktop session after quitting Farwing and on subsequent logins."))
                 .color(egui::Color32::from_rgb(155, 166, 182)),
         );
         ui.add_space(14.0);
 
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(egui::RichText::new("服务运行状态").size(15.0).color(egui::Color32::WHITE));
+                ui.strong(egui::RichText::new(tr("服务运行状态", "Service status")).size(15.0).color(egui::Color32::WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("刷新状态").clicked() {
+                    if ui.button(tr("刷新状态", "Refresh status")).clicked() {
                         self.service_status = service::status().ok();
                     }
                 });
@@ -1446,13 +1451,13 @@ impl MacGuiApp {
             ui.add_space(8.0);
             if let Some(st) = &self.service_status {
                 egui::Grid::new("mac_service_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label("服务标识：");
+                    ui.label(tr("服务标识：", "Service ID"));
                     ui.monospace(&st.label);
                     ui.end_row();
-                    ui.label("已安装：");
-                    ui.strong(if st.installed { "是" } else { "否" });
+                    ui.label(tr("已安装：", "Installed"));
+                    ui.strong(if st.installed { tr("是", "Yes") } else { tr("否", "No") });
                     ui.end_row();
-                    ui.label("运行状态：");
+                    ui.label(tr("运行状态：", "State"));
                     let running = st.loaded && st.pid.is_some();
                     ui.label(
                         egui::RichText::new(format!(
@@ -1467,10 +1472,10 @@ impl MacGuiApp {
                         }),
                     );
                     ui.end_row();
-                    ui.label("Plist 文件：");
+                    ui.label(tr("Plist 文件：", "Plist"));
                     ui.monospace(st.plist_path.display().to_string());
                     ui.end_row();
-                    ui.label("日志目录：");
+                    ui.label(tr("日志目录：", "Log folder"));
                     ui.monospace(
                         st.stdout_log
                             .parent()
@@ -1483,14 +1488,14 @@ impl MacGuiApp {
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.prefs.service_serverless, "无服务器纯直连模式");
+                ui.checkbox(&mut self.prefs.service_serverless, tr("无服务器纯直连模式", "Direct only"));
                 ui.add_space(12.0);
-                ui.label("直连端口：");
+                ui.label(tr("直连端口：", "Direct port"));
                 ui.add(egui::TextEdit::singleline(&mut self.prefs.service_port).desired_width(80.0));
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("安装并启动服务").clicked() {
+                if ui.button(tr("安装并启动服务", "Install and start")).clicked() {
                     let port = self.prefs.service_port.trim().parse::<u16>().ok().filter(|p| *p >= 1024);
                     self.prefs.save();
                     match service::resolve_binary(None).and_then(|binary| {
@@ -1504,38 +1509,38 @@ impl MacGuiApp {
                     }) {
                         Ok(st) => {
                             self.service_status = Some(st);
-                            set_toast(&self.shared, &self.proxy, "已安装并启动 macOS 后台服务", false);
+                            set_toast(&self.shared, &self.proxy, tr("已安装并启动 macOS 后台服务", "Service installed and started"), false);
                         }
                         Err(err) => {
-                            set_toast(&self.shared, &self.proxy, format!("安装服务失败：{err:#}"), true);
+                            set_toast(&self.shared, &self.proxy, format!("{} {err:#}", tr("安装服务失败", "Install failed")), true);
                         }
                     }
                 }
-                if ui.button("启动").clicked() {
+                if ui.button(tr("启动", "Start")).clicked() {
                     match service::start() {
                         Ok(st) => {
                             self.service_status = Some(st);
-                            set_toast(&self.shared, &self.proxy, "后台服务已启动", false);
+                            set_toast(&self.shared, &self.proxy, tr("后台服务已启动", "Service started"), false);
                         }
-                        Err(err) => set_toast(&self.shared, &self.proxy, format!("启动失败：{err:#}"), true),
+                        Err(err) => set_toast(&self.shared, &self.proxy, format!("{} {err:#}", tr("启动失败", "Start failed")), true),
                     }
                 }
-                if ui.button("停止").clicked() {
+                if ui.button(tr("停止", "Stop")).clicked() {
                     match service::stop() {
                         Ok(_) => {
                             self.service_status = service::status().ok();
-                            set_toast(&self.shared, &self.proxy, "后台服务已停止", false);
+                            set_toast(&self.shared, &self.proxy, tr("后台服务已停止", "Service stopped"), false);
                         }
-                        Err(err) => set_toast(&self.shared, &self.proxy, format!("停止失败：{err:#}"), true),
+                        Err(err) => set_toast(&self.shared, &self.proxy, format!("{} {err:#}", tr("停止失败", "Stop failed")), true),
                     }
                 }
-                if ui.button("卸载").clicked() {
+                if ui.button(tr("卸载", "Uninstall")).clicked() {
                     match service::uninstall() {
                         Ok(_) => {
                             self.service_status = service::status().ok();
-                            set_toast(&self.shared, &self.proxy, "已卸载后台服务", false);
+                            set_toast(&self.shared, &self.proxy, tr("已卸载后台服务", "Service uninstalled"), false);
                         }
-                        Err(err) => set_toast(&self.shared, &self.proxy, format!("卸载失败：{err:#}"), true),
+                        Err(err) => set_toast(&self.shared, &self.proxy, format!("{} {err:#}", tr("卸载失败", "Uninstall failed")), true),
                     }
                 }
                 if let Some(log_dir) = self
@@ -1543,7 +1548,7 @@ impl MacGuiApp {
                     .as_ref()
                     .and_then(|st| st.stdout_log.parent())
                     .map(PathBuf::from)
-                    && ui.button("在访达打开日志").clicked()
+                    && ui.button(tr("在访达打开日志", "Show logs in Finder")).clicked()
                 {
                     let _ = std::fs::create_dir_all(&log_dir);
                     let _ = Command::new("open").arg(log_dir).spawn();
@@ -1553,9 +1558,6 @@ impl MacGuiApp {
     }
 
     fn draw_server_diag_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(egui::RichText::new("服务器与本机诊断").size(20.0).color(egui::Color32::WHITE));
-        ui.add_space(14.0);
-
         let (server_busy, probe_out, probe_sha) = {
             let s = lock_shared(&self.shared);
             (
@@ -1567,40 +1569,40 @@ impl MacGuiApp {
 
         // Card 1: Farwing Server setup & account login
         card_frame().show(ui, |ui| {
-            ui.strong(egui::RichText::new("自建 Farwing Server（可选）").size(15.0).color(egui::Color32::WHITE));
+            ui.strong(egui::RichText::new(tr("自建 Farwing Server（可选）", "Farwing Server (optional)")).size(15.0).color(egui::Color32::WHITE));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label("当前状态：");
+                ui.label(tr("当前状态：", "Status"));
                 let summary = match (&self.server_config, self.logged_in) {
-                    (Some(cfg), true) => format!("{}（已登录）", cfg.origin()),
-                    (Some(cfg), false) => format!("{}（未登录）", cfg.origin()),
-                    (None, _) => "未配置（当前仅使用直连模式）".to_owned(),
+                    (Some(cfg), true) => format!("{} ({})", cfg.origin(), tr("已登录", "Signed in")),
+                    (Some(cfg), false) => format!("{} ({})", cfg.origin(), tr("未登录", "Signed out")),
+                    (None, _) => tr("未配置（当前仅使用直连模式）", "Unconfigured (direct only)").to_owned(),
                 };
                 ui.strong(summary);
             });
             ui.add_space(8.0);
             egui::Grid::new("mac_server_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("服务器地址：");
+                ui.label(tr("服务器地址：", "Server address"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.server_addr_input)
-                        .hint_text("例如 farwing.example.com:8443")
+                        .hint_text(tr("例如 farwing.example.com:8443", "e.g. farwing.example.com:8443"))
                         .desired_width(300.0),
                 );
                 ui.end_row();
-                ui.label("证书指纹：");
+                ui.label(tr("证书指纹：", "Fingerprint"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.server_pin_input)
-                        .hint_text("可选，自签证书 SHA-256 指纹")
+                        .hint_text(tr("可选，自签证书 SHA-256 指纹", "Optional SHA-256 fingerprint for a self-signed certificate"))
                         .desired_width(360.0),
                 );
                 ui.end_row();
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!server_busy, egui::Button::new("探测证书与协议")).clicked() {
+                if ui.add_enabled(!server_busy, egui::Button::new(tr("探测证书与协议", "Probe certificate and protocol"))).clicked() {
                     let addr = self.server_addr_input.trim().to_owned();
                     if addr.is_empty() {
-                        set_toast(&self.shared, &self.proxy, "请先填写服务器地址", true);
+                        set_toast(&self.shared, &self.proxy, tr("请先填写服务器地址", "Enter a server address"), true);
                     } else {
                         lock_shared(&self.shared).server_busy = true;
                         let shared = Arc::clone(&self.shared);
@@ -1614,13 +1616,14 @@ impl MacGuiApp {
                                 Ok::<_, anyhow::Error>((
                                     probe.sha256,
                                     format!(
-                                        "服务器：{} {}（协议 {} v{}..=v{}）\n系统信任：{}",
+                                        "{} {} ({} v{}..=v{})\n{} {}",
                                         info.server.name,
                                         info.server.version,
                                         info.protocol.name,
                                         info.protocol.min,
                                         info.protocol.max,
-                                        if probe.trusted_by_system { "是" } else { "否（建议点下方填充指纹后保存）" }
+                                        tr("系统信任", "System trust"),
+                                        if probe.trusted_by_system { tr("是", "Yes") } else { tr("否（建议点下方填充指纹后保存）", "No (review and save the fingerprint below)") }
                                     ),
                                 ))
                             }
@@ -1633,14 +1636,14 @@ impl MacGuiApp {
                                     s.server_probe_output = Some(text);
                                 }
                                 Err(err) => {
-                                    s.server_probe_output = Some(format!("探测失败：{err:#}"));
+                                    s.server_probe_output = Some(format!("{} {err:#}", tr("探测失败", "Probe failed")));
                                 }
                             }
                             let _ = proxy.send_event(ViewerEvent::Wake);
                         });
                     }
                 }
-                if ui.button("保存服务器配置").clicked() {
+                if ui.button(tr("保存服务器配置", "Save server")).clicked() {
                     let addr = self.server_addr_input.trim();
                     let pin = self.server_pin_input.trim();
                     match ServerConfig::new(addr, (!pin.is_empty()).then_some(pin), None)
@@ -1650,13 +1653,17 @@ impl MacGuiApp {
                         }) {
                         Ok(cfg) => {
                             self.server_config = Some(cfg);
-                            set_toast(&self.shared, &self.proxy, "服务器配置已保存", false);
+                            self.logged_in = saved_account(self.server_config.as_ref()).is_some();
+                            if self.logged_in {
+                                self.refresh_server_devices();
+                            }
+                            set_toast(&self.shared, &self.proxy, tr("服务器配置已保存", "Server saved"), false);
                         }
-                        Err(err) => set_toast(&self.shared, &self.proxy, format!("保存失败：{err:#}"), true),
+                        Err(err) => set_toast(&self.shared, &self.proxy, format!("{} {err:#}", tr("保存失败", "Save failed")), true),
                     }
                 }
                 if let Some(sha) = probe_sha
-                    && ui.button("采用探测到的指纹").clicked()
+                    && ui.button(tr("采用探测到的指纹", "Use detected fingerprint")).clicked()
                 {
                     self.server_pin_input = sha;
                 }
@@ -1670,7 +1677,7 @@ impl MacGuiApp {
             ui.separator();
             ui.add_space(8.0);
             if self.logged_in {
-                if ui.add_enabled(!server_busy, egui::Button::new("退出当前账号登录")).clicked() {
+                if ui.add_enabled(!server_busy, egui::Button::new(tr("退出当前账号登录", "Sign out"))).clicked() {
                     lock_shared(&self.shared).server_busy = true;
                     let shared = Arc::clone(&self.shared);
                     let proxy = self.proxy.clone();
@@ -1679,14 +1686,14 @@ impl MacGuiApp {
                             let client = AuthenticatedClient::from_saved_session()?;
                             let outcome = client.logout().await;
                             if let Some(err) = outcome.local_error {
-                                bail!("本地凭据删除失败：{err}");
+                                bail!("{} {err}", tr("本地凭据删除失败", "Failed to remove local credentials"));
                             }
                             Ok::<_, anyhow::Error>(())
                         }
                         .await;
                         lock_shared(&shared).server_busy = false;
                         match res {
-                            Ok(()) => set_toast(&shared, &proxy, "已退出登录", false),
+                            Ok(()) => set_toast(&shared, &proxy, tr("已退出登录", "Signed out"), false),
                             Err(err) => set_toast(&shared, &proxy, format!("{err:#}"), true),
                         }
                     });
@@ -1694,10 +1701,10 @@ impl MacGuiApp {
                 }
             } else {
                 egui::Grid::new("mac_login_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("用户名：");
+                    ui.label(tr("用户名：", "Username"));
                     ui.add(egui::TextEdit::singleline(&mut self.login_username).desired_width(220.0));
                     ui.end_row();
-                    ui.label("密码：");
+                    ui.label(tr("密码：", "Password"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.login_password)
                             .password(true)
@@ -1706,7 +1713,7 @@ impl MacGuiApp {
                     ui.end_row();
                 });
                 ui.add_space(6.0);
-                if ui.add_enabled(!server_busy, egui::Button::new("登录 Farwing Server")).clicked() {
+                if ui.add_enabled(!server_busy, egui::Button::new(tr("登录 Farwing Server", "Sign in to Farwing Server"))).clicked() {
                     match Credentials::new(&self.login_username, std::mem::take(&mut self.login_password)) {
                         Ok(creds) => {
                             lock_shared(&self.shared).server_busy = true;
@@ -1716,8 +1723,8 @@ impl MacGuiApp {
                                 let res = login::login_with_progress(creds, |_| {}).await;
                                 lock_shared(&shared).server_busy = false;
                                 match res {
-                                    Ok(_) => set_toast(&shared, &proxy, "账号登录成功，可在「远程连接」查看设备", false),
-                                    Err(err) => set_toast(&shared, &proxy, format!("登录失败：{err:#}"), true),
+                                    Ok(_) => set_toast(&shared, &proxy, tr("账号登录成功，可在「远程连接」查看设备", "Signed in. Devices are available in Connect."), false),
+                                    Err(err) => set_toast(&shared, &proxy, format!("{} {err:#}", tr("登录失败", "Sign-in failed")), true),
                                 }
                             });
                         }
@@ -1736,10 +1743,10 @@ impl MacGuiApp {
         };
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(egui::RichText::new("硬件与 VideoToolbox 编解码自检").size(15.0).color(egui::Color32::WHITE));
+                ui.strong(egui::RichText::new(tr("硬件与 VideoToolbox 编解码自检", "Hardware and VideoToolbox diagnostics")).size(15.0).color(egui::Color32::WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!diag_running, egui::Button::new(if diag_running { "检测中…" } else { "运行硬件自检" }))
+                        .add_enabled(!diag_running, egui::Button::new(if diag_running { tr("检测中…", "Testing…") } else { tr("运行硬件自检", "Run hardware probe") }))
                         .clicked()
                     {
                         self.run_hardware_diag();
@@ -1751,7 +1758,7 @@ impl MacGuiApp {
                 ui.monospace(report);
             } else {
                 ui.label(
-                    egui::RichText::new("点击「运行硬件自检」验证本机显示器、Apple VideoToolbox H.264/HEVC 硬件编解码与 NetEq 音频引擎。")
+                    egui::RichText::new(tr("点击「运行硬件自检」验证本机显示器、Apple VideoToolbox H.264/HEVC 硬件编解码与 NetEq 音频引擎。", "Check displays and VideoToolbox H.264/HEVC hardware encoding and decoding."))
                         .color(egui::Color32::from_rgb(142, 152, 168)),
                 );
             }
@@ -1798,10 +1805,8 @@ impl MacGuiApp {
         match viewer_action {
             ViewerAction::Disconnect => self.stop_viewer_and_return(),
             ViewerAction::Retry => {
-                if let Some(prev) = self.viewer.take() {
-                    let target = prev.target().clone();
-                    prev.stop_async();
-                    self.start_viewer(target);
+                if let Some(viewer) = &self.viewer {
+                    self.start_viewer(viewer.target().clone());
                 }
             }
             ViewerAction::None => {}
@@ -1855,18 +1860,48 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
         self.egui_state = Some(egui_state);
         win.request_redraw();
         self.window = Some(win);
+        self.tray = MacTray::new(self.proxy.clone());
+        self.sync_tray();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ViewerEvent) {
-        match event {
-            ViewerEvent::Wake => {
-                if self.viewer.is_none() {
-                    self.logged_in = has_saved_session();
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, ViewerEvent::Wake: ViewerEvent) {
+        if self.host_cancel.is_some() {
+            let stopped = {
+                let shared = lock_shared(&self.shared);
+                !shared.host.running && !shared.host.starting
+            };
+            if stopped {
+                self.host_cancel = None;
+                self.sync_tray();
+            }
+        }
+        while let Some(action) = self.tray.as_ref().and_then(MacTray::next) {
+            match action {
+                TrayAction::ShowWindow => self.show_window(),
+                TrayAction::ConnectRecent(index) => {
+                    self.show_window();
+                    if let Some(key) = self.tray_keys.get(index).cloned() {
+                        self.connect_recent(&key);
+                    }
                 }
-                if let Some(win) = &self.window {
-                    win.request_redraw();
+                TrayAction::ToggleHost if self.host_cancel.is_some() => self.stop_local_host(),
+                TrayAction::ToggleHost => self.start_local_host(),
+                TrayAction::Quit => return self.quit(event_loop),
+            }
+        }
+        if self.viewer.is_some() {
+            self.update_record(false);
+        } else {
+            let logged_in = saved_account(self.server_config.as_ref()).is_some();
+            if logged_in != self.logged_in {
+                self.logged_in = logged_in;
+                if logged_in {
+                    self.refresh_server_devices();
                 }
             }
+        }
+        if let Some(win) = &self.window {
+            win.request_redraw();
         }
     }
 
@@ -1901,13 +1936,19 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
 
         match &event {
             WindowEvent::CloseRequested => {
-                if let Some(viewer) = self.viewer.take() {
-                    viewer.stop_async();
+                if !self.force_quit && self.tray.is_some()
+                    && (self.prefs.minimize_to_tray || self.host_cancel.is_some())
+                {
+                    if self.viewer.is_some() {
+                        self.stop_viewer_and_return();
+                    }
+                    self.prefs.save();
+                    if let Some(win) = &self.window {
+                        win.set_visible(false);
+                    }
+                } else {
+                    self.quit(event_loop);
                 }
-                self.stop_local_host();
-                self.prefs.save();
-                event_loop.exit();
-                return;
             }
             WindowEvent::Resized(new_size) => {
                 if let (Some(win), Some(presenter)) = (self.window.as_ref(), self.presenter.as_mut())
@@ -2002,11 +2043,11 @@ fn build_hardware_diag_report() -> String {
     match device_profile::Hardware::read() {
         Ok(hw) => {
             out.push_str(&format!(
-                "主机：{} ({})\n系统：{}\nCPU ：{} · 内存 {} MiB\n",
+                "{} ({})\nOS: {}\nCPU: {} · RAM: {} MiB\n",
                 hw.name, hw.base_board, hw.os, hw.cpu, hw.memory
             ));
         }
-        Err(err) => out.push_str(&format!("硬件读取失败：{err:#}\n")),
+        Err(err) => out.push_str(&format!("{} {err:#}\n", tr("硬件读取失败", "Hardware probe failed"))),
     }
     let perms = tcc::preflight();
     out.push_str(&format!(
@@ -2016,7 +2057,7 @@ fn build_hardware_diag_report() -> String {
     if let Ok(screens) = super::display::active_screens() {
         for s in screens {
             out.push_str(&format!(
-                "屏幕：[{}] {} {}x{}@{}Hz primary={}\n",
+                "{} [{}] {} {}x{}@{}Hz primary={}\n", tr("屏幕", "Display"),
                 s.id, s.display_name, s.width, s.height, s.fps, s.primary
             ));
         }
@@ -2046,8 +2087,8 @@ fn build_hardware_diag_report() -> String {
                     t0.elapsed().as_secs_f64() * 1000.0
                 ));
             }
-            Ok((hw, None)) => out.push_str(&format!("VT {label:<5}: hw={hw} 无输出\n")),
-            Err(err) => out.push_str(&format!("VT {label:<5}: 错误 {err:#}\n")),
+            Ok((hw, None)) => out.push_str(&format!("VT {label:<5}: hw={hw} {}\n", tr("无输出", "No output"))),
+            Err(err) => out.push_str(&format!("VT {label:<5}: {err:#}\n")),
         }
     }
     out
@@ -2055,6 +2096,9 @@ fn build_hardware_diag_report() -> String {
 
 /// Launch the native macOS Farwing Control Center GUI (must run on the macOS main thread).
 pub fn run_gui_window() -> Result<()> {
+    crate::i18n::init();
+    let _logging = crate::diagnostics::logging::init(None, None)
+        .inspect_err(|err| eprintln!("Farwing logging: {err:#}"));
     let rt = Arc::new(
         tokio::runtime::Runtime::new().context("failed to create Tokio runtime for macOS GUI")?,
     );
@@ -2065,6 +2109,9 @@ pub fn run_gui_window() -> Result<()> {
 
     let mut app = MacGuiApp::new(rt, proxy);
     let run_result = event_loop.run_app(&mut app);
+    if app.viewer.is_some() {
+        app.update_record(true);
+    }
     if let Some(viewer) = app.viewer.take() {
         viewer.stop_async();
     }
@@ -2081,6 +2128,11 @@ mod tests {
 
     #[test]
     fn gui_prefs_json_roundtrip_preserves_fields() {
+        let legacy: GuiPrefs = serde_json::from_str(r#"{"host_port":"28891"}"#).unwrap();
+        assert!(legacy.minimize_to_tray && legacy.default_swap_cmd_ctrl);
+        assert!(!legacy.default_relative_mouse && !legacy.default_invert_scroll);
+        assert_eq!(legacy.default_codec, "auto");
+        assert_eq!(legacy.default_quality, "auto");
         let prefs = GuiPrefs {
             direct_address: "154.40.43.66:28890".to_owned(),
             auth_mode: DirectAuthMode::Key,
@@ -2088,6 +2140,11 @@ mod tests {
             host_port: "28891".to_owned(),
             service_serverless: true,
             service_port: "28890".to_owned(),
+            default_codec: "h265".into(),
+            default_quality: "original".into(),
+            default_relative_mouse: true,
+            default_swap_cmd_ctrl: false,
+            ..GuiPrefs::default()
         };
         let encoded = serde_json::to_string(&prefs).expect("serialize GuiPrefs");
         let decoded: GuiPrefs = serde_json::from_str(&encoded).expect("deserialize GuiPrefs");
@@ -2095,6 +2152,11 @@ mod tests {
         assert_eq!(decoded.auth_mode, DirectAuthMode::Key);
         assert!(!decoded.host_serverless);
         assert_eq!(decoded.host_port, "28891");
+        assert_eq!(decoded, prefs);
+        let defaults = decoded.viewer_defaults();
+        assert!(defaults.relative_mouse && !defaults.swap_cmd_ctrl);
+        assert_eq!(defaults.codec, crate::media::CodecPreference::PreferH265);
+        assert_eq!(defaults.quality, crate::features::stream_control::StreamQuality::Original);
     }
 
     #[test]
@@ -2105,7 +2167,7 @@ mod tests {
 
         let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let shared = Arc::new(Mutex::new(AsyncSharedState::default()));
-        // Exercise layout & rendering across all 4 navigation tabs using a headless egui pass.
+        // Exercise layout & rendering across all 5 navigation tabs using a headless egui pass.
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -2116,7 +2178,8 @@ mod tests {
             NavTab::Connect,
             NavTab::Host,
             NavTab::Service,
-            NavTab::ServerAndDiag,
+            NavTab::Diagnostics,
+            NavTab::Settings,
         ] {
             let mut out = ctx.run_ui(raw.clone(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {

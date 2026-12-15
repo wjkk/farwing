@@ -172,15 +172,19 @@ fn main() -> anyhow::Result<()> {
         .map(|(_, arg)| arg)
         .collect();
     let cli = MacCli::parse_from(raw_args);
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .try_init();
     farwing::product::init_profile(cli.profile.as_deref())?;
-    match cli.command.unwrap_or(MacCommands::Gui) {
+    let command = cli.command.unwrap_or(MacCommands::Gui);
+    // The Control Center installs the file logger used by diagnostic exports.
+    if !matches!(command, MacCommands::Gui) {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
+    match command {
         MacCommands::Gui => farwing::macos_cli::gui(),
         MacCommands::Probe => farwing::macos_cli::probe(),
         MacCommands::Id => farwing::macos_cli::id(),

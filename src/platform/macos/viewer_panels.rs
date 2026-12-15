@@ -40,9 +40,6 @@ impl ActiveViewer {
         let sc = sc_opt.as_ref();
         let windows = sc.is_some_and(|sc| sc.mouse().supports_system_commands());
         if sc.is_some() && self.generation != generation {
-            if self.generation == 0 {
-                self.swap_cmd_ctrl = windows;
-            }
             self.generation = generation;
             self.auto_unlock_attempted = false;
             self.unlock_in_progress = Arc::new(AtomicBool::new(false));
@@ -111,19 +108,19 @@ impl ActiveViewer {
                     if let (Some(sc), Some(snap), Some(audio)) = (sc, snap.as_ref(), audio.as_ref())
                     {
                         if ui
-                            .selectable_label(self.drawer == ViewerDrawer::Display, "显示/画质")
+                            .selectable_label(self.drawer == ViewerDrawer::Display, tr("显示/画质", "Display"))
                             .clicked()
                         {
                             self.toggle_drawer(ViewerDrawer::Display);
                             self.custom_bitrate = snap.settings.custom_bitrate_mbps;
                         }
                         let label = if sc.audio().settings().muted {
-                            egui::RichText::new("声音 (静音)")
+                            egui::RichText::new(tr("声音 (静音)", "Audio (muted)"))
                         } else if streaming && !audio.receiving {
-                            egui::RichText::new("声音")
+                            egui::RichText::new(tr("声音", "Audio"))
                                 .color(egui::Color32::from_rgb(235, 192, 109))
                         } else {
-                            egui::RichText::new("声音")
+                            egui::RichText::new(tr("声音", "Audio"))
                         };
                         if ui
                             .selectable_label(self.drawer == ViewerDrawer::Audio, label)
@@ -138,28 +135,28 @@ impl ActiveViewer {
                             }
                         }
                         for (drawer, label) in [
-                            (ViewerDrawer::Files, "文件"),
-                            (ViewerDrawer::Ports, "端口"),
-                            (ViewerDrawer::Clipboard, "剪贴板"),
+                            (ViewerDrawer::Files, tr("文件", "Files")),
+                            (ViewerDrawer::Ports, tr("端口", "Ports")),
+                            (ViewerDrawer::Clipboard, tr("剪贴板", "Clipboard")),
                         ] {
                             if ui.selectable_label(self.drawer == drawer, label).clicked() {
                                 self.toggle_drawer(drawer);
                             }
                         }
-                        ui.toggle_value(&mut self.perf_overlay_open, "性能");
+                        ui.toggle_value(&mut self.perf_overlay_open, tr("性能", "Stats"));
                         if windows {
                             self.unlock_buttons(ui, sc, saved_cred.as_ref());
                         }
                         let ctrl_label = if controlling {
-                            "控制中"
+                            tr("控制中", "Controlling")
                         } else {
-                            "仅观看"
+                            tr("仅观看", "View only")
                         };
                         if ui.selectable_label(controlling, ctrl_label).clicked() {
                             self.toggle_control();
                         }
                         if ui
-                            .selectable_label(self.relative_mouse, "相对鼠标")
+                            .selectable_label(self.relative_mouse, tr("相对鼠标", "Relative mouse"))
                             .clicked()
                         {
                             self.toggle_relative();
@@ -167,15 +164,15 @@ impl ActiveViewer {
                     }
                     if ui
                         .button(if self.hud_expanded {
-                            "精简"
+                            tr("精简", "Compact")
                         } else {
-                            "详情"
+                            tr("详情", "Details")
                         })
                         .clicked()
                     {
                         self.hud_expanded = !self.hud_expanded;
                     }
-                    if ui.button("全屏").clicked() {
+                    if ui.button(tr("全屏", "Full screen")).clicked() {
                         win.set_fullscreen(
                             win.fullscreen()
                                 .is_none()
@@ -184,9 +181,9 @@ impl ActiveViewer {
                     }
                     want_disconnect = ui
                         .button(if embedded {
-                            "断开并返回"
+                            tr("断开并返回", "Disconnect and return")
                         } else {
-                            "断开"
+                            tr("断开", "Disconnect")
                         })
                         .clicked();
                 });
@@ -198,12 +195,13 @@ impl ActiveViewer {
                 {
                     ui.add(
                         egui::Label::new(format!(
-                            "{} · {} · {}x{} · {:.0} FPS · 解码 {:.1} ms · {}",
+                            "{} · {} · {}x{} · {:.0} FPS · {} {:.1} ms · {}",
                             perf.video_codec,
                             perf.decoder,
                             pb.width,
                             pb.height,
                             perf.decode_fps,
+                            tr("解码", "Decode"),
                             perf.decode_pipeline_delay_ms,
                             route,
                         ))
@@ -261,14 +259,14 @@ impl ActiveViewer {
                             ui.add_space(16.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0));
-                                if ui.button("重试连接").clicked() {
+                                if ui.button(tr("重试连接", "Retry")).clicked() {
                                     want_retry = true;
                                 }
                                 ui.add_space(8.0);
                                 let back_label = if embedded {
-                                    "返回主界面"
+                                    tr("返回主界面", "Back to Connect")
                                 } else {
-                                    "关闭窗口"
+                                    tr("关闭窗口", "Close window")
                                 };
                                 if ui.button(back_label).clicked() {
                                     want_disconnect = true;
@@ -277,7 +275,7 @@ impl ActiveViewer {
                         } else {
                             ui.label(
                                 egui::RichText::new(if status_line.is_empty() {
-                                    "等待首帧画面…"
+                                    tr("等待首帧画面…", "Waiting for video…")
                                 } else {
                                     &status_line
                                 })
@@ -384,7 +382,7 @@ impl ActiveViewer {
         if ui
             .add_enabled(
                 !busy,
-                egui::Button::new(if busy { "解锁中…" } else { "一键解锁" }),
+                egui::Button::new(if busy { tr("解锁中…", "Unlocking…") } else { tr("一键解锁", "Unlock") }),
             )
             .clicked()
         {
@@ -397,9 +395,9 @@ impl ActiveViewer {
             }
         }
         let label = if saved.is_some() {
-            "锁屏密码(已存)"
+            tr("锁屏密码(已存)", "Password (saved)")
         } else {
-            "锁屏密码"
+            tr("锁屏密码", "Password")
         };
         if ui
             .selectable_label(self.drawer == ViewerDrawer::Unlock, label)
@@ -580,7 +578,7 @@ impl ActiveViewer {
         self.transport_controls(ui, sc, snap);
         ui.horizontal_wrapped(|ui| {
             ui.strong("输入");
-            ui.checkbox(&mut self.swap_cmd_ctrl, "Cmd ↔ Ctrl 智能映射 (连 Windows)");
+            ui.checkbox(&mut self.swap_cmd_ctrl, tr("Cmd ↔ Ctrl 智能映射 (连 Windows)", "Swap Cmd / Ctrl (Windows)"));
             ui.checkbox(&mut self.invert_scroll, "反转滚轮方向");
         });
         if let Some(error) = &snap.last_error {
@@ -687,13 +685,13 @@ impl ActiveViewer {
         let mut settings = snap.settings;
         let mut apply_custom = false;
         ui.horizontal_wrapped(|ui| {
-            ui.strong("画质");
+            ui.strong(tr("画质", "Quality"));
             for (tier, label) in [
                 (StreamQuality::Auto, snap.auto_quality_label.as_str()),
-                (StreamQuality::Fast, "流畅"),
-                (StreamQuality::Clear, "高清"),
-                (StreamQuality::High, "超清"),
-                (StreamQuality::Original, "原画"),
+                (StreamQuality::Fast, tr("流畅", "Fast")),
+                (StreamQuality::Clear, tr("高清", "Clear")),
+                (StreamQuality::High, tr("超清", "High")),
+                (StreamQuality::Original, tr("原画", "Original")),
             ] {
                 ui.selectable_value(&mut settings.quality, tier, label);
             }
@@ -739,9 +737,9 @@ impl ActiveViewer {
     ) {
         let prefs = sc.device_preferences();
         ui.horizontal_wrapped(|ui| {
-            ui.strong("编码");
+            ui.strong(tr("编码", "Codec"));
             for (codec, label) in [
-                (None, "跟随默认"),
+                (None, tr("跟随默认", "Default")),
                 (Some(CodecPreference::PreferH264), "H.264"),
                 (Some(CodecPreference::PreferH265), "HEVC"),
             ] {
