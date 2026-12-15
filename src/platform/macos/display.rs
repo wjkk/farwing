@@ -166,6 +166,7 @@ pub(crate) mod topology {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
+    #[allow(dead_code)]
     pub(crate) enum VirtualProvider {
         Foreign,
         Farwing,

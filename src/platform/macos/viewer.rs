@@ -93,7 +93,6 @@ impl Default for SharedVideoState {
 #[derive(Debug, Clone)]
 enum ViewerEvent {
     Wake,
-    Closed,
 }
 
 fn lock_state(s: &Mutex<SharedVideoState>) -> std::sync::MutexGuard<'_, SharedVideoState> {
@@ -639,16 +638,12 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
         self.window = Some(win);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewerEvent) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ViewerEvent) {
         match event {
             ViewerEvent::Wake => {
                 if let Some(win) = &self.window {
                     win.request_redraw();
                 }
-            }
-            ViewerEvent::Closed => {
-                self.cancel.cancel();
-                event_loop.exit();
             }
         }
     }

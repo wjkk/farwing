@@ -140,10 +140,12 @@ pub(crate) struct ScreenCapture {
     // Dropped AFTER fw_sc_capture_stop_and_destroy so GCD callbacks never see freed state.
     _state: Box<CallbackState>,
     pub video_rx: mpsc::Receiver<CvPixelBuffer>,
+    #[allow(dead_code)]
     pub audio_rx: Option<mpsc::Receiver<Vec<f32>>>,
 }
 
 impl ScreenCapture {
+    #[allow(dead_code)]
     pub(crate) fn start(config: CaptureConfig) -> Result<Self> {
         Self::start_inner(config, false)
     }

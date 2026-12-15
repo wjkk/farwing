@@ -42,6 +42,33 @@ fn main() -> anyhow::Result<()> {
     }
 
     #[derive(Subcommand)]
+    enum MacServiceAction {
+        /// 安装当前用户的 launchd LaunchAgent（开机/登录自动启动被控端）
+        Install {
+            /// 强制无服务器纯直连模式
+            #[arg(long)]
+            serverless: bool,
+            /// 指定直连监听端口
+            #[arg(long)]
+            port: Option<u16>,
+            /// 指定可执行文件路径（默认使用当前 Farwing 可执行文件）
+            #[arg(long)]
+            binary: Option<PathBuf>,
+            /// 仅写入 plist，不立即启动
+            #[arg(long)]
+            no_start: bool,
+        },
+        /// 停止并卸载当前用户的 LaunchAgent
+        Uninstall,
+        /// 启动或重启已安装的 LaunchAgent
+        Start,
+        /// 停止正在运行的 LaunchAgent（保留 plist）
+        Stop,
+        /// 查看 LaunchAgent 安装与运行状态
+        Status,
+    }
+
+    #[derive(Subcommand)]
     enum MacServerAction {
         /// 保存服务器地址（可选固定证书指纹或导入自定义 CA）
         Set {
@@ -123,6 +150,11 @@ fn main() -> anyhow::Result<()> {
             #[arg(long)]
             ask: bool,
         },
+        /// 管理 macOS 后台常驻被控服务（launchd LaunchAgent）
+        Service {
+            #[command(subcommand)]
+            action: MacServiceAction,
+        },
     }
 
     let cli = MacCli::parse();
@@ -185,6 +217,18 @@ fn main() -> anyhow::Result<()> {
             code,
             ask,
         } => farwing::macos_cli::connect(target, direct, code, ask),
+        MacCommands::Service { action } => match action {
+            MacServiceAction::Install {
+                serverless,
+                port,
+                binary,
+                no_start,
+            } => farwing::macos_cli::service_install(serverless, port, binary.as_deref(), no_start),
+            MacServiceAction::Uninstall => farwing::macos_cli::service_uninstall(),
+            MacServiceAction::Start => farwing::macos_cli::service_start(),
+            MacServiceAction::Stop => farwing::macos_cli::service_stop(),
+            MacServiceAction::Status => farwing::macos_cli::service_status(),
+        },
     }
 }
 

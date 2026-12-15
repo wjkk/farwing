@@ -37,13 +37,9 @@ hmac = "0.12.1"
 # Voice frame keys sealed to devices (`docs/protocol/chat-design.md` §10).
 hkdf = "0.12.4"
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
-# The voice "AI noise suppression" level (RNNoise port).
-nnnoiseless = { version = "0.5", default-features = false }
-sonora = "0.3"
 realfft = "3.5"
 hyper = { version = "1.11.1", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "gif", "webp"] }
-webp = { version = "0.3.1", default-features = false }
 keyring = "4.1.6"
 keyring-core = "=1.0.0"
 kcp = { path = "vendor/kcp" }
@@ -74,7 +70,6 @@ url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "vendor/webrtc" }
 webrtc-srtp = "0.17.2"
-object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
 regex = "1.13.1"
 # LAN discovery needs SO_REUSEADDR before bind.
@@ -89,6 +84,11 @@ sha1 = "0.10.7"
 
 [target.'cfg(windows)'.dependencies]
 farwing-bootstrap = { path = "crates/bootstrap" }
+# The voice "AI noise suppression" level (RNNoise port).
+nnnoiseless = { version = "0.5", default-features = false }
+sonora = "0.3"
+webp = { version = "0.3.1", default-features = false }
+object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
 # Required by the generated code of #[windows::core::implement].
 windows-core = "0.62.2"
 farwing-plugin-api = { path = "plugins/sdk" }

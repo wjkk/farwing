@@ -75,6 +75,7 @@ cargo fast-test --lib          # 本地迭代的单元测试
 ## 文档
 
 - [客户端使用说明](docs/client-usage.md)
+- [macOS 原生客户端（主控/被控/打包）](docs/macos.md)
 - [服务端部署与管理](server/README.md)；[网页端](docs/web-console.md)
 - [Farwing Protocol 规范](docs/protocol/farwing-protocol.md) 与 [对端消息定义](docs/protocol/peer-messages.md)；[v2 设计与决策记录](docs/protocol/v2-design.md)
 - [迁移状态与验证结果](docs/migration-status.md)

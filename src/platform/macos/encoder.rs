@@ -116,6 +116,7 @@ impl VideoToolboxEncoder {
         self.hardware
     }
 
+    #[allow(dead_code)]
     pub(crate) fn backend(&self) -> Backend {
         Backend::VideoToolbox
     }

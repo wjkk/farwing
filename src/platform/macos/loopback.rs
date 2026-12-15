@@ -9,10 +9,10 @@ use std::time::Instant;
 pub(crate) type Samples = Arc<dyn Fn([f32; BLOCK * 2], Instant) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum Leave {
     Nothing,
     Calls,
-    #[allow(dead_code)]
     Process(u32),
 }
 
@@ -57,6 +57,7 @@ impl Devices {
         }
     }
 
+    #[allow(dead_code)]
     pub fn list(&self) -> Result<Vec<Endpoint>> {
         Ok(vec![Endpoint {
             id: "macos-system-audio".to_owned(),

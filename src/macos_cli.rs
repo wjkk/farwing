@@ -449,6 +449,16 @@ pub async fn host(
             stop_ctrl_c.cancel();
         }
     });
+    let stop_term = stop.clone();
+    tokio::spawn(async move {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            if sigterm.recv().await.is_some() {
+                stop_term.cancel();
+            }
+        }
+    });
     if let Some(secs) = seconds {
         let stop_timer = stop.clone();
         tokio::spawn(async move {
@@ -501,6 +511,104 @@ pub fn connect(
         anyhow::bail!("请指定目标设备 ID/别名，或使用 --direct <host[:port]> 直连");
     };
     run_viewer_window(connect_target)
+}
+
+pub fn service_install(
+    serverless: bool,
+    port: Option<u16>,
+    binary: Option<&Path>,
+    no_start: bool,
+) -> Result<()> {
+    use crate::platform::macos::service;
+
+    let resolved = service::resolve_binary(binary)?;
+    if !service::is_app_bundle_binary(&resolved) {
+        eprintln!(
+            "提示：当前可执行文件不在 .app 应用包内（{}）。\n\
+             生产环境建议使用打包签名后的 /Applications/Farwing.app/Contents/MacOS/Farwing，\
+             以避免重新编译后触发 macOS 钥匙串/录屏重新授权。",
+            resolved.display()
+        );
+    }
+    let opts = service::InstallOptions {
+        binary: resolved.clone(),
+        profile: crate::product::profile().to_owned(),
+        serverless,
+        port,
+        no_start,
+    };
+    let st = service::install(&opts)?;
+    println!("已安装 macOS LaunchAgent：{}", st.label);
+    println!("  plist    : {}", st.plist_path.display());
+    println!("  binary   : {}", resolved.display());
+    println!("  loaded   : {}", st.loaded);
+    if let Some(pid) = st.pid {
+        println!("  pid      : {pid}");
+    }
+    println!("  logs     : {}", st.stdout_log.display());
+    Ok(())
+}
+
+pub fn service_uninstall() -> Result<()> {
+    let removed = crate::platform::macos::service::uninstall()?;
+    if removed {
+        println!(
+            "已停止并卸载 macOS LaunchAgent：{}",
+            crate::platform::macos::service::label()
+        );
+    } else {
+        println!(
+            "未检测到已安装的 LaunchAgent：{}",
+            crate::platform::macos::service::label()
+        );
+    }
+    Ok(())
+}
+
+pub fn service_start() -> Result<()> {
+    let st = crate::platform::macos::service::start()?;
+    println!(
+        "已启动 LaunchAgent {}（state={}, pid={}）",
+        st.label,
+        st.state.as_deref().unwrap_or("unknown"),
+        st.pid.map_or_else(|| "-".to_owned(), |p| p.to_string())
+    );
+    Ok(())
+}
+
+pub fn service_stop() -> Result<()> {
+    let stopped = crate::platform::macos::service::stop()?;
+    if stopped {
+        println!(
+            "已停止 LaunchAgent：{}",
+            crate::platform::macos::service::label()
+        );
+    } else {
+        println!(
+            "LaunchAgent 当前未运行：{}",
+            crate::platform::macos::service::label()
+        );
+    }
+    Ok(())
+}
+
+pub fn service_status() -> Result<()> {
+    let st = crate::platform::macos::service::status()?;
+    println!("LaunchAgent : {}", st.label);
+    println!("  installed : {}", st.installed);
+    println!("  loaded    : {}", st.loaded);
+    println!("  state     : {}", st.state.as_deref().unwrap_or("stopped"));
+    println!(
+        "  pid       : {}",
+        st.pid.map_or_else(|| "-".to_owned(), |p| p.to_string())
+    );
+    if let Some(code) = &st.last_exit_code {
+        println!("  last_exit : {code}");
+    }
+    println!("  plist     : {}", st.plist_path.display());
+    println!("  stdout    : {}", st.stdout_log.display());
+    println!("  stderr    : {}", st.stderr_log.display());
+    Ok(())
 }
 
 #[cfg(test)]

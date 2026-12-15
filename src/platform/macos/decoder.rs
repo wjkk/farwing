@@ -19,6 +19,7 @@ unsafe extern "C" {
         out_height: *mut u32,
         out_hardware: *mut bool,
     ) -> i32;
+    #[cfg(test)]
     fn fw_cv_pixel_buffer_inspect(
         cv_pixel_buffer: *mut c_void,
         out_width: *mut u32,
@@ -30,6 +31,7 @@ unsafe extern "C" {
 
 pub(crate) struct VideoToolboxDecoder {
     raw: NonNull<c_void>,
+    #[allow(dead_code)]
     codec: VideoCodec,
     hardware: bool,
 }
@@ -52,6 +54,7 @@ impl VideoToolboxDecoder {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn codec(&self) -> VideoCodec {
         self.codec
     }
@@ -101,6 +104,7 @@ impl Drop for VideoToolboxDecoder {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PixelBufferInfo {
     pub width: u32,
@@ -109,6 +113,7 @@ pub(crate) struct PixelBufferInfo {
     pub has_nonzero_luma: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_pixel_buffer(buf: &CvPixelBuffer) -> Option<PixelBufferInfo> {
     let mut width = 0u32;
     let mut height = 0u32;

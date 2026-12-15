@@ -15,6 +15,7 @@ pub(crate) mod loopback;
 pub(crate) mod metal_view;
 pub(crate) mod network_watch;
 pub(crate) mod route;
+pub(crate) mod service;
 pub(crate) mod source;
 pub(crate) mod tcc;
 pub(crate) mod transfer;
