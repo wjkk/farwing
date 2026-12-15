@@ -508,6 +508,8 @@ pub(crate) struct ActiveViewer {
     auto_control_pending: bool,
     window_focused: bool,
     relative_mouse: bool,
+    pressed_buttons: u32,
+    pressed_keys: std::collections::HashSet<u32>,
     auto_unlock_attempted: bool,
     unlock_in_progress: Arc<AtomicBool>,
     unlock_drawer_open: bool,
@@ -570,6 +572,8 @@ impl ActiveViewer {
             auto_control_pending: true,
             window_focused: true,
             relative_mouse: false,
+            pressed_buttons: 0,
+            pressed_keys: std::collections::HashSet::new(),
             auto_unlock_attempted: false,
             unlock_in_progress: Arc::new(AtomicBool::new(false)),
             unlock_drawer_open: false,
@@ -732,6 +736,7 @@ impl ActiveViewer {
             self.controlling = true;
             self.auto_control_pending = false;
         }
+        self.maybe_confirm_neutral(&sc);
         if self
             .unlock_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -799,6 +804,15 @@ impl ActiveViewer {
         self.trigger_unlock(cred.password, true);
     }
 
+    fn maybe_confirm_neutral(&self, sc: &StreamControlHandle) {
+        if sc.mouse().waiting_for_neutral()
+            && self.pressed_buttons == 0
+            && self.pressed_keys.is_empty()
+        {
+            sc.mouse().confirm_neutral(sc.mouse().activation_generation());
+        }
+    }
+
     fn maybe_auto_enable_control(&mut self, has_frame: bool) {
         if !has_frame || !self.auto_control_pending || !self.window_focused {
             return;
@@ -816,6 +830,7 @@ impl ActiveViewer {
             let _ = sc.set_mouse_mode(mode);
         }
         if sc.mouse().mode() != MouseMode::View {
+            self.maybe_confirm_neutral(&sc);
             self.controlling = true;
             self.auto_control_pending = false;
         }
@@ -823,6 +838,7 @@ impl ActiveViewer {
 
     fn sync_control_state(&mut self) -> bool {
         if let Some((sc, _)) = self.current_screen_id() {
+            self.maybe_confirm_neutral(&sc);
             self.controlling = sc.mouse().mode() != MouseMode::View;
         } else {
             self.controlling = false;
@@ -847,6 +863,7 @@ impl ActiveViewer {
             self.controlling = true;
             self.auto_control_pending = false;
         }
+        self.maybe_confirm_neutral(&sc);
         match sc.mouse().system_command(INPUT_OWNER, SystemCommand::Sas) {
             Ok(()) => self.set_hud_notice("已发送 Ctrl+Alt+Del"),
             Err(error) => self.set_hud_notice(format!("发送 Ctrl+Alt+Del 失败：{error:#}")),
@@ -878,6 +895,9 @@ impl ActiveViewer {
         };
         match sc.set_mouse_mode(mode) {
             Ok(()) => {
+                if next {
+                    self.maybe_confirm_neutral(&sc);
+                }
                 self.controlling = next;
             }
             Err(error) => {
@@ -1272,23 +1292,33 @@ impl ActiveViewer {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if !consumed && self.controlling {
-                    let mask = match button {
-                        MouseButton::Left => Some(BUTTONS[0]),
-                        MouseButton::Right => Some(BUTTONS[1]),
-                        MouseButton::Middle => Some(BUTTONS[2]),
-                        MouseButton::Back => Some(BUTTONS[3]),
-                        MouseButton::Forward => Some(BUTTONS[4]),
-                        MouseButton::Other(_) => None,
-                    };
-                    if let (Some(mask), Some((sc, _))) = (mask, self.current_screen_id()) {
-                        sc.mouse()
-                            .button(INPUT_OWNER, mask, *state == ElementState::Pressed);
+                let mask = match button {
+                    MouseButton::Left => Some(BUTTONS[0]),
+                    MouseButton::Right => Some(BUTTONS[1]),
+                    MouseButton::Middle => Some(BUTTONS[2]),
+                    MouseButton::Back => Some(BUTTONS[3]),
+                    MouseButton::Forward => Some(BUTTONS[4]),
+                    MouseButton::Other(_) => None,
+                };
+                if let Some(mask) = mask {
+                    let pressed = *state == ElementState::Pressed;
+                    if pressed {
+                        if !consumed {
+                            self.pressed_buttons |= mask;
+                        }
+                    } else {
+                        self.pressed_buttons &= !mask;
+                    }
+                    if (!consumed || !pressed)
+                        && self.sync_control_state()
+                        && let Some((sc, _)) = self.current_screen_id()
+                    {
+                        sc.mouse().button(INPUT_OWNER, mask, pressed);
                     }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !consumed && self.controlling {
+                if !consumed && self.sync_control_state() {
                     let (dx, dy) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => {
                             ((x * 120.0).round() as i32, (y * 120.0).round() as i32)
@@ -1305,26 +1335,34 @@ impl ActiveViewer {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                // Never forward local keystrokes while the unlock password drawer is open.
-                if !self.unlock_drawer_open
-                    && (self.is_streaming() || !consumed)
-                    && self.sync_control_state()
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(usage) = winit_keycode_to_hid(code)
                 {
-                    if let PhysicalKey::Code(code) = event.physical_key
-                        && let Some(usage) = winit_keycode_to_hid(code)
+                    let pressed = event.state == ElementState::Pressed;
+                    let forward_allowed = !self.unlock_drawer_open && (self.is_streaming() || !consumed);
+                    if pressed {
+                        if forward_allowed {
+                            self.pressed_keys.insert(usage);
+                        }
+                    } else {
+                        self.pressed_keys.remove(&usage);
+                    }
+                    if (forward_allowed || !pressed)
+                        && self.sync_control_state()
                         && let Some((sc, _)) = self.current_screen_id()
                     {
-                        sc.mouse()
-                            .key(INPUT_OWNER, usage, event.state == ElementState::Pressed);
+                        sc.mouse().key(INPUT_OWNER, usage, pressed);
                     }
                 }
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = *focused;
-                if !*focused
-                    && let Some((sc, _)) = self.current_screen_id()
-                {
-                    sc.mouse().pause_owner(INPUT_OWNER);
+                if !*focused {
+                    self.pressed_buttons = 0;
+                    self.pressed_keys.clear();
+                    if let Some((sc, _)) = self.current_screen_id() {
+                        sc.mouse().pause_owner(INPUT_OWNER);
+                    }
                 }
             }
             _ => {}
@@ -1791,6 +1829,38 @@ mod tests {
             distinct_cjk_uvs.len() >= 9,
             "expected distinct rasterized CJK glyphs in font atlas, got only {}",
             distinct_cjk_uvs.len()
+        );
+    }
+
+    #[test]
+    fn remote_input_confirms_neutral_before_accepting_keys_and_sas() {
+        let input = crate::features::remote_input::RemoteInput::default();
+        input.set_keyboard_platform(farwing_protocol::Platform::Windows);
+        input.set_ready(true);
+        input.enable(MouseMode::Smart, false).expect("enable Smart mouse mode");
+        assert!(input.waiting_for_neutral(), "enable must enter waiting_for_neutral");
+        assert!(
+            input.system_command(INPUT_OWNER, SystemCommand::Sas).is_err(),
+            "SAS must be rejected before confirm_neutral"
+        );
+        let key_a = winit_keycode_to_hid(winit::keyboard::KeyCode::KeyA).expect("KeyA HID");
+        assert!(
+            !input.key(INPUT_OWNER, key_a, true),
+            "keys must be rejected before confirm_neutral"
+        );
+
+        input.confirm_neutral(input.activation_generation());
+        assert!(!input.waiting_for_neutral(), "confirm_neutral must clear neutral gate");
+        input
+            .system_command(INPUT_OWNER, SystemCommand::Sas)
+            .expect("SAS must succeed after confirm_neutral");
+        assert!(
+            input.key(INPUT_OWNER, key_a, true),
+            "keys must be accepted after confirm_neutral"
+        );
+        assert!(
+            input.key(INPUT_OWNER, key_a, false),
+            "key release must be accepted"
         );
     }
 }

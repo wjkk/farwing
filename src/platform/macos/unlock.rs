@@ -14,9 +14,10 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const SERVICE: &str = "farwing.unlock";
-const HID_ENTER: u32 = 0x28;
-const HID_SPACE: u32 = 0x2C;
-const HID_LEFT_SHIFT: u32 = 0xE1;
+const K: u32 = 0x0007_0000;
+const HID_ENTER: u32 = K | 0x28;
+const HID_SPACE: u32 = K | 0x2C;
+const HID_LEFT_SHIFT: u32 = K | 0xE1;
 const MAX_PASSWORD_LEN: usize = 256;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,13 +116,14 @@ pub(crate) fn delete(host_key: &str) -> Result<()> {
     vault::write(&vault::key(SERVICE, host_key), None)
 }
 
-/// Map a printable US-ASCII character (`0x20..=0x7E`) to `(usb_hid_usage, shift_needed)`.
+/// Map a printable US-ASCII character (`0x20..=0x7E`) to `(usb_hid_usage, shift_needed)`
+/// using Farwing Input v2's `(0x07 << 16) | id` encoding.
 pub(crate) fn ascii_to_hid(ch: char) -> Option<(u32, bool)> {
     if !ch.is_ascii() {
         return None;
     }
     let b = ch as u8;
-    let pair = match b {
+    let (id, shift) = match b {
         b'a'..=b'z' => (0x04 + u32::from(b - b'a'), false),
         b'A'..=b'Z' => (0x04 + u32::from(b - b'A'), true),
         b'1'..=b'9' => (0x1E + u32::from(b - b'1'), false),
@@ -136,7 +138,7 @@ pub(crate) fn ascii_to_hid(ch: char) -> Option<(u32, bool)> {
         b'*' => (0x25, true),
         b'(' => (0x26, true),
         b')' => (0x27, true),
-        b' ' => (HID_SPACE, false),
+        b' ' => (0x2C, false),
         b'-' => (0x2D, false),
         b'_' => (0x2D, true),
         b'=' => (0x2E, false),
@@ -161,7 +163,7 @@ pub(crate) fn ascii_to_hid(ch: char) -> Option<(u32, bool)> {
         b'?' => (0x38, true),
         _ => return None,
     };
-    Some(pair)
+    Some((K | id, shift))
 }
 
 fn sleep_checked(
@@ -275,23 +277,39 @@ mod tests {
 
     #[test]
     fn all_printable_ascii_chars_map_to_valid_hid_usages() {
+        let input = crate::features::remote_input::RemoteInput::default();
+        input.set_keyboard_platform(farwing_protocol::Platform::Windows);
+        input.set_ready(true);
+        input
+            .enable(crate::features::remote_input::MouseMode::Smart, false)
+            .expect("enable Smart mouse mode");
+        input.confirm_neutral(input.activation_generation());
+
         for b in 0x20u8..=0x7Eu8 {
             let ch = b as char;
             let mapped = ascii_to_hid(ch);
             assert!(mapped.is_some(), "missing HID mapping for ASCII {:?}", ch);
             let (usage, _) = mapped.unwrap();
             assert!(
-                (0x04..=0x38).contains(&usage),
+                ((K | 0x04)..=(K | 0x38)).contains(&usage),
                 "unexpected HID usage {usage:#x} for {:?}",
                 ch
             );
+            assert!(
+                input.key(1, usage, true) && input.key(1, usage, false),
+                "RemoteInput rejected HID usage {usage:#x} for {:?}",
+                ch
+            );
         }
-        assert_eq!(ascii_to_hid('a'), Some((0x04, false)));
-        assert_eq!(ascii_to_hid('A'), Some((0x04, true)));
-        assert_eq!(ascii_to_hid('1'), Some((0x1E, false)));
-        assert_eq!(ascii_to_hid('!'), Some((0x1E, true)));
-        assert_eq!(ascii_to_hid('0'), Some((0x27, false)));
-        assert_eq!(ascii_to_hid(')'), Some((0x27, true)));
+        assert!(input.key(1, HID_LEFT_SHIFT, true) && input.key(1, HID_LEFT_SHIFT, false));
+        assert!(input.key(1, HID_ENTER, true) && input.key(1, HID_ENTER, false));
+        assert!(input.key(1, HID_SPACE, true) && input.key(1, HID_SPACE, false));
+        assert_eq!(ascii_to_hid('a'), Some((K | 0x04, false)));
+        assert_eq!(ascii_to_hid('A'), Some((K | 0x04, true)));
+        assert_eq!(ascii_to_hid('1'), Some((K | 0x1E, false)));
+        assert_eq!(ascii_to_hid('!'), Some((K | 0x1E, true)));
+        assert_eq!(ascii_to_hid('0'), Some((K | 0x27, false)));
+        assert_eq!(ascii_to_hid(')'), Some((K | 0x27, true)));
         assert_eq!(ascii_to_hid(' '), Some((HID_SPACE, false)));
         assert_eq!(ascii_to_hid('中'), None);
         assert_eq!(ascii_to_hid('\n'), None);
