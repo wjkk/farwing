@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 /// Brand and directory name (`%LOCALAPPDATA%\Farwing`, `Local\Farwing.*`).
@@ -21,8 +22,23 @@ pub const PRODUCT_NAME: &str = "Farwing";
 pub const CLIENT_NAME: &str = "Farwing Client";
 /// Lowercase identifier prefix (credential service names and similar keys).
 pub const PRODUCT_PREFIX: &str = "farwing";
-/// File name of the application image (`%ProgramFiles%\Farwing\Farwing.exe`).
+/// File name of the application image.
+#[cfg(windows)]
 pub const EXECUTABLE_NAME: &str = "Farwing.exe";
+#[cfg(not(windows))]
+pub const EXECUTABLE_NAME: &str = "Farwing";
+
+/// Wire platform identifier for this build target.
+pub const fn current_platform() -> farwing_protocol::Platform {
+    #[cfg(windows)]
+    {
+        farwing_protocol::Platform::Windows
+    }
+    #[cfg(target_os = "macos")]
+    {
+        farwing_protocol::Platform::Macos
+    }
+}
 /// Machine-wide Windows service (default profile only). Literal copies exist
 /// where `w!` needs a string literal; keep them in sync.
 pub const SERVICE_NAME: &str = "FarwingHostService";
@@ -172,7 +188,9 @@ pub fn shortcut_file_name() -> String {
     format!("{}.lnk", display_name())
 }
 
-/// `%LOCALAPPDATA%`, validated as an absolute directory.
+/// Per-user application data base directory (`%LOCALAPPDATA%` on Windows,
+/// `~/Library/Application Support` on macOS), validated as an absolute path.
+#[cfg(windows)]
 pub fn local_app_data() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -184,8 +202,17 @@ pub fn local_app_data() -> Result<PathBuf> {
         .context(crate::i18n::t().system.local_app_data_unknown)
 }
 
-/// Per-user data root: `%LOCALAPPDATA%\Farwing` for the default profile and
-/// `%LOCALAPPDATA%\Farwing\profiles\<profile>` otherwise.
+#[cfg(target_os = "macos")]
+pub fn local_app_data() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context(crate::i18n::t().system.local_app_data_unknown)?;
+    Ok(home.join("Library").join("Application Support"))
+}
+
+/// Per-user data root: `<local_app_data>/Farwing` for the default profile and
+/// `<local_app_data>/Farwing/profiles/<profile>` otherwise.
 pub fn local_data_dir() -> Result<PathBuf> {
     let base = local_app_data()?.join(PRODUCT_NAME);
     Ok(if is_default_profile() {
@@ -195,14 +222,22 @@ pub fn local_data_dir() -> Result<PathBuf> {
     })
 }
 
-/// Machine scope `%ProgramData%\Farwing`. Owned by the machine-wide service,
-/// so it is only meaningful for the default profile.
+/// Machine scope (`%ProgramData%\Farwing` on Windows,
+/// `/Library/Application Support/Farwing` on macOS). Owned by the machine-wide
+/// service, so it is only meaningful for the default profile.
+#[cfg(windows)]
 pub fn program_data_dir() -> Result<PathBuf> {
     Ok(known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData)
         .context(crate::i18n::t().system.program_data_unknown)?
         .join(PRODUCT_NAME))
 }
 
+#[cfg(target_os = "macos")]
+pub fn program_data_dir() -> Result<PathBuf> {
+    Ok(PathBuf::from("/Library/Application Support").join(PRODUCT_NAME))
+}
+
+#[cfg(windows)]
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     use windows::Win32::{
         System::Com::CoTaskMemFree,
@@ -302,6 +337,7 @@ impl WideName {
         self.cell
             .get_or_init(|| (self.make)().encode_utf16().chain(Some(0)).collect())
     }
+    #[cfg(windows)]
     pub fn pcwstr(&self) -> PCWSTR {
         PCWSTR(self.wide().as_ptr())
     }
@@ -337,5 +373,18 @@ mod tests {
         assert!(parse(&["--profile"]).is_err());
         assert!(parse(&["--profile", "a", "--profile", "b"]).is_err());
         assert_eq!(parse(&["--profiles", "x"]).unwrap(), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_paths_and_platform() {
+        assert_eq!(current_platform(), farwing_protocol::Platform::Macos);
+        let local = local_data_dir().unwrap();
+        assert!(local.is_absolute());
+        assert!(local.ends_with("Library/Application Support/Farwing"));
+        assert_eq!(
+            program_data_dir().unwrap(),
+            PathBuf::from("/Library/Application Support/Farwing")
+        );
     }
 }

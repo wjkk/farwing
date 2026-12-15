@@ -95,3 +95,18 @@ impl Drop for Receiver {
         unsafe { ou_neteq_destroy(self.0.as_ptr()) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neteq_receiver_creates_and_pulls_pcm_block() {
+        let mut rx = Receiver::new().expect("NetEq FFI create failed");
+        assert!(rx.set_minimum_delay(20));
+        let mut pcm = [1.0f32; super::super::BLOCK * 2];
+        let mut stats = Statistics::default();
+        rx.block(&mut pcm, &mut stats).expect("NetEq FFI block pull failed");
+        assert!(stats.output_samples >= super::super::BLOCK as u64);
+    }
+}

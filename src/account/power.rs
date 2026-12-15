@@ -3,12 +3,7 @@ use crate::account::api::DeviceInfo;
 use crate::i18n::t;
 use anyhow::{Result, bail};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PowerAction {
-    Wake,
-    Shutdown,
-    Reboot,
-}
+pub(crate) use crate::i18n::settings::PowerAction;
 
 impl PowerAction {
     pub fn label(self) -> &'static str {

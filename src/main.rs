@@ -1,22 +1,64 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(
     non_snake_case,
     reason = "The executable uses the Farwing product name."
 )]
 
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    use clap::{Parser, Subcommand};
+
+    #[derive(Parser)]
+    #[command(
+        name = "Farwing",
+        version,
+        about = "Farwing Client (macOS — Phase 0 foundation)"
+    )]
+    struct MacCli {
+        #[arg(long, global = true, value_name = "NAME")]
+        profile: Option<String>,
+        #[command(subcommand)]
+        command: Option<MacCommands>,
+    }
+
+    #[derive(Subcommand)]
+    enum MacCommands {
+        /// Probe native macOS hardware, network route, paths, and WebRTC NetEq FFI
+        Probe,
+    }
+
+    let cli = MacCli::parse();
+    farwing::product::init_profile(cli.profile.as_deref())?;
+    match cli.command.unwrap_or(MacCommands::Probe) {
+        MacCommands::Probe => farwing::macos_probe::print_summary(),
+    }
+}
+
+#[cfg(windows)]
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use anyhow::Result;
+#[cfg(windows)]
 use clap::{Parser, Subcommand};
+#[cfg(windows)]
 use farwing::account::api;
+#[cfg(windows)]
 use farwing::account::client::AuthenticatedClient;
+#[cfg(windows)]
 use farwing::account::login;
+#[cfg(windows)]
 use farwing::application::app;
+#[cfg(windows)]
 use farwing::diagnostics::logging;
+#[cfg(windows)]
 use farwing::media;
+#[cfg(windows)]
 use farwing::product;
+#[cfg(windows)]
 use farwing::session::controller;
 
+#[cfg(windows)]
 #[derive(Parser)]
 #[command(
     name = "Farwing",
@@ -39,6 +81,7 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum Commands {
     #[command(hide = true)]
@@ -291,6 +334,7 @@ enum Commands {
     },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum DevCameraAction {
     /// 列出摄像头、支持的格式、默认格式与画面调整项（JSON）
@@ -324,6 +368,7 @@ enum DevCameraAction {
     },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum DevAction {
     /// 通过端口转发服务运行一条规则并输出状态
@@ -497,6 +542,7 @@ enum DevAction {
     },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum FriendAction {
     /// 列出好友与待处理的申请
@@ -513,6 +559,7 @@ enum FriendAction {
     Remove { user_id: String },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum GrantAction {
     /// 显示给某位好友的授权
@@ -532,6 +579,7 @@ enum GrantAction {
     },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum TrustedAction {
     /// 列出本机信任的设备，以及信任本机的设备
@@ -556,6 +604,7 @@ enum TrustedAction {
     Grant { device_id: String, grants: String },
 }
 
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum ServerAction {
     /// 保存服务器地址（可选固定证书指纹或导入自定义 CA）
@@ -575,6 +624,7 @@ enum ServerAction {
     Probe { address: String },
 }
 
+#[cfg(windows)]
 fn main() -> Result<()> {
     // The profile selects every per-user directory, credential and named object,
     // so resolve it from the raw arguments before bootstrap, clap or logging run.
@@ -1131,6 +1181,7 @@ fn main() -> Result<()> {
     result
 }
 
+#[cfg(windows)]
 fn attach_parent_console() {
     use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
@@ -1140,6 +1191,7 @@ fn attach_parent_console() {
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+#[cfg(windows)]
 async fn connect_device(
     device: Option<String>,
     options: media::ConnectionMediaOptions,
@@ -1153,6 +1205,7 @@ async fn connect_device(
     .await
 }
 
+#[cfg(windows)]
 async fn print_devices() -> Result<()> {
     let client = AuthenticatedClient::from_saved_session()?;
     let devices = client.list_devices().await;
@@ -1189,6 +1242,7 @@ async fn print_devices() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn print_device(index: Option<usize>, device: &api::DeviceInfo) {
     let prefix = index.map_or_else(|| "  ".to_owned(), |value| format!("  [{value}] "));
     println!(

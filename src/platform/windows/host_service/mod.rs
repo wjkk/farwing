@@ -6,7 +6,7 @@ pub(crate) mod requests;
 mod sas_policy;
 pub(crate) mod service;
 
-pub(crate) mod activity;
+pub(crate) use crate::platform::activity;
 pub(crate) mod resident;
 pub(crate) mod startup;
 pub(crate) mod user_backend;

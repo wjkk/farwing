@@ -99,10 +99,12 @@ impl DecoderPreference {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn resolve_gpu(id: Option<GpuId>) -> Option<u64> {
     let id = id?;
     resolve_gpu_from(id, &crate::platform::capture::encoding_adapters().ok()?)
 }
+#[cfg(windows)]
 pub(crate) fn resolve_gpu_from(
     id: GpuId,
     adapters: &[crate::platform::capture::EncodingAdapter],

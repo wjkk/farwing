@@ -632,7 +632,9 @@ impl Drop for Engine {
 struct Renderer {
     engine: Engine,
     /// Where the call's blocks go, with this callback's output gain.
+    #[cfg(windows)]
     published: Option<&'static crate::platform::windows::call_sound::Writer>,
+    #[cfg(windows)]
     gain: f32,
     resampler: Option<dsp::Resampler>,
     input: [f32; BLOCK * 2],
@@ -649,6 +651,7 @@ impl Renderer {
             "{}",
             (crate::i18n::t().session.audio_output_rate_unsupported)(rate)
         );
+        #[cfg(windows)]
         let published = if shared.call.load(Ordering::Acquire) {
             crate::platform::windows::call_sound::writer()
         } else {
@@ -656,7 +659,9 @@ impl Renderer {
         };
         Ok(Self {
             engine: Engine::new(shared)?,
+            #[cfg(windows)]
             published,
+            #[cfg(windows)]
             gain: 1.0,
             resampler: if rate == RATE {
                 None
@@ -676,6 +681,7 @@ impl Renderer {
             if self.input_offset == self.input.len() {
                 self.engine.block(&mut self.input)?;
                 self.input_offset = 0;
+                #[cfg(windows)]
                 if let Some(writer) = self.published {
                     writer.push(&self.input, self.gain);
                 }
@@ -702,6 +708,7 @@ impl Renderer {
     }
 
     /// 48 kHz frames produced but not yet handed to the device.
+    #[cfg(windows)]
     fn unconsumed(&self) -> u64 {
         ((self.input.len() - self.input_offset) / 2) as u64
     }
@@ -710,11 +717,13 @@ impl Renderer {
 /// An open output stream; a call output's ends its published sound.
 struct Playing {
     _stream: cpal::Stream,
+    #[cfg(windows)]
     call: bool,
 }
 
 impl Drop for Playing {
     fn drop(&mut self) {
+        #[cfg(windows)]
         if self.call
             && let Some(writer) = crate::platform::windows::call_sound::writer()
         {
@@ -732,13 +741,14 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     let channels = config.channels as usize;
     ensure!(channels > 0, "{}", crate::i18n::t().session.audio_output_no_channels);
     let mut renderer = Renderer::new(Arc::clone(&shared), config.sample_rate)?;
+    #[cfg(windows)]
     let published = renderer.published;
     let errors = Arc::clone(&shared);
     let decode_failed = Arc::clone(&failed);
     let stream = device
         .build_output_stream(
             *config,
-            move |output: &mut [T], info: &cpal::OutputCallbackInfo| {
+            move |output: &mut [T], _info: &cpal::OutputCallbackInfo| {
                 shared.callbacks.fetch_add(1, Ordering::Relaxed);
                 let bits = shared.settings.load(Ordering::Relaxed);
                 let gain = if bits & 256 != 0
@@ -749,8 +759,9 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 } else {
                     (bits & 255) as f32 / 100.0
                 };
+                #[cfg(windows)]
                 if let Some(writer) = renderer.published {
-                    let time = info.timestamp().callback.duration_since(cpal::StreamInstant::ZERO);
+                    let time = _info.timestamp().callback.duration_since(cpal::StreamInstant::ZERO);
                     writer.anchor((time.as_nanos() / 100) as u64, renderer.unconsumed());
                     renderer.gain = if shared.session_muted.load(Ordering::Relaxed) { 0.0 } else { gain };
                 }
@@ -801,8 +812,10 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
         .context(crate::i18n::t().session.audio_output_open_failed)?;
     let playing = Playing {
         _stream: stream,
+        #[cfg(windows)]
         call: published.is_some(),
     };
+    #[cfg(windows)]
     if let Some(writer) = published {
         writer.begin(device.id().map(|id| id.id().to_owned()).unwrap_or_default().as_str());
     }
@@ -833,6 +846,7 @@ fn open_output(
 
 /// This process's default audio session on output `id` (the one its streams
 /// join): named for the volume mixer, and its volume control.
+#[cfg(windows)]
 fn mixer_session(id: &str) -> Option<windows::Win32::Media::Audio::ISimpleAudioVolume> {
     use windows::Win32::Media::Audio::{IAudioSessionManager, IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
@@ -853,6 +867,7 @@ fn mixer_session(id: &str) -> Option<windows::Win32::Media::Audio::ISimpleAudioV
 }
 
 /// Sets this process's mixer volume and mute on output `id` (`dev call-sound`).
+#[cfg(windows)]
 pub(crate) fn set_mixer(id: &str, volume: f32, mute: bool) {
     // SAFETY: COM for the calling thread.
     unsafe {
@@ -877,6 +892,7 @@ fn output_worker(shared: Arc<Shared>) {
     // DeviceNotAvailable to the error callback. Wake this owner immediately;
     // the periodic check is only a fallback while no stream can report events.
     let _ = shared.output_thread.set(std::thread::current());
+    #[cfg(windows)]
     // SAFETY: COM for this thread (the session's volume below).
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
@@ -886,7 +902,9 @@ fn output_worker(shared: Arc<Shared>) {
     let mut stream = None;
     // This process's session on the open output, as the volume mixer sets
     // it, and the slider last seen.
+    #[cfg(windows)]
     let mut session: Option<windows::Win32::Media::Audio::ISimpleAudioVolume> = None;
+    #[cfg(windows)]
     let mut slider: Option<f32> = None;
     let mut current_id = None;
     let mut current_selection = None;
@@ -1002,10 +1020,13 @@ fn output_worker(shared: Arc<Shared>) {
                         // limit is local to device reselection.
                         failures = 0;
                         stream = Some(output);
-                        session = device
-                            .as_ref()
-                            .and_then(|d| d.id().ok())
-                            .and_then(|id| mixer_session(id.id()));
+                        #[cfg(windows)]
+                        {
+                            session = device
+                                .as_ref()
+                                .and_then(|d| d.id().ok())
+                                .and_then(|id| mixer_session(id.id()));
+                        }
                         let name = device
                             .as_ref()
                             .and_then(|device| device.description().ok())
@@ -1041,27 +1062,34 @@ fn output_worker(shared: Arc<Shared>) {
         } else {
             lost_since = None;
         }
-        if stream.is_none() {
-            session = None;
-            slider = None;
-        }
-        if let Some(volume) = &session {
-            // SAFETY: plain queries of the session's volume.
-            let (muted, level) = unsafe {
-                (volume.GetMute().is_ok_and(|m| m.as_bool()), volume.GetMasterVolume().ok())
-            };
-            shared.session_muted.store(muted, Ordering::Relaxed);
-            // The slider's curve is the mixer's own: a move is told, and
-            // the loopback's canceller learns the new gain.
-            if level.is_some() && slider.is_some_and(|s| level.is_some_and(|l| (l - s).abs() > 0.001)) {
-                if shared.call.load(Ordering::Relaxed)
-                    && let Some(writer) = crate::platform::windows::call_sound::writer()
-                {
-                    writer.mixer_moved();
-                }
+        #[cfg(windows)]
+        {
+            if stream.is_none() {
+                session = None;
+                slider = None;
             }
-            slider = level.or(slider);
-        } else {
+            if let Some(volume) = &session {
+                // SAFETY: plain queries of the session's volume.
+                let (muted, level) = unsafe {
+                    (volume.GetMute().is_ok_and(|m| m.as_bool()), volume.GetMasterVolume().ok())
+                };
+                shared.session_muted.store(muted, Ordering::Relaxed);
+                // The slider's curve is the mixer's own: a move is told, and
+                // the loopback's canceller learns the new gain.
+                if level.is_some() && slider.is_some_and(|s| level.is_some_and(|l| (l - s).abs() > 0.001)) {
+                    if shared.call.load(Ordering::Relaxed)
+                        && let Some(writer) = crate::platform::windows::call_sound::writer()
+                    {
+                        writer.mixer_moved();
+                    }
+                }
+                slider = level.or(slider);
+            } else {
+                shared.session_muted.store(false, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(windows))]
+        {
             shared.session_muted.store(false, Ordering::Relaxed);
         }
         // A call follows the mixer closely (a mute within 20 ms): its sound

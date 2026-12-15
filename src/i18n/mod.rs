@@ -107,7 +107,8 @@ pub(crate) fn set(language: Language) {
     );
 }
 
-/// Windows' display language: Chinese reads 简体中文, anything else English.
+/// OS display language: Chinese reads 简体中文, anything else English.
+#[cfg(windows)]
 pub(crate) fn system_language() -> Language {
     // SAFETY: no arguments; returns the user's UI language ID.
     let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
@@ -116,6 +117,69 @@ pub(crate) fn system_language() -> Language {
         Language::ZhCn
     } else {
         Language::En
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn system_language() -> Language {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("C") && !trimmed.eq_ignore_ascii_case("POSIX") {
+                return if trimmed.to_ascii_lowercase().starts_with("zh") {
+                    Language::ZhCn
+                } else {
+                    Language::En
+                };
+            }
+        }
+    }
+    if macos_preferred_language_is_chinese().unwrap_or(false) {
+        Language::ZhCn
+    } else {
+        Language::En
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_preferred_language_is_chinese() -> Option<bool> {
+    use std::ffi::{CStr, c_char, c_void};
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> *const c_void;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    // SAFETY: CoreFoundation retains the returned array; we release it before returning.
+    unsafe {
+        let langs = CFLocaleCopyPreferredLanguages();
+        if langs.is_null() {
+            return None;
+        }
+        let result = if CFArrayGetCount(langs) > 0 {
+            let first = CFArrayGetValueAtIndex(langs, 0);
+            let mut buf = [0 as c_char; 64];
+            if !first.is_null()
+                && CFStringGetCString(first, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) != 0
+            {
+                let tag = CStr::from_ptr(buf.as_ptr()).to_string_lossy();
+                Some(tag.to_ascii_lowercase().starts_with("zh"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CFRelease(langs);
+        result
     }
 }
 
@@ -223,6 +287,28 @@ pub(crate) fn messages(language: Language) -> &'static Messages {
     match language {
         Language::ZhCn => &ZH_CN,
         Language::En => &EN,
+    }
+}
+
+/// Display label of a session capability.
+pub(crate) fn cap_label(cap: &str) -> &'static str {
+    use farwing_protocol::caps;
+    let text = &t().app;
+    match cap {
+        caps::VIEW => text.cap_view,
+        caps::CONTROL => text.cap_control,
+        caps::CLIPBOARD => text.cap_clipboard,
+        caps::FILES => text.cap_files,
+        caps::PORTS => text.cap_ports,
+        caps::POWER => text.cap_power,
+        caps::AUDIO => text.cap_audio,
+        caps::MICROPHONE => text.cap_microphone,
+        caps::DISPLAY => text.cap_display,
+        caps::DIAGNOSTICS => text.cap_diagnostics,
+        caps::ANNOTATION => text.cap_annotation,
+        caps::CAMERA => text.cap_camera,
+        caps::LISTEN => text.cap_listen,
+        _ => text.cap_unknown,
     }
 }
 
