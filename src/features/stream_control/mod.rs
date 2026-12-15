@@ -629,8 +629,14 @@ impl StreamControlHandle {
         &self.diagnostics
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn host_locked(&self) -> Option<bool> {
         lock(&self.shared).host_locked
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn control_turn_pending(&self) -> bool {
+        lock(&self.shared).turn_request.is_some()
     }
 
     pub fn snapshot(&self) -> StreamControlSnapshot {

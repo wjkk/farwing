@@ -1782,7 +1782,8 @@ impl MacGuiApp {
         egui_state.handle_platform_output(&win, full_output.platform_output);
         let primitives = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
         presenter.apply_textures_delta(&full_output.textures_delta);
-        let norm_rect = presenter.render(video_frame.as_ref(), &primitives);
+        let top_inset_px = self.viewer.as_ref().map_or(0.0, ActiveViewer::top_inset_px);
+        let norm_rect = presenter.render(video_frame.as_ref(), &primitives, top_inset_px);
         presenter.free_textures(&full_output.textures_delta.free);
 
         if let Some(viewer) = self.viewer.as_mut() {

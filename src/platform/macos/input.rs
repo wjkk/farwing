@@ -191,6 +191,44 @@ fn modifier_bit(usage: u32) -> u64 {
     }
 }
 
+/// Map Farwing Input v2 wire button mask (`1`=Left, `2`=Right, `16`=Middle,
+/// `32`=Back/X1, `64`=Forward/X2) to `(held_bit, down_event, up_event, cg_button)`.
+pub(crate) fn wire_button_to_cg(button: u8) -> Option<(u8, u32, u32, u32)> {
+    match button {
+        1 => Some((
+            1 << 0,
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            K_CG_MOUSE_BUTTON_LEFT,
+        )),
+        2 => Some((
+            1 << 1,
+            K_CG_EVENT_RIGHT_MOUSE_DOWN,
+            K_CG_EVENT_RIGHT_MOUSE_UP,
+            K_CG_MOUSE_BUTTON_RIGHT,
+        )),
+        16 => Some((
+            1 << 2,
+            K_CG_EVENT_OTHER_MOUSE_DOWN,
+            K_CG_EVENT_OTHER_MOUSE_UP,
+            K_CG_MOUSE_BUTTON_CENTER,
+        )),
+        32 => Some((
+            1 << 3,
+            K_CG_EVENT_OTHER_MOUSE_DOWN,
+            K_CG_EVENT_OTHER_MOUSE_UP,
+            3,
+        )),
+        64 => Some((
+            1 << 4,
+            K_CG_EVENT_OTHER_MOUSE_DOWN,
+            K_CG_EVENT_OTHER_MOUSE_UP,
+            4,
+        )),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MacInputInjector {
     cursor_x: f64,
@@ -203,12 +241,19 @@ impl MacInputInjector {
     pub(crate) fn move_absolute(&mut self, x: f64, y: f64) {
         self.cursor_x = x;
         self.cursor_y = y;
-        let (ev_type, btn) = if (self.pressed_buttons & 1) != 0 {
+        let (ev_type, btn) = if (self.pressed_buttons & (1 << 0)) != 0 {
             (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-        } else if (self.pressed_buttons & 2) != 0 {
+        } else if (self.pressed_buttons & (1 << 1)) != 0 {
             (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
         } else if self.pressed_buttons != 0 {
-            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+            let other_btn = if (self.pressed_buttons & (1 << 2)) != 0 {
+                K_CG_MOUSE_BUTTON_CENTER
+            } else if (self.pressed_buttons & (1 << 3)) != 0 {
+                3
+            } else {
+                4
+            };
+            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, other_btn)
         } else {
             (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
         };
@@ -219,27 +264,17 @@ impl MacInputInjector {
         self.move_absolute(self.cursor_x + f64::from(dx), self.cursor_y + f64::from(dy));
     }
 
+    /// Inject a Farwing Input v2 mouse button edge (`1`=L, `2`=R, `16`=M, `32`=X1, `64`=X2).
     pub(crate) fn mouse_button(&mut self, button: u8, down: bool) {
-        let bit = 1u8.checked_shl(u32::from(button)).unwrap_or(0);
+        let Some((bit, down_ev, up_ev, cg_btn)) = wire_button_to_cg(button) else {
+            return;
+        };
         if down {
             self.pressed_buttons |= bit;
         } else {
             self.pressed_buttons &= !bit;
         }
-        let (ev_type, cg_btn) = match button {
-            0 => (
-                if down { K_CG_EVENT_LEFT_MOUSE_DOWN } else { K_CG_EVENT_LEFT_MOUSE_UP },
-                K_CG_MOUSE_BUTTON_LEFT,
-            ),
-            1 => (
-                if down { K_CG_EVENT_RIGHT_MOUSE_DOWN } else { K_CG_EVENT_RIGHT_MOUSE_UP },
-                K_CG_MOUSE_BUTTON_RIGHT,
-            ),
-            other => (
-                if down { K_CG_EVENT_OTHER_MOUSE_DOWN } else { K_CG_EVENT_OTHER_MOUSE_UP },
-                u32::from(other),
-            ),
-        };
+        let ev_type = if down { down_ev } else { up_ev };
         self.post_mouse(ev_type, cg_btn);
     }
 
@@ -321,5 +356,31 @@ mod tests {
         assert_eq!(hid_to_cg_keycode(0x0007_002C), Some(0x31)); // Space
         assert_eq!(hid_to_cg_keycode(0x0007_00E3), Some(0x37)); // Left Command
         assert_eq!(hid_to_cg_keycode(0x0001_0001), None); // Wrong page
+    }
+
+    #[test]
+    fn maps_all_input_v2_mouse_buttons_to_cg_mouse_events() {
+        assert_eq!(
+            wire_button_to_cg(1),
+            Some((1 << 0, K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT))
+        );
+        assert_eq!(
+            wire_button_to_cg(2),
+            Some((1 << 1, K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT))
+        );
+        assert_eq!(
+            wire_button_to_cg(16),
+            Some((1 << 2, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER))
+        );
+        assert_eq!(
+            wire_button_to_cg(32),
+            Some((1 << 3, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_UP, 3))
+        );
+        assert_eq!(
+            wire_button_to_cg(64),
+            Some((1 << 4, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_UP, 4))
+        );
+        assert_eq!(wire_button_to_cg(0), None);
+        assert_eq!(wire_button_to_cg(4), None);
     }
 }

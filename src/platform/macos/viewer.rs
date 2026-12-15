@@ -503,6 +503,7 @@ pub(crate) struct ActiveViewer {
     cancel: CancellationToken,
     bg_thread: Option<std::thread::JoinHandle<()>>,
     video_norm_rect: [f32; 4],
+    top_inset_px: f32,
     hud_expanded: bool,
     controlling: bool,
     auto_control_pending: bool,
@@ -510,6 +511,9 @@ pub(crate) struct ActiveViewer {
     relative_mouse: bool,
     pressed_buttons: u32,
     pressed_keys: std::collections::HashSet<u32>,
+    surrender_egui_focus_next_frame: bool,
+    last_remote_notice_seq: u64,
+    last_mouse_error: Option<String>,
     auto_unlock_attempted: bool,
     unlock_in_progress: Arc<AtomicBool>,
     unlock_drawer_open: bool,
@@ -567,6 +571,7 @@ impl ActiveViewer {
             cancel,
             bg_thread: Some(bg_thread),
             video_norm_rect: [0.0, 0.0, 1.0, 1.0],
+            top_inset_px: 0.0,
             hud_expanded: true,
             controlling: false,
             auto_control_pending: true,
@@ -574,6 +579,9 @@ impl ActiveViewer {
             relative_mouse: false,
             pressed_buttons: 0,
             pressed_keys: std::collections::HashSet::new(),
+            surrender_egui_focus_next_frame: false,
+            last_remote_notice_seq: 0,
+            last_mouse_error: None,
             auto_unlock_attempted: false,
             unlock_in_progress: Arc::new(AtomicBool::new(false)),
             unlock_drawer_open: false,
@@ -615,6 +623,10 @@ impl ActiveViewer {
 
     pub(crate) fn set_video_norm_rect(&mut self, rect: [f32; 4]) {
         self.video_norm_rect = rect;
+    }
+
+    pub(crate) fn top_inset_px(&self) -> f32 {
+        self.top_inset_px
     }
 
     pub(crate) fn poll_new_frame(&mut self) -> bool {
@@ -727,7 +739,7 @@ impl ActiveViewer {
             let mode = if self.relative_mouse {
                 MouseMode::Remote
             } else {
-                MouseMode::Smart
+                MouseMode::Local
             };
             if let Err(error) = sc.set_mouse_mode(mode) {
                 self.set_hud_notice(format!("无法开启控制：{error:#}"));
@@ -825,7 +837,7 @@ impl ActiveViewer {
             let mode = if self.relative_mouse {
                 MouseMode::Remote
             } else {
-                MouseMode::Smart
+                MouseMode::Local
             };
             let _ = sc.set_mouse_mode(mode);
         }
@@ -854,7 +866,7 @@ impl ActiveViewer {
             let mode = if self.relative_mouse {
                 MouseMode::Remote
             } else {
-                MouseMode::Smart
+                MouseMode::Local
             };
             if let Err(error) = sc.set_mouse_mode(mode) {
                 self.set_hud_notice(format!("无法开启控制：{error:#}"));
@@ -864,6 +876,37 @@ impl ActiveViewer {
             self.auto_control_pending = false;
         }
         self.maybe_confirm_neutral(&sc);
+        if sc.control_turn_pending() {
+            self.set_hud_notice("正在确认控制权并发送 Ctrl+Alt+Del…");
+            let state = Arc::clone(&self.state);
+            let proxy = self.proxy.clone();
+            let cancel = self.cancel.clone();
+            let _ = std::thread::Builder::new()
+                .name("macos-send-sas".into())
+                .spawn(move || {
+                    let res = unlock::wait_control_turn_ready(
+                        &sc,
+                        &cancel,
+                        false,
+                        Duration::from_secs(3),
+                    )
+                    .and_then(|ready| {
+                        if ready {
+                            sc.mouse().system_command(INPUT_OWNER, SystemCommand::Sas)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    let notice = match res {
+                        Ok(()) => "已发送 Ctrl+Alt+Del".to_owned(),
+                        Err(error) => format!("发送 Ctrl+Alt+Del 失败：{error:#}"),
+                    };
+                    lock_state(&state).hud_notice =
+                        Some((notice, Instant::now() + Duration::from_secs(4)));
+                    let _ = proxy.send_event(ViewerEvent::Wake);
+                });
+            return;
+        }
         match sc.mouse().system_command(INPUT_OWNER, SystemCommand::Sas) {
             Ok(()) => self.set_hud_notice("已发送 Ctrl+Alt+Del"),
             Err(error) => self.set_hud_notice(format!("发送 Ctrl+Alt+Del 失败：{error:#}")),
@@ -891,7 +934,7 @@ impl ActiveViewer {
         } else if self.relative_mouse {
             MouseMode::Remote
         } else {
-            MouseMode::Smart
+            MouseMode::Local
         };
         match sc.set_mouse_mode(mode) {
             Ok(()) => {
@@ -945,6 +988,22 @@ impl ActiveViewer {
 
         self.maybe_auto_enable_control(frame.is_some() && error_msg.is_none());
         let controlling = self.sync_control_state();
+        if let Some(sc) = sc_opt.as_ref() {
+            let snap = sc.snapshot();
+            if let Some((seq, notice, _)) = snap.remote_notice
+                && seq != self.last_remote_notice_seq
+            {
+                self.last_remote_notice_seq = seq;
+                self.set_hud_notice(notice);
+            }
+            let mouse_err = sc.mouse().error();
+            if mouse_err != self.last_mouse_error {
+                if let Some(err) = &mouse_err {
+                    self.set_hud_notice(format!("键鼠输入异常：{err}"));
+                }
+                self.last_mouse_error = mouse_err;
+            }
+        }
         self.maybe_auto_unlock(controlling, sc_opt.as_ref());
         let saved_cred = if supports_sys_cmd {
             self.saved_unlock_cred()
@@ -1169,6 +1228,10 @@ impl ActiveViewer {
             }
         }
 
+        // Record the exact pixel bottom of the top HUD + optional unlock drawer so
+        // MetalPresenter fits the remote video strictly underneath (no overlap, exact mouse coords).
+        self.top_inset_px = ui.available_rect_before_wrap().min.y * ui.ctx().pixels_per_point();
+
         // Center status/error banner when no video frame has arrived yet
         if frame.is_none() || error_msg.is_some() {
             egui::CentralPanel::default()
@@ -1236,7 +1299,7 @@ impl ActiveViewer {
                 let mode = if self.relative_mouse {
                     MouseMode::Remote
                 } else {
-                    MouseMode::Smart
+                    MouseMode::Local
                 };
                 if let Some((sc, _)) = self.current_screen_id() {
                     let _ = sc.set_mouse_mode(mode);
@@ -1252,10 +1315,12 @@ impl ActiveViewer {
         }
         // Keep keyboard focus off HUD buttons while streaming so Space/Enter/Tab
         // always reach the remote desktop instead of re-triggering toolbar buttons.
+        let surrender_from_click = std::mem::take(&mut self.surrender_egui_focus_next_frame);
         if frame.is_some()
             && error_msg.is_none()
             && !self.unlock_drawer_open
-            && (want_toggle_hud
+            && (surrender_from_click
+                || want_toggle_hud
                 || want_send_sas
                 || want_one_click_unlock
                 || want_toggle_control
@@ -1282,11 +1347,12 @@ impl ActiveViewer {
     pub(crate) fn handle_window_event(&mut self, win: &Window, event: &WindowEvent, consumed: bool) {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
-                if !consumed && self.controlling && !self.relative_mouse {
+                if !consumed && self.sync_control_state() {
                     if let (Some((ux, uy)), Some((sc, screen_id))) = (
                         self.map_cursor_to_remote(win, position.x, position.y),
                         self.current_screen_id(),
-                    ) {
+                    ) && !sc.mouse().relative_mode()
+                    {
                         sc.mouse().absolute(INPUT_OWNER, screen_id, ux, uy);
                     }
                 }
@@ -1302,15 +1368,21 @@ impl ActiveViewer {
                 };
                 if let Some(mask) = mask {
                     let pressed = *state == ElementState::Pressed;
+                    // Confirm neutral BEFORE recording the new press so the very
+                    // first click after control activates is never dropped.
+                    let active = self.sync_control_state();
                     if pressed {
                         if !consumed {
                             self.pressed_buttons |= mask;
+                            if !self.unlock_drawer_open {
+                                self.surrender_egui_focus_next_frame = true;
+                            }
                         }
                     } else {
                         self.pressed_buttons &= !mask;
                     }
                     if (!consumed || !pressed)
-                        && self.sync_control_state()
+                        && active
                         && let Some((sc, _)) = self.current_screen_id()
                     {
                         sc.mouse().button(INPUT_OWNER, mask, pressed);
@@ -1340,6 +1412,9 @@ impl ActiveViewer {
                 {
                     let pressed = event.state == ElementState::Pressed;
                     let forward_allowed = !self.unlock_drawer_open && (self.is_streaming() || !consumed);
+                    // Confirm neutral BEFORE recording the new key press so the
+                    // very first key after control activates is never dropped.
+                    let active = self.sync_control_state();
                     if pressed {
                         if forward_allowed {
                             self.pressed_keys.insert(usage);
@@ -1348,7 +1423,7 @@ impl ActiveViewer {
                         self.pressed_keys.remove(&usage);
                     }
                     if (forward_allowed || !pressed)
-                        && self.sync_control_state()
+                        && active
                         && let Some((sc, _)) = self.current_screen_id()
                     {
                         sc.mouse().key(INPUT_OWNER, usage, pressed);
@@ -1371,9 +1446,9 @@ impl ActiveViewer {
 
     pub(crate) fn handle_device_event(&mut self, event: &DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-            && self.controlling
-            && self.relative_mouse
+            && self.sync_control_state()
             && let Some((sc, _)) = self.current_screen_id()
+            && sc.mouse().relative_mode()
         {
             sc.mouse()
                 .relative(INPUT_OWNER, dx.round() as i32, dy.round() as i32);
@@ -1420,7 +1495,8 @@ impl MacViewerApp {
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
         presenter.apply_textures_delta(&full_output.textures_delta);
-        let norm_rect = presenter.render(frame.as_ref(), &primitives);
+        let top_inset_px = self.viewer.as_ref().map_or(0.0, ActiveViewer::top_inset_px);
+        let norm_rect = presenter.render(frame.as_ref(), &primitives, top_inset_px);
         presenter.free_textures(&full_output.textures_delta.free);
         if let Some(viewer) = self.viewer.as_mut() {
             viewer.set_video_norm_rect(norm_rect);
@@ -1508,7 +1584,11 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
         let consumed = if let (Some(win), Some(egui_state)) =
             (self.window.as_ref(), self.egui_state.as_mut())
         {
-            egui_state.on_window_event(win, &event).consumed
+            let resp = egui_state.on_window_event(win, &event);
+            if resp.repaint {
+                win.request_redraw();
+            }
+            resp.consumed
         } else {
             false
         };
@@ -1664,6 +1744,7 @@ async fn run_viewer_session(
         .strip_prefix("video_")
         .and_then(|id| id.parse().ok())
         .unwrap_or(0);
+    peer.set_stream_video_stream(codec, track_index);
     {
         let mut s = lock_state(&state);
         s.track_index = track_index;
@@ -1861,6 +1942,132 @@ mod tests {
         assert!(
             input.key(INPUT_OWNER, key_a, false),
             "key release must be accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_mouse_keyboard_and_cross_platform_wire_roundtrip() {
+        use crate::features::host::input::wire::{self as host_wire, Event as HostEvent};
+        use crate::features::remote_input::{InputWork, RemoteInput};
+        use winit::keyboard::KeyCode;
+
+        // 1) DirectHello on macOS must honestly advertise Platform::Macos.
+        let local = crate::transport::direct::LocalDevice::from_identity(
+            crate::account::api::ClientIdentity::new("test-client", "test-mac-id", &[0x42u8; 32])
+                .expect("build test client identity"),
+            "test-mac".to_owned(),
+        )
+        .expect("build local test device");
+        let hello = crate::transport::direct::hello(&local, "host", &[7u8; 32], vec![], 28890);
+        assert_eq!(hello.platform, farwing_protocol::Platform::Macos);
+
+        // 2) RemoteInput must allow keyboard typing to macOS hosts while keeping SAS Windows-only.
+        let mac_input = RemoteInput::default();
+        mac_input.set_keyboard_platform(farwing_protocol::Platform::Macos);
+        mac_input.set_ready(true);
+        mac_input.enable(MouseMode::Local, false).unwrap();
+        mac_input.confirm_neutral(mac_input.activation_generation());
+        assert!(mac_input.keyboard_supported());
+        assert!(!mac_input.supports_system_commands());
+        assert!(mac_input.system_command(INPUT_OWNER, SystemCommand::Sas).is_err());
+        let key_a = winit_keycode_to_hid(KeyCode::KeyA).unwrap();
+        assert!(mac_input.key(INPUT_OWNER, key_a, true));
+        assert!(mac_input.key(INPUT_OWNER, key_a, false));
+
+        // 3) Full Windows host input roundtrip: absolute, all 5 buttons, wheel, and keyboard -> host wire decode.
+        let win_input = RemoteInput::default();
+        win_input.set_keyboard_platform(farwing_protocol::Platform::Windows);
+        win_input.set_ready(true);
+        win_input.enable(MouseMode::Local, false).unwrap();
+        win_input.confirm_neutral(win_input.activation_generation());
+
+        // Absolute coord clamped just below 1.0 must succeed; 1.0 exactly is dropped by RemoteInput.
+        win_input.absolute(INPUT_OWNER, 0, 1.0 - 1e-6, 0.5);
+        for &btn in &BUTTONS {
+            win_input.button(INPUT_OWNER, btn, true);
+            win_input.button(INPUT_OWNER, btn, false);
+        }
+        win_input.wheel(INPUT_OWNER, 60, -120);
+        for code in [
+            KeyCode::KeyA,
+            KeyCode::Digit9,
+            KeyCode::Enter,
+            KeyCode::Space,
+            KeyCode::Backspace,
+            KeyCode::Escape,
+            KeyCode::ControlLeft,
+            KeyCode::ShiftLeft,
+            KeyCode::AltLeft,
+            KeyCode::SuperLeft,
+            KeyCode::F12,
+            KeyCode::ArrowDown,
+        ] {
+            let usage = winit_keycode_to_hid(code).unwrap();
+            assert!(win_input.key(INPUT_OWNER, usage, true), "key down failed for {code:?}");
+            assert!(win_input.key(INPUT_OWNER, usage, false), "key up failed for {code:?}");
+        }
+
+        let mut host_events = Vec::new();
+        while let Ok(InputWork::Event(ev)) =
+            tokio::time::timeout(Duration::from_millis(50), win_input.next()).await
+        {
+            let bytes = ev.event.encode();
+            win_input.complete(&ev, Ok(()));
+            let decoded = crate::protocol::input::decode(&bytes)
+                .expect("valid INPUT frame")
+                .expect("non-empty INPUT frame");
+            let host_ev = host_wire::input(decoded)
+                .expect("host wire parse")
+                .expect("supported event");
+            host_ev.validate().expect("host validation");
+            host_events.push(host_ev);
+        }
+        assert!(matches!(
+            host_events.first(),
+            Some(HostEvent::Absolute { screen: Some(0), .. })
+        ));
+        let seen_buttons: Vec<(u8, bool)> = host_events
+            .iter()
+            .filter_map(|e| match *e {
+                HostEvent::Button { button, down } => Some((button, down)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            seen_buttons,
+            vec![
+                (1, true), (1, false),
+                (2, true), (2, false),
+                (16, true), (16, false),
+                (32, true), (32, false),
+                (64, true), (64, false),
+            ]
+        );
+        assert!(
+            host_events
+                .iter()
+                .any(|e| matches!(e, HostEvent::Wheel { x: 60, y: -120 }))
+        );
+        let key_count = host_events
+            .iter()
+            .filter(|e| matches!(e, HostEvent::Key { .. }))
+            .count();
+        assert_eq!(key_count, 24, "expected 12 keys * (down+up)");
+
+        // 4) Relative mouse mode roundtrip.
+        win_input.enable(MouseMode::Remote, true).unwrap();
+        win_input.confirm_neutral(win_input.activation_generation());
+        assert!(win_input.relative_mode());
+        win_input.relative(INPUT_OWNER, 12, -7);
+        let InputWork::Event(ev) = win_input.next().await else {
+            panic!("expected relative motion event");
+        };
+        let bytes = ev.event.encode();
+        win_input.complete(&ev, Ok(()));
+        let decoded = crate::protocol::input::decode(&bytes).unwrap().unwrap();
+        assert_eq!(
+            host_wire::input(decoded).unwrap(),
+            Some(HostEvent::Relative { x: 12, y: -7 })
         );
     }
 }

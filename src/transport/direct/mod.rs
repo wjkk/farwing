@@ -307,7 +307,7 @@ pub(crate) fn hello(
         device_id: local.identity.device_id.clone(),
         public_key: local.identity.public_key(),
         name: local.name.clone(),
-        platform: farwing_protocol::Platform::Windows,
+        platform: crate::product::current_platform(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         proof: local
             .identity

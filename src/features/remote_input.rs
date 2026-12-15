@@ -438,7 +438,10 @@ impl RemoteInput {
     }
 
     pub fn keyboard_supported(&self) -> bool {
-        self.lock().keyboard_platform == farwing_protocol::Platform::Windows
+        matches!(
+            self.lock().keyboard_platform,
+            farwing_protocol::Platform::Windows | farwing_protocol::Platform::Macos
+        )
     }
 
     /// System commands (Ctrl+Alt+Del, lock, ...) target Windows hosts.
@@ -480,7 +483,10 @@ impl RemoteInput {
             return false;
         }
         let mut s = self.lock();
-        if s.keyboard_platform != farwing_protocol::Platform::Windows {
+        if !matches!(
+            s.keyboard_platform,
+            farwing_protocol::Platform::Windows | farwing_protocol::Platform::Macos
+        ) {
             return false;
         }
         if down {
@@ -517,8 +523,10 @@ impl RemoteInput {
     /// state changed other than through a forwarded lock key.
     pub fn sync_locks(&self, owner: u64, local: [bool; 3]) {
         let mut s = self.lock();
-        if s.keyboard_platform != farwing_protocol::Platform::Windows
-            || s.lock_model == Some(local)
+        if !matches!(
+            s.keyboard_platform,
+            farwing_protocol::Platform::Windows | farwing_protocol::Platform::Macos
+        ) || s.lock_model == Some(local)
             || !Self::claim(&mut s, owner)
         {
             return;

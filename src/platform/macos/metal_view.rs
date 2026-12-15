@@ -140,37 +140,25 @@ impl MetalPresenter {
         }
     }
 
-    /// Compute aspect-preserving letterbox rect in both normalized window coordinates `[0,1]`
-    /// (for mouse mapping) and Metal NDC `[-1, 1]` (for the video vertex shader).
-    pub(crate) fn video_rect(&self, video_w: u32, video_h: u32) -> ([f32; 4], [f32; 4]) {
-        let win_w = self.width_px.max(1) as f32;
-        let win_h = self.height_px.max(1) as f32;
-        let vw = video_w.max(1) as f32;
-        let vh = video_h.max(1) as f32;
-        let scale = (win_w / vw).min(win_h / vh);
-        let draw_w = vw * scale;
-        let draw_h = vh * scale;
-        let x0 = (win_w - draw_w) * 0.5;
-        let y0 = (win_h - draw_h) * 0.5;
-        // Normalized [left, top, right, bottom] in [0, 1]
-        let norm = [x0 / win_w, y0 / win_h, (x0 + draw_w) / win_w, (y0 + draw_h) / win_h];
-        // NDC [left, bottom, right, top] in [-1, 1]
-        let ndc = [
-            norm[0] * 2.0 - 1.0,
-            1.0 - norm[3] * 2.0,
-            norm[2] * 2.0 - 1.0,
-            1.0 - norm[1] * 2.0,
-        ];
-        (norm, ndc)
+    /// Compute aspect-preserving letterbox rect inside `[0..win_w, top_inset_px..win_h]`
+    /// in both normalized window coordinates `[0,1]` (for mouse mapping) and Metal NDC `[-1, 1]`.
+    pub(crate) fn video_rect(
+        &self,
+        video_w: u32,
+        video_h: u32,
+        top_inset_px: f32,
+    ) -> ([f32; 4], [f32; 4]) {
+        compute_video_rect(self.width_px, self.height_px, video_w, video_h, top_inset_px)
     }
 
     pub(crate) fn render(
         &mut self,
         frame: Option<&CvPixelBuffer>,
         primitives: &[egui::ClippedPrimitive],
+        top_inset_px: f32,
     ) -> [f32; 4] {
         let (norm_rect, ndc_rect) = if let Some(pb) = frame {
-            self.video_rect(pb.width, pb.height)
+            self.video_rect(pb.width, pb.height, top_inset_px)
         } else {
             ([0.0, 0.0, 1.0, 1.0], [-1.0, -1.0, 1.0, 1.0])
         };
@@ -245,5 +233,76 @@ impl MetalPresenter {
 impl Drop for MetalPresenter {
     fn drop(&mut self) {
         unsafe { fw_metal_view_destroy(self.raw.as_ptr()) };
+    }
+}
+
+/// Pure aspect-fit letterbox calculation below `top_inset_px` (HUD / drawer height).
+pub(crate) fn compute_video_rect(
+    win_width_px: u32,
+    win_height_px: u32,
+    video_w: u32,
+    video_h: u32,
+    top_inset_px: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let win_w = win_width_px.max(1) as f32;
+    let win_h = win_height_px.max(1) as f32;
+    let top = top_inset_px.clamp(0.0, (win_h - 1.0).max(0.0));
+    let avail_h = (win_h - top).max(1.0);
+    let vw = video_w.max(1) as f32;
+    let vh = video_h.max(1) as f32;
+    let scale = (win_w / vw).min(avail_h / vh);
+    let draw_w = vw * scale;
+    let draw_h = vh * scale;
+    let x0 = (win_w - draw_w) * 0.5;
+    let y0 = top + (avail_h - draw_h) * 0.5;
+    // Normalized [left, top, right, bottom] in [0, 1]
+    let norm = [
+        x0 / win_w,
+        y0 / win_h,
+        (x0 + draw_w) / win_w,
+        (y0 + draw_h) / win_h,
+    ];
+    // NDC [left, bottom, right, top] in [-1, 1]
+    let ndc = [
+        norm[0] * 2.0 - 1.0,
+        1.0 - norm[3] * 2.0,
+        norm[2] * 2.0 - 1.0,
+        1.0 - norm[1] * 2.0,
+    ];
+    (norm, ndc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_rect_respects_top_inset_and_letterbox_math() {
+        // 16:9 video in 16:9 window without HUD inset -> fills full window.
+        let (norm, ndc) = compute_video_rect(1920, 1080, 1920, 1080, 0.0);
+        assert!((norm[0] - 0.0).abs() < 1e-6 && (norm[2] - 1.0).abs() < 1e-6);
+        assert!((norm[1] - 0.0).abs() < 1e-6 && (norm[3] - 1.0).abs() < 1e-6);
+        assert!((ndc[0] - (-1.0)).abs() < 1e-6 && (ndc[2] - 1.0).abs() < 1e-6);
+        assert!((ndc[1] - (-1.0)).abs() < 1e-6 && (ndc[3] - 1.0).abs() < 1e-6);
+
+        // 4:3 (1024x768) video in 2560x1520 Retina window with 68px HUD bar -> strictly below HUD.
+        let (norm_hud, ndc_hud) = compute_video_rect(2560, 1520, 1024, 768, 68.0);
+        let hud_top_norm = 68.0 / 1520.0;
+        assert!(
+            norm_hud[1] >= hud_top_norm - 1e-6,
+            "video top {} must not overlap HUD {}",
+            norm_hud[1],
+            hud_top_norm
+        );
+        assert!((norm_hud[3] - 1.0).abs() < 1e-5, "pillarboxed 4:3 should reach bottom edge");
+        let draw_w = (norm_hud[2] - norm_hud[0]) * 2560.0;
+        let draw_h = (norm_hud[3] - norm_hud[1]) * 1520.0;
+        assert!(((draw_w / draw_h) - (4.0 / 3.0)).abs() < 1e-4, "aspect ratio preserved");
+        assert!((ndc_hud[3] - (1.0 - norm_hud[1] * 2.0)).abs() < 1e-5);
+
+        // HUD + unlock drawer expanded (148px): video shifts cleanly below drawer.
+        let (norm_drawer, _) = compute_video_rect(2560, 1520, 1024, 768, 148.0);
+        assert!(norm_drawer[1] >= 148.0 / 1520.0 - 1e-6);
+        assert!(norm_drawer[1] > norm_hud[1]);
     }
 }
