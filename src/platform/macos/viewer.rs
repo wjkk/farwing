@@ -11,7 +11,7 @@ use super::{
 };
 use crate::account::api::Purpose;
 use crate::account::client::AuthenticatedClient;
-use crate::features::remote_input::{BUTTONS, MouseMode};
+use crate::features::remote_input::{BUTTONS, MouseMode, SystemCommand};
 use crate::features::stream_control::StreamControlHandle;
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, VideoCodec};
@@ -495,7 +495,10 @@ pub(crate) struct ActiveViewer {
     video_norm_rect: [f32; 4],
     hud_expanded: bool,
     controlling: bool,
+    auto_control_pending: bool,
+    window_focused: bool,
     relative_mouse: bool,
+    hud_notice: Option<(String, Instant)>,
     last_frame_count: u64,
 }
 
@@ -548,7 +551,10 @@ impl ActiveViewer {
             video_norm_rect: [0.0, 0.0, 1.0, 1.0],
             hud_expanded: true,
             controlling: false,
+            auto_control_pending: true,
+            window_focused: true,
             relative_mouse: false,
+            hud_notice: None,
             last_frame_count: 0,
         })
     }
@@ -609,9 +615,72 @@ impl ActiveViewer {
         if rw <= 0.0 || rh <= 0.0 {
             return None;
         }
-        let ux = ((nx - f64::from(left)) / rw).clamp(0.0, 1.0);
-        let uy = ((ny - f64::from(top)) / rh).clamp(0.0, 1.0);
+        let ux = ((nx - f64::from(left)) / rw).clamp(0.0, 1.0 - 1e-6);
+        let uy = ((ny - f64::from(top)) / rh).clamp(0.0, 1.0 - 1e-6);
         Some((ux, uy))
+    }
+
+    fn is_streaming(&self) -> bool {
+        let s = lock_state(&self.state);
+        s.latest.is_some() && s.error.is_none()
+    }
+
+    fn set_hud_notice(&mut self, msg: impl Into<String>) {
+        self.hud_notice = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    fn maybe_auto_enable_control(&mut self, has_frame: bool) {
+        if !has_frame || !self.auto_control_pending || !self.window_focused {
+            return;
+        }
+        let Some((sc, _)) = self.current_screen_id() else {
+            return;
+        };
+        let _ = sc.restore_input_control();
+        if sc.mouse().mode() == MouseMode::View {
+            let mode = if self.relative_mouse {
+                MouseMode::Remote
+            } else {
+                MouseMode::Smart
+            };
+            let _ = sc.set_mouse_mode(mode);
+        }
+        if sc.mouse().mode() != MouseMode::View {
+            self.controlling = true;
+            self.auto_control_pending = false;
+        }
+    }
+
+    fn sync_control_state(&mut self) -> bool {
+        if let Some((sc, _)) = self.current_screen_id() {
+            self.controlling = sc.mouse().mode() != MouseMode::View;
+        } else {
+            self.controlling = false;
+        }
+        self.controlling
+    }
+
+    fn send_ctrl_alt_del(&mut self) {
+        let Some((sc, _)) = self.current_screen_id() else {
+            return;
+        };
+        if sc.mouse().mode() == MouseMode::View {
+            let mode = if self.relative_mouse {
+                MouseMode::Remote
+            } else {
+                MouseMode::Smart
+            };
+            if let Err(error) = sc.set_mouse_mode(mode) {
+                self.set_hud_notice(format!("无法开启控制：{error:#}"));
+                return;
+            }
+            self.controlling = true;
+            self.auto_control_pending = false;
+        }
+        match sc.mouse().system_command(INPUT_OWNER, SystemCommand::Sas) {
+            Ok(()) => self.set_hud_notice("已发送 Ctrl+Alt+Del"),
+            Err(error) => self.set_hud_notice(format!("发送 Ctrl+Alt+Del 失败：{error:#}")),
+        }
     }
 
     fn current_screen_id(&self) -> Option<(StreamControlHandle, i32)> {
@@ -628,7 +697,8 @@ impl ActiveViewer {
         let Some((sc, _)) = self.current_screen_id() else {
             return;
         };
-        let next = !self.controlling;
+        self.auto_control_pending = false;
+        let next = sc.mouse().mode() == MouseMode::View;
         let mode = if !next {
             MouseMode::View
         } else if self.relative_mouse {
@@ -641,7 +711,7 @@ impl ActiveViewer {
                 self.controlling = next;
             }
             Err(error) => {
-                lock_state(&self.state).status_line = format!("控制切换失败：{error:#}");
+                self.set_hud_notice(format!("控制切换失败：{error:#}"));
             }
         }
     }
@@ -652,7 +722,7 @@ impl ActiveViewer {
         win: &Window,
         embedded: bool,
     ) -> ViewerAction {
-        let (frame, host_name, codec_label, hw_dec, fps, dec_ms, route, status_line, error_msg, has_sc) = {
+        let (frame, host_name, codec_label, hw_dec, fps, dec_ms, route, status_line, error_msg, sc_opt) = {
             let s = lock_state(&self.state);
             (
                 s.latest.clone(),
@@ -664,18 +734,36 @@ impl ActiveViewer {
                 s.route_details.clone(),
                 s.status_line.clone(),
                 s.error.clone(),
-                s.stream_control.is_some(),
+                s.stream_control.clone(),
             )
         };
+        let has_sc = sc_opt.is_some();
+        let supports_sys_cmd = sc_opt
+            .as_ref()
+            .is_some_and(|sc| sc.mouse().supports_system_commands());
+        let sas_available = sc_opt
+            .as_ref()
+            .is_some_and(|sc| sc.peer_supports(crate::protocol::peer::feature::INPUT_SAS));
+
+        self.maybe_auto_enable_control(frame.is_some() && error_msg.is_none());
+        let controlling = self.sync_control_state();
+        if self
+            .hud_notice
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            self.hud_notice = None;
+        }
+        let hud_notice = self.hud_notice.as_ref().map(|(msg, _)| msg.clone());
 
         let mut want_toggle_control = false;
         let mut want_toggle_relative = false;
+        let mut want_send_sas = false;
         let mut want_toggle_fullscreen = false;
         let mut want_disconnect = false;
         let mut want_retry = false;
         let mut want_toggle_hud = false;
 
-        let controlling = self.controlling;
         let relative = self.relative_mouse;
         let hud_expanded = self.hud_expanded;
         let resolution_label = frame
@@ -683,7 +771,7 @@ impl ActiveViewer {
             .map(|pb| format!("{}x{}", pb.width, pb.height))
             .unwrap_or_else(|| "—".to_owned());
 
-        // Top compact floating HUD bar
+        // Top compact floating HUD bar (right-aligned actions first so route text never overlaps)
         egui::Panel::top("farwing_macos_hud")
             .frame(
                 egui::Frame::NONE
@@ -691,60 +779,77 @@ impl ActiveViewer {
                     .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(
-                        egui::RichText::new(if host_name.is_empty() {
-                            self.target.display_label()
-                        } else {
-                            host_name.clone()
-                        })
-                        .color(egui::Color32::WHITE),
-                    );
-                    ui.separator();
-                    if hud_expanded {
-                        let dec_tag = if codec_label.is_empty() {
-                            "等待视频".to_owned()
-                        } else if hw_dec {
-                            format!("{codec_label} · VT硬件 · {resolution_label}")
-                        } else {
-                            format!("{codec_label} · {resolution_label}")
-                        };
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{dec_tag} · {fps:.0} FPS · 解码 {dec_ms:.1} ms"
-                            ))
-                            .color(egui::Color32::LIGHT_GRAY),
-                        );
-                        if !route.is_empty() {
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new(&route)
-                                    .color(egui::Color32::from_rgb(140, 210, 170)),
-                            );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let disc_label = if embedded { "断开并返回" } else { "断开" };
+                    if ui.button(disc_label).clicked() {
+                        want_disconnect = true;
+                    }
+                    if ui.button("全屏").clicked() {
+                        want_toggle_fullscreen = true;
+                    }
+                    if has_sc {
+                        if ui.selectable_label(relative, "相对鼠标").clicked() {
+                            want_toggle_relative = true;
+                        }
+                        let ctrl_label = if controlling { "控制中" } else { "仅观看" };
+                        if ui.selectable_label(controlling, ctrl_label).clicked() {
+                            want_toggle_control = true;
+                        }
+                        if supports_sys_cmd {
+                            let btn = ui
+                                .add_enabled(sas_available, egui::Button::new("Ctrl+Alt+Del"))
+                                .on_disabled_hover_text(
+                                    "被控未安装后台服务或输入驱动，无法发送 Ctrl+Alt+Del",
+                                );
+                            if btn.clicked() {
+                                want_send_sas = true;
+                            }
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let disc_label = if embedded { "断开并返回" } else { "断开" };
-                        if ui.button(disc_label).clicked() {
-                            want_disconnect = true;
-                        }
-                        if ui.button("全屏").clicked() {
-                            want_toggle_fullscreen = true;
-                        }
-                        if has_sc {
-                            if ui.selectable_label(relative, "相对鼠标").clicked() {
-                                want_toggle_relative = true;
-                            }
-                            let ctrl_label = if controlling { "控制中" } else { "仅观看" };
-                            if ui.selectable_label(controlling, ctrl_label).clicked() {
-                                want_toggle_control = true;
-                            }
-                        }
-                        if ui
-                            .button(if hud_expanded { "精简" } else { "详情" })
-                            .clicked()
-                        {
-                            want_toggle_hud = true;
+                    if ui
+                        .button(if hud_expanded { "精简" } else { "详情" })
+                        .clicked()
+                    {
+                        want_toggle_hud = true;
+                    }
+
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.strong(
+                            egui::RichText::new(if host_name.is_empty() {
+                                self.target.display_label()
+                            } else {
+                                host_name.clone()
+                            })
+                            .color(egui::Color32::WHITE),
+                        );
+                        ui.separator();
+                        if let Some(notice) = &hud_notice {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(notice)
+                                        .color(egui::Color32::from_rgb(255, 210, 110)),
+                                )
+                                .truncate(),
+                            );
+                        } else if hud_expanded {
+                            let dec_tag = if codec_label.is_empty() {
+                                "等待视频".to_owned()
+                            } else if hw_dec {
+                                format!("{codec_label} · VT硬件 · {resolution_label}")
+                            } else {
+                                format!("{codec_label} · {resolution_label}")
+                            };
+                            let summary = if route.is_empty() {
+                                format!("{dec_tag} · {fps:.0} FPS · 解码 {dec_ms:.1} ms")
+                            } else {
+                                format!("{dec_tag} · {fps:.0} FPS · {dec_ms:.1} ms · {route}")
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(summary).color(egui::Color32::LIGHT_GRAY),
+                                )
+                                .truncate(),
+                            );
                         }
                     });
                 });
@@ -793,6 +898,9 @@ impl ActiveViewer {
         if want_toggle_hud {
             self.hud_expanded = !self.hud_expanded;
         }
+        if want_send_sas {
+            self.send_ctrl_alt_del();
+        }
         if want_toggle_control {
             self.toggle_control();
         }
@@ -815,6 +923,22 @@ impl ActiveViewer {
             } else {
                 win.set_fullscreen(Some(Fullscreen::Borderless(None)));
             }
+        }
+        // Keep keyboard focus off HUD buttons while streaming so Space/Enter/Tab
+        // always reach the remote desktop instead of re-triggering toolbar buttons.
+        if frame.is_some()
+            && error_msg.is_none()
+            && (want_toggle_hud
+                || want_send_sas
+                || want_toggle_control
+                || want_toggle_relative
+                || want_toggle_fullscreen)
+        {
+            ui.ctx().memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
         }
 
         if want_retry {
@@ -873,7 +997,9 @@ impl ActiveViewer {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if !consumed && self.controlling {
+                // During active video streaming there are no text inputs in the HUD;
+                // forward physical keys even if egui still had focus on a toolbar button.
+                if (self.is_streaming() || !consumed) && self.sync_control_state() {
                     if let PhysicalKey::Code(code) = event.physical_key
                         && let Some(usage) = winit_keycode_to_hid(code)
                         && let Some((sc, _)) = self.current_screen_id()
@@ -883,11 +1009,13 @@ impl ActiveViewer {
                     }
                 }
             }
-            WindowEvent::Focused(false) => {
-                if let Some((sc, _)) = self.current_screen_id() {
-                    let _ = sc.set_mouse_mode(MouseMode::View);
+            WindowEvent::Focused(focused) => {
+                self.window_focused = *focused;
+                if !*focused
+                    && let Some((sc, _)) = self.current_screen_id()
+                {
+                    sc.mouse().pause_owner(INPUT_OWNER);
                 }
-                self.controlling = false;
             }
             _ => {}
         }
