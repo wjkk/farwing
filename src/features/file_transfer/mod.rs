@@ -3,13 +3,13 @@
 //! the bulk channel.
 pub(crate) mod host;
 pub(crate) mod model;
-#[cfg(windows)]
-mod storage;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod storage;
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use storage::Store;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod service;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod tasks;
 #[cfg(windows)]
 pub(crate) mod ui;

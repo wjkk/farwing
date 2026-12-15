@@ -5,6 +5,12 @@
 //! - `winit` + `egui-winit` HUD & physical HID keyboard / mouse / wheel input capture
 #[path = "viewer_panels.rs"]
 mod viewer_panels;
+#[path = "viewer_transfer.rs"]
+mod viewer_transfer;
+#[path = "viewer_ports.rs"]
+mod viewer_ports;
+
+use crate::features::{file_transfer, port_mapping};
 
 use super::{
     capture::CvPixelBuffer,
@@ -83,11 +89,14 @@ enum ViewerDrawer {
     Display,
     Audio,
     Unlock,
+    Files,
+    Ports,
+    Clipboard,
 }
 
 impl ViewerDrawer {
     fn accepts_text(self) -> bool {
-        matches!(self, Self::Display | Self::Unlock)
+        matches!(self, Self::Display | Self::Unlock | Self::Files | Self::Ports)
     }
 }
 
@@ -108,6 +117,8 @@ pub(crate) struct SharedVideoState {
     route_details: String,
     hud_notice: Option<(String, Instant)>,
     stream_control: Option<StreamControlHandle>,
+    files: Option<file_transfer::service::Handle>,
+    ports: Option<port_mapping::service::Handle>,
     track_index: i32,
 }
 
@@ -126,6 +137,8 @@ impl Default for SharedVideoState {
             route_details: String::new(),
             hud_notice: None,
             stream_control: None,
+            files: None,
+            ports: None,
             track_index: 0,
         }
     }
@@ -625,6 +638,10 @@ pub(crate) struct ActiveViewer {
     auto_unlock_attempted: bool,
     unlock_in_progress: Arc<AtomicBool>,
     drawer: ViewerDrawer,
+    transfer: viewer_transfer::TransferDrawer,
+    ports: viewer_ports::PortsDrawer,
+    hovering_files: bool,
+    pulling_clipboard: Option<oneshot::Receiver<Result<usize>>>,
     perf_overlay_open: bool,
     custom_resolution: (String, String),
     custom_bitrate: u32,
@@ -700,6 +717,10 @@ impl ActiveViewer {
             auto_unlock_attempted: false,
             unlock_in_progress: Arc::new(AtomicBool::new(false)),
             drawer: ViewerDrawer::None,
+            transfer: Default::default(),
+            ports: Default::default(),
+            hovering_files: false,
+            pulling_clipboard: None,
             perf_overlay_open: false,
             custom_resolution: Default::default(),
             custom_bitrate: 1,
@@ -766,7 +787,8 @@ impl ActiveViewer {
     }
 
     pub(crate) fn refresh_interval(&self) -> Duration {
-        if self.drawer == ViewerDrawer::Audio
+        if matches!(self.drawer, ViewerDrawer::Audio | ViewerDrawer::Files | ViewerDrawer::Ports)
+            || self.pulling_clipboard.is_some()
             || self.perf_overlay_open
             || lock_state(&self.state).hud_notice.is_some()
         {
@@ -1122,6 +1144,20 @@ impl ActiveViewer {
         }
     }
 
+    pub(crate) fn handle_file_event(&mut self, win: &Window, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::HoveredFile(_) => self.hovering_files = true,
+            WindowEvent::HoveredFileCancelled => self.hovering_files = false,
+            WindowEvent::DroppedFile(path) => {
+                self.hovering_files = false;
+                self.enqueue_drop_upload(vec![path.clone()]);
+            }
+            _ => return false,
+        }
+        win.request_redraw();
+        true
+    }
+
     pub(crate) fn handle_window_event(
         &mut self,
         win: &Window,
@@ -1415,6 +1451,11 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
             event_loop.exit();
             return;
         }
+        if let (Some(win), Some(viewer)) = (self.window.as_ref(), self.viewer.as_mut())
+            && viewer.handle_file_event(win, &event)
+        {
+            return;
+        }
         let consumed = if let (Some(win), Some(egui_state)) =
             (self.window.as_ref(), self.egui_state.as_mut())
         {
@@ -1579,18 +1620,35 @@ async fn run_viewer_session(
         let result = match session {
             Ok((peer, mut forwarder, shutdown, mut signal_task, _account_guard)) => {
                 ever_connected = true;
+                let session_stop = cancel.child_token();
+                let host = lock_state(&state).host_device_id.clone();
+                let sc = peer.stream_control_handle();
+                let (files, files_task) = file_transfer::service::on_transport(
+                    sc.file_transfer().clone(), host.clone(), session_stop.child_token(),
+                );
+                let (ports, ports_task) = port_mapping::service::on_transport(
+                    peer.port_mapping(), host, session_stop.child_token(),
+                );
+                {
+                    let mut shared = lock_state(&state);
+                    shared.files = Some(files);
+                    shared.ports = Some(ports);
+                }
                 // Dropping run_video stops and joins its decoder, including during a switch.
                 let (result, signaling_ended) = tokio::select! {
                     _ = cancel.cancelled() => (Ok(()), false),
                     result = run_video(&peer, &mut forwarder, &state, &proxy) => (result, false),
                     result = &mut signal_task => (result.context("信令任务异常").and_then(|r| r), true),
                 };
+                session_stop.cancel();
                 drop(forwarder);
                 // keep_alive closes the peer before returning. Never poll a completed task twice.
                 if !signaling_ended {
                     let _ = shutdown.send(());
                     let _ = signal_task.await;
                 }
+                // Finish old listeners and partial-file writes before another session starts.
+                let _ = tokio::join!(ports_task, files_task);
                 result
             }
             Err(error) => Err(error),
@@ -1922,6 +1980,9 @@ mod tests {
     fn local_text_drawers_block_keyboard_forwarding() {
         assert!(ViewerDrawer::Unlock.accepts_text());
         assert!(ViewerDrawer::Display.accepts_text());
+        assert!(ViewerDrawer::Files.accepts_text());
+        assert!(ViewerDrawer::Ports.accepts_text());
+        assert!(!ViewerDrawer::Clipboard.accepts_text());
         assert!(!ViewerDrawer::Audio.accepts_text());
         assert!(!ViewerDrawer::None.accepts_text());
     }

@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(windows)]
 use crate::account::client::AuthenticatedClient;
 use crate::i18n::t;
+#[cfg(windows)]
 use crate::session::controller::ControllerConnection;
 
 #[derive(Clone, Default)]
@@ -23,6 +25,7 @@ pub(crate) struct Handle {
     state: Arc<Mutex<Snapshot>>,
     commands: mpsc::Sender<Command>,
     enabled: tokio::sync::watch::Sender<bool>,
+    #[cfg(windows)]
     stop: CancellationToken,
 }
 impl Handle {
@@ -63,14 +66,17 @@ fn accumulate(running: &mut Running, totals: &mut HashMap<u64, (u64, u64)>) {
     running.counted_sent = status.sent;
     running.counted_received = status.received;
 }
+#[cfg(windows)]
 fn services() -> &'static Mutex<HashMap<String, Handle>> {
     static SERVICES: std::sync::OnceLock<Mutex<HashMap<String, Handle>>> =
         std::sync::OnceLock::new();
     SERVICES.get_or_init(Mutex::default)
 }
+#[cfg(windows)]
 fn key(controller: &str, target: &str) -> String {
     format!("{controller}:{target}")
 }
+#[cfg(windows)]
 pub(crate) fn status(controller: &str, target: &str) -> Option<Snapshot> {
     lock(services())
         .get(&key(controller, target))
@@ -78,11 +84,13 @@ pub(crate) fn status(controller: &str, target: &str) -> Option<Snapshot> {
         .map(Handle::snapshot)
 }
 
+#[cfg(windows)]
 fn jobs() -> &'static Mutex<Vec<(CancellationToken, CancellationToken)>> {
     static JOBS: std::sync::OnceLock<Mutex<Vec<(CancellationToken, CancellationToken)>>> =
         std::sync::OnceLock::new();
     JOBS.get_or_init(Mutex::default)
 }
+#[cfg(windows)]
 pub(crate) async fn shutdown_all() {
     let jobs = std::mem::take(&mut *lock(jobs()));
     for (stop, _) in &jobs {
@@ -93,6 +101,7 @@ pub(crate) async fn shutdown_all() {
         done.cancelled().await;
     }
 }
+#[cfg(windows)]
 pub(crate) fn start(
     client: Arc<AuthenticatedClient>,
     device: crate::account::api::DeviceInfo,
@@ -145,6 +154,7 @@ pub(crate) fn start(
     handle
 }
 
+#[cfg(windows)]
 async fn connect(
     client: &AuthenticatedClient,
     device: &crate::account::api::DeviceInfo,
@@ -175,25 +185,54 @@ async fn connect(
     ControllerConnection::connect_mapping(client, current, policy, transport, stop).await
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn on_transport(
+    transport: Arc<Transport>,
+    host: String,
+    stop: CancellationToken,
+) -> (Handle, tokio::task::JoinHandle<()>) {
+    let state = Arc::new(Mutex::new(Snapshot::default()));
+    let (commands, receiver) = mpsc::channel(16);
+    let (enabled, enabled_rx) = tokio::sync::watch::channel(false);
+    let handle = Handle { state: state.clone(), commands, enabled };
+    handle.set_enabled(true);
+    let task = tokio::spawn(async move {
+        if let Err(error) = run(transport, host, receiver, enabled_rx, stop, state.clone()).await {
+            lock(&state).error = Some(format!("{error:#}"));
+        }
+    });
+    (handle, task)
+}
+
 async fn run(
-    client: Arc<AuthenticatedClient>,
-    device: crate::account::api::DeviceInfo,
-    network: crate::media::ConnectionMediaOptions,
+    #[cfg(windows)] client: Arc<AuthenticatedClient>,
+    #[cfg(windows)] device: crate::account::api::DeviceInfo,
+    #[cfg(windows)] network: crate::media::ConnectionMediaOptions,
+    #[cfg(target_os = "macos")] transport: Arc<Transport>,
+    #[cfg(target_os = "macos")] host: String,
     mut commands: mpsc::Receiver<Command>,
     mut enabled: tokio::sync::watch::Receiver<bool>,
     stop: CancellationToken,
     state: Arc<Mutex<Snapshot>>,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let store = store::Store::new("direct", &host)?;
+    #[cfg(windows)]
     let store = client.port_mapping_store(&device.device_id)?;
     let mut rules = store.load()?;
     let mut totals = HashMap::<u64, (u64, u64)>::new();
     let mut running: HashMap<u64, Running> = HashMap::new();
     let mut connection = None;
+    #[cfg(windows)]
     let mut alive = None;
+    #[cfg(windows)]
     let mut request_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
+    #[cfg(windows)]
     let mut pending: Option<tokio::task::JoinHandle<Result<ControllerConnection>>> = None;
+    #[cfg(windows)]
     let mut attempt = stop.child_token();
     let mut active = false;
+    #[cfg(windows)]
     let mut retry = false;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -205,25 +244,31 @@ async fn run(
                 let _ = (&mut r.task).await;
                 accumulate(&mut r, &mut totals);
             }
+            #[cfg(windows)]
             attempt.cancel();
+            #[cfg(windows)]
             if let Some(task) = pending.take() {
                 if let Ok(Ok(controller)) = task.await {
                     let _ = controller.close().await;
                 }
             }
+            #[cfg(windows)]
             if let Some(tx) = request_stop.take() {
                 let _: Result<(), ()> = tx.send(());
             }
+            #[cfg(windows)]
             if let Some(task) = alive.take() {
                 let _ = task.await;
             }
             connection = None;
-            retry = false;
+            #[cfg(windows)]
+            { retry = false; }
             lock(&state).busy = false;
             if stop.is_cancelled() {
                 break;
             }
         }
+        #[cfg(windows)]
         if retry && active && pending.is_none() && connection.is_none() {
             retry = false;
             attempt = stop.child_token();
@@ -246,6 +291,7 @@ async fn run(
                 Ok(controller)
             }));
         }
+        #[cfg(windows)]
         if pending.as_ref().is_some_and(|p| p.is_finished()) {
             match pending.take().unwrap().await {
                 Ok(Ok(controller)) => {
@@ -260,6 +306,7 @@ async fn run(
             }
             lock(&state).busy = false;
         }
+        #[cfg(windows)]
         if alive
             .as_ref()
             .is_some_and(|t: &tokio::task::JoinHandle<Result<()>>| t.is_finished())
@@ -272,6 +319,10 @@ async fn run(
             });
             connection = None;
             request_stop = None;
+        }
+        #[cfg(target_os = "macos")]
+        if active {
+            connection = transport.ready().then(|| transport.clone());
         }
         let obsolete: Vec<_> = running
             .iter()
@@ -368,12 +419,14 @@ async fn run(
             changed=enabled.changed()=>{
                 if changed.is_err(){stop.cancel();continue;}
                 active=*enabled.borrow_and_update();
-                retry=active && connection.is_none();
+                #[cfg(windows)]
+                { retry=active && connection.is_none(); }
                 if !active {lock(&state).error=None;}
             },
             _=tick.tick()=>{},
             command=commands.recv()=>{
                 let Some(command)=command else {stop.cancel();continue;};
+                #[cfg(windows)]
                 if matches!(command,Command::Retry) {if active && connection.is_none(){retry=true;}continue;}
                 if let Command::Probe(id)=command {if let Some(r)=running.get(&id){r.probe.notify_one();}continue;}
                 let mut next=rules.clone();

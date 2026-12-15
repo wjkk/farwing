@@ -53,7 +53,11 @@ impl ActiveViewer {
             self.last_mouse_error = None;
             self.topology_sequence = None;
             self.drawer = ViewerDrawer::None;
+            self.transfer = Default::default();
+            self.ports = Default::default();
+            self.pulling_clipboard = None;
         }
+        self.poll_clipboard();
         let streaming = frame.is_some() && error_msg.is_none();
         self.maybe_auto_enable_control(streaming);
         let controlling = self.sync_control_state();
@@ -131,6 +135,15 @@ impl ActiveViewer {
                                 if sc.microphone_available() {
                                     let _ = sc.microphone().refresh_input_devices();
                                 }
+                            }
+                        }
+                        for (drawer, label) in [
+                            (ViewerDrawer::Files, "文件"),
+                            (ViewerDrawer::Ports, "端口"),
+                            (ViewerDrawer::Clipboard, "剪贴板"),
+                        ] {
+                            if ui.selectable_label(self.drawer == drawer, label).clicked() {
+                                self.toggle_drawer(drawer);
                             }
                         }
                         ui.toggle_value(&mut self.perf_overlay_open, "性能");
@@ -216,6 +229,9 @@ impl ActiveViewer {
                             ViewerDrawer::Unlock => {
                                 self.unlock_drawer(ui, saved_cred.as_ref(), sc.host_locked())
                             }
+                            ViewerDrawer::Files => self.files_drawer(ui, sc),
+                            ViewerDrawer::Ports => self.ports_drawer(ui),
+                            ViewerDrawer::Clipboard => self.clipboard_drawer(ui, sc),
                             ViewerDrawer::None => {}
                         });
                 });
@@ -273,6 +289,9 @@ impl ActiveViewer {
                 });
         }
 
+        if self.hovering_files {
+            self.drop_banner(ui, canvas);
+        }
         if streaming && !self.drawer.accepts_text() {
             ui.ctx().memory_mut(|memory| {
                 if let Some(id) = memory.focused() {
@@ -288,6 +307,46 @@ impl ActiveViewer {
         } else {
             ViewerAction::None
         }
+    }
+
+    fn clipboard_drawer(&mut self, ui: &mut egui::Ui, sc: &StreamControlHandle) {
+        let mut status = sc.clipboard().snapshot();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(if status.auto { "自动同步中" } else if status.active { "已连接 · 手动同步" } else { "剪贴板未就绪" });
+            if ui.checkbox(&mut status.enabled, "自动同步剪贴板").changed() {
+                self.report_error(sc.set_clipboard_enabled(status.enabled));
+            }
+            if ui.checkbox(&mut status.files, "允许同步文件剪贴板").changed() {
+                sc.set_clipboard_files(status.files);
+            }
+            if ui.add_enabled(status.active && self.pulling_clipboard.is_none(),
+                egui::Button::new("手动拉取远端剪贴板")).clicked()
+            {
+                // pull waits for a wire response. Keep the event loop responsive.
+                let (tx, rx) = oneshot::channel();
+                let clipboard = sc.clipboard().clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(clipboard.pull());
+                });
+                self.pulling_clipboard = Some(rx);
+            }
+            if self.pulling_clipboard.is_some() { ui.spinner(); }
+        });
+        if let Some(error) = status.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+    }
+
+    fn poll_clipboard(&mut self) {
+        let Some(rx) = &mut self.pulling_clipboard else { return };
+        let message = match rx.try_recv() {
+            Ok(Ok(count)) => format!("已收到远端剪贴板的 {count} 种格式，正在同步"),
+            Ok(Err(error)) => format!("拉取剪贴板失败：{error:#}"),
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => "拉取剪贴板已中断".into(),
+        };
+        self.pulling_clipboard = None;
+        self.set_hud_notice(message);
     }
 
     fn toggle_drawer(&mut self, drawer: ViewerDrawer) {

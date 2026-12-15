@@ -9,22 +9,26 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
+#[cfg(windows)]
+use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+#[cfg(not(windows))]
+use std::os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}, io::AsRawFd};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_FILES: usize = 100_000;
 /// Bytes before a resume point whose SHA-256 both sides compare (§8).
 pub(super) const TAIL: u64 = 1024 * 1024;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+#[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+#[cfg(windows)]
 pub(super) fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     let value = unsafe {
         windows::Win32::UI::Shell::SHGetKnownFolderPath(
@@ -38,7 +42,7 @@ pub(super) fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast())) };
     path.filter(|p| p.is_dir())
 }
-pub(super) fn safe_relative(name: &str) -> Result<PathBuf> {
+pub(crate) fn safe_relative(name: &str) -> Result<PathBuf> {
     ensure!(
         !name.is_empty() && name.encode_utf16().count() < 30_000,
         "{}", t().features.transfer_name_empty_or_long
@@ -92,6 +96,7 @@ pub(super) fn modified_ns(m: &std::fs::Metadata) -> u64 {
         .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |v| u64::try_from(v.as_nanos()).unwrap_or(0))
 }
+#[cfg(windows)]
 fn not_link(p: &Path) -> Result<std::fs::Metadata> {
     let m = std::fs::symlink_metadata(p)?;
     ensure!(
@@ -101,6 +106,7 @@ fn not_link(p: &Path) -> Result<std::fs::Metadata> {
     );
     Ok(m)
 }
+#[cfg(windows)]
 pub(super) fn local_path(value: &str) -> Result<PathBuf> {
     let path = if value == ":/Default" {
         known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
@@ -148,6 +154,44 @@ pub(super) fn local_path(value: &str) -> Result<PathBuf> {
     Ok(result)
 }
 
+#[cfg(not(windows))]
+pub(super) fn home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .context(t().features.transfer_downloads_unavailable)
+}
+
+#[cfg(not(windows))]
+fn not_link(p: &Path) -> Result<std::fs::Metadata> {
+    let m = std::fs::symlink_metadata(p)?;
+    ensure!(!m.file_type().is_symlink(), "{}",
+        (t().features.transfer_link_not_allowed)(&p.display().to_string()));
+    Ok(m)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn local_path(value: &str) -> Result<PathBuf> {
+    let path = if value == ":/Default" {
+        let home = home_dir()?;
+        let downloads = home.join("Downloads");
+        if downloads.is_dir() { downloads } else { home }
+    } else {
+        PathBuf::from(value)
+    };
+    ensure!(path.is_absolute(), "{}", t().features.transfer_local_absolute_only);
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        ensure!(part != std::path::Component::ParentDir, "{}", t().features.transfer_unsafe_path);
+        result.push(part);
+        match std::fs::symlink_metadata(&result) {
+            Ok(m) => ensure!(!m.file_type().is_symlink(), "{}", t().features.transfer_reparse_access_denied),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    ensure!(!protected(&result), "{}", t().features.transfer_protected_path);
+    Ok(result)
+}
+
 /// Farwing's own state (device keys, trusted devices, settings): never
 /// reached by file operations. Compared in long form: the deepest existing
 /// ancestor is resolved (short names, case), the rest appended.
@@ -180,6 +224,8 @@ fn protected(path: &Path) -> bool {
     .any(|root| underneath(&path, &resolve(&root)))
 }
 pub(super) fn canonical_dir(p: &Path) -> Result<PathBuf> {
+    #[cfg(not(windows))]
+    local_path(p.to_str().context(t().features.transfer_file_path_invalid)?)?;
     ensure!(p.is_absolute(), "{}", t().features.transfer_local_dir_not_absolute);
     ensure!(not_link(p)?.is_dir(), "{}", t().features.transfer_local_path_not_directory);
     Ok(dunce::canonicalize(p)?)
@@ -195,6 +241,7 @@ fn underneath(path: &Path, root: &Path) -> bool {
         .collect::<Vec<_>>();
     a.starts_with(&b)
 }
+#[cfg(windows)]
 fn check_handle(f: &File, root: &Path) -> Result<()> {
     ensure!(
         f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
@@ -216,12 +263,52 @@ fn check_handle(f: &File, root: &Path) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(not(windows))]
+pub(crate) fn check_handle(f: &File, root: &Path) -> Result<()> {
+    ensure!(!f.metadata()?.file_type().is_symlink(), "{}", t().features.transfer_opened_file_became_link);
+    #[cfg(target_os = "macos")]
+    let path = {
+        let mut buffer = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: F_GETPATH fills a PATH_MAX buffer for the live descriptor.
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let bytes = std::ffi::CStr::from_bytes_until_nul(&buffer)?.to_bytes();
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
+    let actual = std::fs::canonicalize(path)?;
+    ensure!(actual.starts_with(root) && !protected(&actual), "{}", t().features.transfer_location_outside);
+    Ok(())
+}
+
+fn regular(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return false;
+    }
+    m.is_file()
+}
+
+fn open_read(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    options.share_mode(1).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    #[cfg(not(windows))]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    options.open(path)
+}
+
 /// The manifest of `source`: its root directory, the top-level folder name
 /// (empty for a single file) and every file and empty directory below it.
 pub(super) fn scan(
     source: &Path,
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String, Vec<FileInfo>)> {
+    #[cfg(not(windows))]
+    local_path(source.to_str().context(t().features.transfer_file_path_invalid)?)?;
     let m = not_link(source)?;
     let source = dunce::canonicalize(source)?;
     let folder = if m.is_dir() {
@@ -253,6 +340,11 @@ pub(super) fn scan(
         ensure!(!cancel.is_cancelled(), "{}", t().features.transfer_scan_cancelled);
         visited += 1;
         ensure!(visited <= MAX_FILES * 2, "{}", t().features.transfer_folder_too_many_items);
+        #[cfg(not(windows))]
+        {
+            ensure!(!protected(&path), "{}", t().features.transfer_protected_path);
+            ensure!(!path.file_name().is_some_and(|s| s.as_bytes().contains(&b'\\')), "{}", t().features.transfer_unsafe_path);
+        }
         let m = not_link(&path)?;
         if m.is_dir() {
             let before = pending.len();
@@ -275,11 +367,7 @@ pub(super) fn scan(
 pub(super) fn open_source(root: &Path, item: &FileInfo) -> Result<File> {
     ensure!(!item.directory, "{}", t().features.transfer_directory_has_no_content);
     let path = root.join(safe_relative(&item.rel_path)?);
-    let f = OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)?;
+    let f = open_read(&path)?;
     check_handle(&f, root)?;
     let m = f.metadata()?;
     ensure!(
@@ -320,29 +408,35 @@ pub(super) fn confirm(root: &Path, item: &FileInfo, plan: &wire::ItemPlan) -> Re
         0
     })
 }
-// Hold ancestor directory handles without FILE_SHARE_DELETE until finalization.
-// This prevents a selected parent being swapped for a junction during a write.
-pub(super) fn parents(root: &Path, relative: &Path, create: bool) -> Result<Vec<File>> {
+type DirLock = File;
+
+fn open_dir(p: &Path, root: &Path) -> Result<DirLock> {
+    ensure!(not_link(p)?.is_dir(), "{}", t().features.transfer_target_parent_not_directory);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Hold Windows ancestors without FILE_SHARE_DELETE until finalization.
+    #[cfg(windows)]
+    options.share_mode(3).custom_flags(0x0200_0000 | FILE_FLAG_OPEN_REPARSE_POINT);
+    #[cfg(not(windows))]
+    options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let f = options.open(p)?;
+    check_handle(&f, root)?;
+    Ok(f)
+}
+
+pub(super) fn parents(root: &Path, relative: &Path, create: bool) -> Result<Vec<DirLock>> {
     let mut locks = Vec::new();
     let mut p = root.to_path_buf();
-    let lock_dir = |p: &Path| -> Result<File> {
-        ensure!(not_link(p)?.is_dir(), "{}", t().features.transfer_target_parent_not_directory);
-        let f = OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .custom_flags(0x0200_0000 | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(p)?;
-        check_handle(&f, root)?;
-        Ok(f)
-    };
-    locks.push(lock_dir(&p)?);
+    #[cfg(not(windows))]
+    ensure!(!protected(&root.join(relative)), "{}", t().features.transfer_protected_path);
+    locks.push(open_dir(&p, root)?);
     if let Some(parent) = relative.parent() {
         for c in parent.components() {
             p.push(c);
             if create && !p.exists() {
                 std::fs::create_dir(&p)?;
             }
-            locks.push(lock_dir(&p)?);
+            locks.push(open_dir(&p, root)?);
         }
     }
     Ok(locks)
@@ -389,13 +483,9 @@ pub(super) fn plan(
             let target = safe_relative(&old.target)?;
             let temp = temp_path(root, &target, key);
             match std::fs::symlink_metadata(&temp) {
-                Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
+                Ok(m) if regular(&m) => {
                     let _locks = parents(root, &target, false)?;
-                    let mut file = OpenOptions::new()
-                        .read(true)
-                        .share_mode(1)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                        .open(&temp)?;
+                    let mut file = open_read(&temp)?;
                     check_handle(&file, root)?;
                     let offset = file.metadata()?.len();
                     if offset <= item.size {
@@ -447,12 +537,29 @@ pub(super) fn plan(
 }
 fn finalized(path: &Path, item: &FileInfo) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| {
-        m.is_file()
-            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        regular(&m)
             && m.len() == item.size
             && item.same_time(modified_ns(&m))
     })
 }
+fn temp_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(windows)]
+    options.share_mode(1).attributes(FILE_ATTRIBUTE_HIDDEN).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    #[cfg(not(windows))]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    #[cfg(not(windows))]
+    {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(std::io::Error::other(t().features.transfer_temp_replaced));
+        }
+    }
+    Ok(file)
+}
+
 /// Open the partial file of `partial` positioned at `offset`; the bytes
 /// after `offset` are discarded.
 pub(super) fn open(root: &Path, key: &str, partial: &PartialFile, offset: u64) -> Result<Receiving> {
@@ -460,14 +567,7 @@ pub(super) fn open(root: &Path, key: &str, partial: &PartialFile, offset: u64) -
     ensure!(!partial.info.directory, "{}", t().features.transfer_directory_has_no_content);
     let target = safe_relative(&partial.target)?;
     let locks = parents(root, &target, true)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .share_mode(1)
-        .attributes(FILE_ATTRIBUTE_HIDDEN)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(temp_path(root, &target, key))?;
+    let mut file = temp_file(&temp_path(root, &target, key))?;
     check_handle(&file, root)?;
     let length = file.metadata()?.len();
     ensure!(
@@ -506,6 +606,7 @@ pub(super) fn temp_path(root: &Path, relative: &Path, key: &str) -> PathBuf {
 }
 /// Set the final modification time (100 ns precision) and drop the hidden
 /// attribute of a finished partial file.
+#[cfg(windows)]
 fn seal(file: &File, mtime_ns: u64) -> Result<()> {
     use windows::Win32::Storage::FileSystem::{
         FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
@@ -531,6 +632,14 @@ fn seal(file: &File, mtime_ns: u64) -> Result<()> {
     unsafe { SetFileInformationByHandle(handle, FileBasicInfo, (&raw const update).cast(), size) }?;
     Ok(())
 }
+#[cfg(not(windows))]
+fn seal(file: &File, mtime_ns: u64) -> Result<()> {
+    if mtime_ns > 0 {
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_nanos(mtime_ns))?;
+    }
+    Ok(())
+}
+
 fn unique_name(root: &Path, relative: &Path) -> Result<PathBuf> {
     let stem = relative
         .file_stem()
@@ -551,6 +660,47 @@ fn unique_name(root: &Path, relative: &Path) -> Result<PathBuf> {
     }
     anyhow::bail!("{}", t().features.transfer_unique_name_unavailable)
 }
+#[cfg(windows)]
+fn save_temp(source: &Path, destination: &Path, replace: bool) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let (from, to) = (wide(source), wide(destination));
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_WRITE_THROUGH
+    };
+    unsafe {
+        MoveFileExW(
+            windows::core::PCWSTR(from.as_ptr()),
+            windows::core::PCWSTR(to.as_ptr()),
+            flags,
+        )
+    }
+    .context(t().features.transfer_save_failed)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn save_temp(source: &Path, destination: &Path, replace: bool) -> Result<()> {
+    // A concurrent writer must never turn rename/skip into an overwrite.
+    #[cfg(target_os = "macos")]
+    if !replace {
+        let from = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+        let to = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+        // SAFETY: both paths are NUL-terminated and live throughout renamex_np.
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        return Ok(());
+    }
+    std::fs::rename(source, destination)?;
+    Ok(())
+}
+
 /// Save a complete partial file under its final name per `policy`: replace
 /// (overwrite), pick a free "name (n)" (rename) or drop it (skip) when the
 /// name is taken by then.
@@ -576,10 +726,18 @@ pub(super) async fn finish(
     let key = key.to_owned();
     tokio::task::spawn_blocking(move || -> Result<PartialFile> {
         let _locks = locks;
-        seal(&file, partial.info.mtime_ns())?;
-        drop(file);
         let relative = safe_relative(&partial.target)?;
         let source = temp_path(&root, &relative, &key);
+        #[cfg(not(windows))]
+        {
+            check_handle(&file, &root)?;
+            let actual = file.metadata()?;
+            let named = not_link(&source)?;
+            ensure!(actual.dev() == named.dev() && actual.ino() == named.ino() && actual.nlink() == 1,
+                "{}", t().features.transfer_temp_replaced);
+        }
+        seal(&file, partial.info.mtime_ns())?;
+        drop(file);
         let mut target = relative.clone();
         let mut replace = false;
         if std::fs::symlink_metadata(root.join(&target)).is_ok() {
@@ -597,25 +755,7 @@ pub(super) async fn finish(
                 _ => target = unique_name(&root, &relative)?,
             }
         }
-        use std::os::windows::ffi::OsStrExt;
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
-        let (from, to) = (wide(&source), wide(&root.join(&target)));
-        use windows::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        let flags = if replace {
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-        } else {
-            MOVEFILE_WRITE_THROUGH
-        };
-        unsafe {
-            MoveFileExW(
-                windows::core::PCWSTR(from.as_ptr()),
-                windows::core::PCWSTR(to.as_ptr()),
-                flags,
-            )
-        }
-        .context(t().features.transfer_save_failed)?;
+        save_temp(&source, &root.join(&target), replace)?;
         partial.target = target.to_str().context(t().features.transfer_target_name_invalid)?.replace('\\', "/");
         partial.done = true;
         Ok(partial)
@@ -645,7 +785,7 @@ pub(super) fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<(
         match std::fs::symlink_metadata(&p) {
             Ok(m) => {
                 ensure!(
-                    m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    regular(&m),
                     "{}", t().features.transfer_temp_replaced
                 );
                 std::fs::remove_file(p)?;
@@ -717,7 +857,58 @@ mod tests {
         assert!(local_path("C:\\Windows\\..\\x").is_err());
         assert!(local_path("\\\\server\\share").is_err());
         assert!(local_path("relative\\path").is_err());
+        #[cfg(windows)]
         assert_eq!(local_path("C:").unwrap(), PathBuf::from("C:\\"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_reject_links_and_protected_state() {
+        let root = scratch("paths");
+        let home = home_dir().unwrap();
+        let downloads = home.join("Downloads");
+        assert_eq!(local_path(":/Default").unwrap(), if downloads.is_dir() { downloads } else { home });
+        assert_eq!(local_path("/").unwrap(), PathBuf::from("/"));
+        assert_eq!(local_path(root.to_str().unwrap()).unwrap(), root);
+        assert!(local_path("/missing/../x").is_err());
+        let state = crate::product::local_data_dir().unwrap().join("nested/file");
+        assert!(protected(&state));
+        assert!(local_path(state.to_str().unwrap()).is_err());
+        assert!(protected(&crate::product::program_data_dir().unwrap()));
+        assert!(!protected(&root));
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(not_link(&root).is_ok());
+        assert!(not_link(&link).is_err());
+        assert!(local_path(link.join("missing").to_str().unwrap()).is_err());
+        assert!(check_handle(&File::open(&root).unwrap(), &root.join("other")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_finish_handles_late_conflicts() {
+        use tokio::io::AsyncWriteExt;
+        for policy in [conflict::OVERWRITE, conflict::SKIP, conflict::RENAME] {
+            let root = scratch("finish");
+            let key = uuid::Uuid::new_v4().to_string();
+            let item = FileInfo::file("file".into(), 3, 0);
+            let fresh = plan(&root, &key, &item, policy, None).unwrap();
+            let mut receiving = open(&root, &key, &fresh.partial, 0).unwrap();
+            receiving.file.write_all(b"new").await.unwrap();
+            receiving.position = 3;
+            std::fs::write(root.join("file"), b"old").unwrap();
+            let result = finish(receiving, &root, &key, policy).await.unwrap();
+            assert_eq!(result.skipped, policy == conflict::SKIP);
+            assert_eq!(result.done, !result.skipped);
+            assert_eq!(std::fs::read(root.join("file")).unwrap(),
+                if policy == conflict::OVERWRITE { b"new" } else { b"old" });
+            if policy == conflict::RENAME {
+                assert_eq!(std::fs::read(root.join("file (1)")).unwrap(), b"new");
+            }
+            assert!(!temp_path(&root, Path::new("file"), &key).exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -758,6 +949,7 @@ mod tests {
         assert_eq!(fresh.plan, wire::ItemPlan::default());
         let mut receiving = open(&root, &key, &fresh.partial, 0).unwrap();
         let temp = temp_path(&root, Path::new("d/f.bin"), &key);
+        #[cfg(windows)]
         assert!(std::fs::metadata(&temp).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -797,6 +989,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join("d/f (1).bin")).unwrap(), b"abcdef");
         assert_eq!(std::fs::read(root.join("d/f.bin")).unwrap(), b"old");
         let saved = std::fs::metadata(root.join("d/f (1).bin")).unwrap();
+        #[cfg(windows)]
         assert_eq!(saved.file_attributes() & FILE_ATTRIBUTE_HIDDEN, 0);
         assert_eq!(modified_ns(&saved), 1_600_000_000_123_456_700);
         assert!(!temp.exists());

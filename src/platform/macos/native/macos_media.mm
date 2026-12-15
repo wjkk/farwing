@@ -698,21 +698,87 @@ int64_t fw_macos_clipboard_change_count() {
     }
 }
 
-bool fw_macos_clipboard_read_text(uint8_t** out_ptr, size_t* out_len) {
+static bool copy_clipboard_data(NSData* data, uint8_t** out_ptr, size_t* out_len) {
     if (!out_ptr || !out_len) return false;
     *out_ptr = nullptr;
     *out_len = 0;
+    if (!data.length || data.length > 128 * 1024 * 1024) return false;
+    auto* copy = static_cast<uint8_t*>(std::malloc(data.length));
+    if (!copy) return false;
+    std::memcpy(copy, data.bytes, data.length);
+    *out_ptr = copy;
+    *out_len = data.length;
+    return true;
+}
+
+bool fw_macos_clipboard_read_text(uint8_t** out_ptr, size_t* out_len) {
     @autoreleasepool {
         NSString* text = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-        if (!text) return false;
-        NSData* utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
-        if (!utf8 || utf8.length == 0) return false;
-        auto* copy = static_cast<uint8_t*>(std::malloc(utf8.length));
-        if (!copy) return false;
-        std::memcpy(copy, utf8.bytes, utf8.length);
-        *out_ptr = copy;
-        *out_len = utf8.length;
-        return true;
+        return copy_clipboard_data([text dataUsingEncoding:NSUTF8StringEncoding], out_ptr, out_len);
+    }
+}
+
+bool fw_macos_clipboard_read_image_png(uint8_t** out_ptr, size_t* out_len) {
+    @autoreleasepool {
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        NSData* png = [pb dataForType:NSPasteboardTypePNG];
+        if (!png.length) {
+            NSData* tiff = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiff.length) {
+                NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc] initWithData:tiff];
+                png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            }
+        }
+        return copy_clipboard_data(png, out_ptr, out_len);
+    }
+}
+
+bool fw_macos_clipboard_write_image_png(const uint8_t* ptr, size_t len) {
+    if (!ptr || !len) return false;
+    @autoreleasepool {
+        NSData* png = [NSData dataWithBytes:ptr length:len];
+        NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc] initWithData:png];
+        NSData* tiff = [bitmap TIFFRepresentation];
+        NSPasteboardItem* item = [[NSPasteboardItem alloc] init];
+        if (!tiff || ![item setData:png forType:NSPasteboardTypePNG] ||
+            ![item setData:tiff forType:NSPasteboardTypeTIFF]) return false;
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb writeObjects:@[item]];
+    }
+}
+
+bool fw_macos_clipboard_read_file_urls(uint8_t** out_ptr, size_t* out_len) {
+    @autoreleasepool {
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        NSArray* urls = [pb readObjectsForClasses:@[[NSURL class]]
+                                          options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+        NSMutableArray<NSString*>* paths = [NSMutableArray array];
+        for (NSURL* url in urls) {
+            NSString* path = url.path;
+            if (!url.isFileURL || !path.isAbsolutePath ||
+                [path rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound)
+                return false;
+            [paths addObject:path];
+        }
+        NSString* list = [paths componentsJoinedByString:@"\n"];
+        return copy_clipboard_data([list dataUsingEncoding:NSUTF8StringEncoding], out_ptr, out_len);
+    }
+}
+
+bool fw_macos_clipboard_write_file_urls(const uint8_t* ptr, size_t len) {
+    if (!ptr || !len) return false;
+    @autoreleasepool {
+        NSString* list = [[NSString alloc] initWithBytes:ptr length:len encoding:NSUTF8StringEncoding];
+        NSMutableArray<NSURL*>* urls = [NSMutableArray array];
+        for (NSString* path in [list componentsSeparatedByString:@"\n"]) {
+            if (!path.isAbsolutePath) return false;
+            [urls addObject:[NSURL fileURLWithPath:path]];
+        }
+        if (!urls.count) return false;
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb writeObjects:urls];
     }
 }
 

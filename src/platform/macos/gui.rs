@@ -1876,6 +1876,11 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let (Some(win), Some(viewer)) = (self.window.as_ref(), self.viewer.as_mut())
+            && viewer.handle_file_event(win, &event)
+        {
+            return;
+        }
         let consumed = if let (Some(win), Some(egui_state)) =
             (self.window.as_ref(), self.egui_state.as_mut())
         {
