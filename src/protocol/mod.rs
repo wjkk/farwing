@@ -69,6 +69,7 @@ mod dispatch_tests {
             if kind != FrameType::Hello {
                 assert!(peer::decode_hello(&bytes).unwrap().is_none(), "hello claimed {kind:?}");
             }
+            #[cfg(windows)]
             assert_eq!(
                 crate::features::stream_control::wire::decode(&bytes)
                     .map(|m| m.is_some())

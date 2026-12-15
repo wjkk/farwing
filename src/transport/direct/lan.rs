@@ -3,6 +3,7 @@
 //! query by multicast and broadcast and collect signed announcements.
 
 use super::LocalDevice;
+#[cfg(windows)]
 use crate::session::host_client::HostClient;
 use anyhow::{Context, Result};
 use farwing_protocol::direct::{self as wire, lan};
@@ -46,7 +47,7 @@ fn announce(local: &LocalDevice, port: u16, methods: Vec<String>, nonce: &str) -
         v: farwing_protocol::PROTOCOL_VERSION,
         device_id: local.identity.device_id.clone(),
         name: local.name.clone(),
-        platform: farwing_protocol::Platform::Windows,
+        platform: crate::product::current_platform(),
         version: String::new(),
         public_key: local.identity.public_key(),
         port,
@@ -71,6 +72,7 @@ impl Drop for Responder {
     }
 }
 
+#[cfg(windows)]
 impl Responder {
     pub(crate) fn start(
         _client: HostClient,
@@ -130,7 +132,7 @@ async fn send(socket: &UdpSocket, message: &impl serde::Serialize, to: SocketAdd
 /// come up later are joined on the next announcement.
 fn join_lan_adapters(socket: &UdpSocket, joined: &mut Vec<Ipv4Addr>) {
     let socket = socket2::SockRef::from(socket);
-    for address in crate::platform::windows::device_profile::lan_ipv4_addresses() {
+    for address in crate::platform::device_profile::lan_ipv4_addresses() {
         if joined.contains(&address) {
             continue;
         }
@@ -196,7 +198,7 @@ fn query_socket(local: Ipv4Addr) -> Result<UdpSocket> {
 /// adapter's address instead of its LAN address.
 pub(crate) async fn discover(wait: Duration) -> Result<Vec<Found>> {
     let mut sockets = vec![(Arc::new(query_socket(Ipv4Addr::UNSPECIFIED)?), false)];
-    for address in crate::platform::windows::device_profile::lan_ipv4_addresses() {
+    for address in crate::platform::device_profile::lan_ipv4_addresses() {
         match query_socket(address) {
             Ok(socket) => sockets.push((Arc::new(socket), true)),
             Err(error) => tracing::debug!(%error, %address, "LAN discovery adapter unavailable"),

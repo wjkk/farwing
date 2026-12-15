@@ -870,6 +870,13 @@ enum Body {
     Raw(Bytes, &'static str),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LanInfo {
+    pub mac: String,
+    pub inner_ip: String,
+    pub subnet_mask: String,
+}
+
 #[derive(Clone)]
 pub struct ServerApi {
     http: ServerHttp,
@@ -1044,7 +1051,10 @@ impl ServerApi {
     }
 
     pub(crate) async fn latest_release(&self, channel: &str) -> Result<Option<ReleaseInfo>> {
-        let path = format!("{}?channel={channel}", path::updates(Platform::Windows.as_str()));
+        let path = format!(
+            "{}?channel={channel}",
+            path::updates(crate::product::current_platform().as_str())
+        );
         let info: wire::UpdateInfo = self
             .call(Method::GET, &path, Body::None, REQUEST_TIMEOUT, Auth::None)
             .await?;
@@ -1457,10 +1467,7 @@ impl ServerApi {
         Ok(response.body)
     }
 
-    pub(crate) async fn wol_info(
-        &self,
-        info: crate::features::host::wol::packet::LanInfo,
-    ) -> Result<bool> {
+    pub(crate) async fn wol_info(&self, info: LanInfo) -> Result<bool> {
         let request = wire::WolInfoRequest {
             mac: info.mac,
             inner_ip: info.inner_ip,

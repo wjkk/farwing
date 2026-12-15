@@ -7,9 +7,12 @@
 //! server. [`lan`] finds hosts on the local network; [`store`] keeps paired
 //! devices, the account's device list and the pairing code.
 
+#[cfg(windows)]
 pub(crate) mod client;
+#[cfg(windows)]
 pub(crate) mod host;
 pub(crate) mod lan;
+#[cfg(windows)]
 pub(crate) mod managed;
 pub(crate) mod store;
 
@@ -69,7 +72,7 @@ pub(crate) fn device_name(native: &crate::account::auth::NativeIdentity) -> Stri
     native
         .device_name()
         .map(str::to_owned)
-        .or_else(|| crate::platform::windows::device_profile::computer_name().ok())
+        .or_else(|| crate::platform::device_profile::computer_name().ok())
         .unwrap_or_else(|| native.suggested_name())
 }
 

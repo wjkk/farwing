@@ -1,6 +1,5 @@
 //! Wake-on-LAN target (`wol.wake` push) and a bounded, local-subnet send plan.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddrV4};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Target {
@@ -8,12 +7,7 @@ pub(crate) struct Target {
     pub ip: Ipv4Addr,
     pub prefix: u8,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct LanInfo {
-    pub mac: String,
-    pub inner_ip: String,
-    pub subnet_mask: String,
-}
+pub(crate) use crate::account::api::LanInfo;
 pub(crate) fn mac(value: &str) -> Result<[u8; 6]> {
     ensure!(value.len() <= 17, "MAC长度无效");
     let text = value.replace([':', '-'], "");

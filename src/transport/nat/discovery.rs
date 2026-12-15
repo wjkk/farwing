@@ -395,8 +395,8 @@ impl Drop for Running {
 
 async fn monitor() {
     let _running = Running;
-    let changes = Arc::new(crate::platform::windows::wol::Changes::default());
-    let _watcher = crate::platform::windows::wol::Watcher::new(changes.clone())
+    let changes = Arc::new(crate::platform::network_watch::Changes::default());
+    let _watcher = crate::platform::network_watch::Watcher::new(changes.clone())
         .map_err(|error| tracing::debug!(%error, "NAT discovery without network notifications"))
         .ok();
     loop {

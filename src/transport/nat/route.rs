@@ -1,8 +1,14 @@
 //! The IPv4 default route: the network fingerprint for cached discovery
 //! results and the gateway that port mapping requests go to.
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)]
+pub(crate) use crate::platform::macos::route::{Fingerprint, Network, current, fingerprint};
+
+#[cfg(windows)]
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Local address and gateway of the default IPv4 route.
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Network {
     pub local: Ipv4Addr,
@@ -12,6 +18,7 @@ pub(crate) struct Network {
 
 /// The current default route, from the system's best route towards a public
 /// address. Nothing is sent.
+#[cfg(windows)]
 pub(crate) fn current() -> Option<Network> {
     use windows::Win32::{
         NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2},
@@ -38,6 +45,7 @@ pub(crate) fn current() -> Option<Network> {
 }
 
 /// Source address of the best IPv6 route towards a public address.
+#[cfg(windows)]
 fn ipv6_source() -> Option<Ipv6Addr> {
     use windows::Win32::{
         NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2},
@@ -63,12 +71,14 @@ fn ipv6_source() -> Option<Ipv6Addr> {
 /// The paths a session can use: the IPv4 default route and the IPv6 source
 /// address. Interface, route and address notifications are frequent (VPN and
 /// virtual adapters, address lifetimes); only a change here moves sessions.
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
     ipv4: Option<Network>,
     ipv6: Option<Ipv6Addr>,
 }
 
+#[cfg(windows)]
 pub(crate) fn fingerprint() -> Fingerprint {
     Fingerprint {
         ipv4: current(),

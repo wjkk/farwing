@@ -11,6 +11,7 @@ use keyring::{Entry, Error as KeyringError};
 mod secret;
 pub(crate) use secret::SecretEntry;
 
+#[cfg(windows)]
 pub(crate) fn enroll_resident() -> Result<()> {
     use crate::platform::windows::host_service::vault;
     if vault::applies()? {
@@ -38,6 +39,7 @@ pub(crate) fn enroll_resident() -> Result<()> {
     SecretEntry::new(&service(), SESSION_ACCOUNT)?.clear_portable()?;
     Ok(())
 }
+#[cfg(windows)]
 fn ensure_resident_owner() -> Result<()> {
     use crate::platform::windows::host_service::vault;
     anyhow::ensure!(
@@ -47,6 +49,7 @@ fn ensure_resident_owner() -> Result<()> {
     );
     Ok(())
 }
+#[cfg(windows)]
 pub(crate) fn restore_portable() -> Result<()> {
     use crate::platform::windows::host_service::vault;
     if !vault::applies()? {
@@ -278,13 +281,13 @@ impl NativeIdentity {
 
     pub(crate) fn device_init_request(
         &self,
-        hardware: &crate::platform::windows::device_profile::Hardware,
+        hardware: &crate::platform::device_profile::Hardware,
     ) -> Result<DeviceInitRequest> {
         self.validate_schema()?;
         Ok(DeviceInitRequest {
             installation_id: self.client_id.clone(),
             name: self.name.clone().unwrap_or_else(|| hardware.name.clone()),
-            platform: farwing_protocol::Platform::Windows,
+            platform: crate::product::current_platform(),
             os: hardware.os.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             capabilities: crate::account::feature_ability::local_capabilities(),
@@ -516,11 +519,11 @@ fn session_store_lock() -> Result<std::fs::File> {
 }
 
 fn credential_store_lock(filename: &str) -> Result<std::fs::File> {
-    let directory = if crate::platform::windows::host_service::vault::applies()? {
-        crate::platform::windows::host_service::vault::root()?
+    let directory = if crate::platform::vault::applies()? {
+        crate::platform::vault::root()?
     } else {
         crate::product::local_data_dir()
-            .context("LOCALAPPDATA is required for session-store coordination")?
+            .context("local application data directory is required for session-store coordination")?
             .join("locks")
     };
     std::fs::create_dir_all(&directory).context("create session coordination directory")?;

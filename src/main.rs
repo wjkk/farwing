@@ -7,14 +7,16 @@
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     use clap::{Parser, Subcommand};
+    use std::path::PathBuf;
 
     #[derive(Parser)]
     #[command(
         name = "Farwing",
         version,
-        about = "Farwing Client (macOS — Phase 0 foundation)"
+        about = "Farwing Client (macOS — Phase 1A core CLI)"
     )]
     struct MacCli {
+        /// 配置档名称，隔离身份、配置和凭据
         #[arg(long, global = true, value_name = "NAME")]
         profile: Option<String>,
         #[command(subcommand)]
@@ -22,15 +24,83 @@ fn main() -> anyhow::Result<()> {
     }
 
     #[derive(Subcommand)]
+    enum MacServerAction {
+        /// 保存服务器地址（可选固定证书指纹或导入自定义 CA）
+        Set {
+            address: String,
+            #[arg(long)]
+            pin: Option<String>,
+            #[arg(long)]
+            ca: Option<PathBuf>,
+        },
+        /// 显示当前服务器设置
+        Show,
+        /// 连接服务器，显示证书指纹与服务器信息（不保存）
+        Probe { address: String },
+    }
+
+    #[derive(Subcommand)]
     enum MacCommands {
-        /// Probe native macOS hardware, network route, paths, and WebRTC NetEq FFI
+        /// 检测本机硬件、网卡、路由、数据目录与 NetEq 音频引擎
         Probe,
+        /// 显示本机的设备 ID 与设备公钥
+        Id,
+        /// 配置或检测 Farwing Server
+        Server {
+            #[command(subcommand)]
+            action: MacServerAction,
+        },
+        /// 登录到已配置的 Farwing Server
+        Login {
+            #[arg(long)]
+            server: Option<String>,
+            #[arg(long)]
+            username: Option<String>,
+            #[arg(long)]
+            password_stdin: bool,
+        },
+        /// 退出登录并清除本机凭据
+        Logout,
+        /// 列出当前账号下的设备
+        Devices,
+        /// 发现局域网中的 Farwing 被控端
+        Lan {
+            #[arg(long, default_value_t = 2)]
+            seconds: u64,
+        },
     }
 
     let cli = MacCli::parse();
     farwing::product::init_profile(cli.profile.as_deref())?;
     match cli.command.unwrap_or(MacCommands::Probe) {
-        MacCommands::Probe => farwing::macos_probe::print_summary(),
+        MacCommands::Probe => farwing::macos_cli::probe(),
+        MacCommands::Id => farwing::macos_cli::id(),
+        MacCommands::Server { action } => match action {
+            MacServerAction::Set { address, pin, ca } => {
+                farwing::macos_cli::server_set(&address, pin.as_deref(), ca.as_deref())
+            }
+            MacServerAction::Show => farwing::macos_cli::server_show(),
+            MacServerAction::Probe { address } => tokio::runtime::Runtime::new()?
+                .block_on(farwing::macos_cli::server_probe(&address)),
+        },
+        MacCommands::Login {
+            server,
+            username,
+            password_stdin,
+        } => tokio::runtime::Runtime::new()?.block_on(farwing::macos_cli::login(
+            server.as_deref(),
+            username,
+            password_stdin,
+        )),
+        MacCommands::Logout => {
+            tokio::runtime::Runtime::new()?.block_on(farwing::macos_cli::logout())
+        }
+        MacCommands::Devices => {
+            tokio::runtime::Runtime::new()?.block_on(farwing::macos_cli::devices())
+        }
+        MacCommands::Lan { seconds } => {
+            tokio::runtime::Runtime::new()?.block_on(farwing::macos_cli::lan(seconds))
+        }
     }
 }
 

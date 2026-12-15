@@ -24,7 +24,6 @@ const fn starts_with(text: &str, prefix: &str) -> bool {
     true
 }
 
-#[cfg(windows)]
 pub mod account;
 #[cfg(windows)]
 pub mod application;
@@ -33,12 +32,9 @@ pub mod diagnostics;
 pub mod features;
 pub mod i18n;
 pub mod media;
-#[cfg(windows)]
 pub mod protocol;
-#[cfg(windows)]
 pub mod session;
 pub(crate) mod storage;
-#[cfg(windows)]
 pub mod transport;
 
 #[cfg(windows)]
@@ -49,31 +45,4 @@ mod ui;
 pub(crate) mod platform;
 
 #[cfg(target_os = "macos")]
-pub mod macos_probe {
-    //! Diagnostic summary of the native macOS platform layer (Phase 0).
-    use anyhow::Result;
-
-    pub fn print_summary() -> Result<()> {
-        let hw = crate::platform::macos::device_profile::Hardware::read()?;
-        let ips = crate::platform::macos::device_profile::lan_ipv4_addresses();
-        let route = crate::platform::macos::route::fingerprint();
-        let data_dir = crate::product::local_data_dir()?;
-        let mut rx = crate::media::audio::neteq::Receiver::new()?;
-        let mut pcm = [0.0f32; 480 * 2];
-        let mut stats = crate::media::audio::neteq::Statistics::default();
-        rx.block(&mut pcm, &mut stats)?;
-        println!("Farwing {} ({})", env!("CARGO_PKG_VERSION"), crate::product::current_platform().as_str());
-        println!("  host      : {}", hw.name);
-        println!("  os        : {}", hw.os);
-        println!("  model     : {}", hw.base_board);
-        println!("  cpu       : {}", hw.cpu);
-        println!("  memory    : {} MiB", hw.memory);
-        println!("  screen    : {}", hw.screen);
-        println!("  mac       : {}", hw.mac);
-        println!("  lan_ipv4  : {:?}", ips);
-        println!("  route     : {:?}", route);
-        println!("  data_dir  : {}", data_dir.display());
-        println!("  neteq_ok  : output_samples={}", stats.output_samples);
-        Ok(())
-    }
-}
+pub mod macos_cli;

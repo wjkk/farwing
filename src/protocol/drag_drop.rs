@@ -232,7 +232,7 @@ fn validate(packet: &Packet) -> Result<()> {
         Payload::Feedback(v) => ensure!(v.effect & !COPY == 0, "拖放效果不支持"),
         Payload::Image(v) => ensure!(v.valid(), "拖放图像无效"),
         Payload::Files(v) => ensure!(
-            crate::features::clipboard::wire::is_frame(v),
+            peer::is_type(v, &[FrameType::Clipboard]),
             "拖放文件消息无效"
         ),
         _ => {}
@@ -256,6 +256,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn drag_frames_stay_small_and_carry_clipboard_messages() {
         let files = crate::features::clipboard::wire::push(

@@ -274,13 +274,18 @@ pub(crate) fn controller_recovery() -> bool {
 /// offers synthetic pointers (`docs/protocol/touch-pen-brief.md` §5.4).
 pub(crate) fn host_features() -> BTreeMap<String, u32> {
     let mut features = host_static_features();
-    if crate::platform::windows::input::pointer::available() {
-        features.insert(feature::TOUCH.to_owned(), 1);
-        features.insert(feature::PEN.to_owned(), 1);
+    #[cfg(windows)]
+    {
+        if crate::platform::windows::input::pointer::available() {
+            features.insert(feature::TOUCH.to_owned(), 1);
+            features.insert(feature::PEN.to_owned(), 1);
+        }
+        if crate::platform::windows::host_service::service::secure_attention_available() {
+            features.insert(feature::INPUT_SAS.to_owned(), 1);
+        }
     }
-    if crate::platform::windows::host_service::service::secure_attention_available() {
-        features.insert(feature::INPUT_SAS.to_owned(), 1);
-    }
+    #[cfg(not(windows))]
+    let _ = &mut features;
     features
 }
 
@@ -404,10 +409,13 @@ mod tests {
         assert!(received.response && received.request_id == 3);
         assert!(received.features().has(feature::VIDEO_RECOVERY));
         // Touch and pen only where synthetic pointers exist.
+        #[cfg(windows)]
         assert_eq!(
             received.features().has(feature::TOUCH),
             crate::platform::windows::input::pointer::available()
         );
+        #[cfg(not(windows))]
+        assert!(!received.features().has(feature::TOUCH));
         assert!(body_of(FrameType::Hello, &response).is_some());
         assert!(body_of(FrameType::Session, &response).is_none());
     }

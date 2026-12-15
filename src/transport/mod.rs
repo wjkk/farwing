@@ -4,11 +4,23 @@ pub(crate) mod outbox;
 pub(crate) mod direct;
 pub(crate) mod happy_eyeballs;
 pub(crate) mod nat;
+#[cfg(windows)]
 pub mod video_receiver;
 pub(crate) mod rsfec;
+#[cfg(windows)]
 pub mod rtc;
 pub(crate) mod rtcp_timing;
+#[cfg(windows)]
 pub mod signal;
+#[cfg(not(windows))]
+pub mod signal {
+    pub(crate) mod identity;
+
+    pub(crate) fn presence_available(_device_id: &str, _user_id: &str) -> bool {
+        false
+    }
+}
+#[cfg(windows)]
 pub(crate) mod timing;
 pub(crate) mod transfer;
 pub(crate) mod fct;

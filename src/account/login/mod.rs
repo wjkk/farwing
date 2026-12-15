@@ -103,8 +103,9 @@ fn prompt(label: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
-/// Read a line without echo on a Windows console; falls back to a plain read
-/// when standard input is redirected.
+/// Read a line without echo on the console; falls back to a plain read when
+/// standard input is redirected.
+#[cfg(windows)]
 fn read_hidden(label: &str) -> Result<String> {
     use std::io::Write as _;
     use windows::Win32::System::Console::{
@@ -127,6 +128,11 @@ fn read_hidden(label: &str) -> Result<String> {
     }
     result.context("读取密码失败")?;
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn read_hidden(label: &str) -> Result<String> {
+    crate::platform::macos::console::read_hidden(label)
 }
 
 pub async fn login_with_progress<F>(credentials: Credentials, report: F) -> Result<LoginOutcome>
