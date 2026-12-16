@@ -29,6 +29,10 @@ cargo build --bin Farwing
 
 # 单元测试（包含 VideoToolbox 编解码回环、HID 键位映射、launchd plist 校验）
 cargo test --lib
+
+# 自动化回归测试（完整用例规范见 docs/acceptance-test-plan.md）
+./scripts/regression.sh --mode quick
+./scripts/regression.sh --mode full
 ```
 
 ## 命令行用法
