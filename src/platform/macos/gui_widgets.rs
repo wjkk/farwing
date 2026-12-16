@@ -24,8 +24,6 @@ pub(super) enum Icon {
     Records,
     /// Notifications: a bell.
     Notices,
-    /// Chat: a speech bubble.
-    Chat,
 }
 
 pub(super) fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
@@ -63,20 +61,6 @@ pub(super) fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color:
                 s,
             ));
             p.line_segment([q(-2.0, 8.0), q(2.0, 8.0)], s);
-        }
-        Icon::Chat => {
-            p.add(egui::Shape::closed_line(
-                vec![
-                    q(-9.0, -7.0),
-                    q(9.0, -7.0),
-                    q(9.0, 4.0),
-                    q(-1.0, 4.0),
-                    q(-6.0, 8.5),
-                    q(-6.0, 4.0),
-                    q(-9.0, 4.0),
-                ],
-                s,
-            ));
         }
         Icon::Records => {
             p.circle_stroke(c, 8.5, s);

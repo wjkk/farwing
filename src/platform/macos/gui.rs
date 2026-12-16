@@ -78,9 +78,6 @@ use winit::{
 enum Page {
     /// Every device to connect to, and the connect bar.
     Devices,
-    Friends,
-    /// Groups and direct messages.
-    Chat,
     /// Who may connect to this device.
     ThisDevice,
     /// Connections and account events.
@@ -94,8 +91,6 @@ impl Page {
         let text = t();
         match self {
             Self::Devices => text.center.page_devices,
-            Self::Friends => text.center.page_friends,
-            Self::Chat => text.chat.page,
             Self::ThisDevice => text.center.page_this_device,
             Self::Records => text.records.page,
             Self::Notices => text.notices.page,
@@ -773,14 +768,12 @@ impl MacGuiApp {
                     Page::ThisDevice => self.draw_host(ui, &host),
                     Page::Settings => self.draw_settings(ui),
                     Page::Records => self.draw_records(ui),
-                    page => {
-                        cards::page_header(ui, page.title(), "", |_| {});
+                    Page::Notices => {
+                        cards::page_header(ui, Page::Notices.title(), "", |_| {});
                         if self.account.is_none() {
                             self.locked_card(ui);
-                        } else if page == Page::Notices {
-                            empty(ui, tr("暂无通知", "No notifications"));
                         } else {
-                            empty(ui, &format!("{} · Phase 10", page.title()));
+                            empty(ui, tr("暂无通知", "No notifications"));
                         }
                     }
                 }
@@ -918,8 +911,6 @@ impl MacGuiApp {
                 ui.add_space(24.0);
                 for (page, icon) in [
                     (Page::Devices, Icon::Monitor),
-                    (Page::Friends, Icon::Friends),
-                    (Page::Chat, Icon::Chat),
                     (Page::ThisDevice, Icon::Host),
                     (Page::Records, Icon::Records),
                     (Page::Notices, Icon::Notices),
@@ -931,7 +922,7 @@ impl MacGuiApp {
                         ui.add_space(8.0);
                     }
                     let locked = match page {
-                        Page::Friends | Page::Chat | Page::Notices => self.account.is_none(),
+                        Page::Notices => self.account.is_none(),
                         Page::Records => self.server_config.is_none(),
                         _ => false,
                     };
@@ -1404,8 +1395,6 @@ mod tests {
             Page::Devices,
             Page::ThisDevice,
             Page::Records,
-            Page::Friends,
-            Page::Chat,
             Page::Notices,
             Page::Settings,
         ] {

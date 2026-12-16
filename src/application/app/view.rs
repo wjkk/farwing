@@ -702,40 +702,6 @@ impl DeviceCenterApp {
                 ) {
                     self.center_ui.page = Page::Devices;
                 }
-                let pending = self
-                    .friends
-                    .data
-                    .as_ref()
-                    .map(|d| d.incoming.len())
-                    .filter(|count| *count > 0);
-                if nav_item(
-                    ui,
-                    Icon::Friends,
-                    Page::Friends.title(),
-                    pending,
-                    locked(Page::Friends),
-                    self.center_ui.page == Page::Friends,
-                ) {
-                    if self.center_ui.page != Page::Friends && !locked(Page::Friends) {
-                        self.request_friends(super::friends::FriendOperation::Refresh);
-                    }
-                    self.center_ui.page = Page::Friends;
-                }
-                let chat_unread = self
-                    .chat
-                    .as_ref()
-                    .map(|chat| chat.view().totals().0 as usize)
-                    .filter(|count| *count > 0 && access == Access::Account);
-                if nav_item(
-                    ui,
-                    Icon::Chat,
-                    Page::Chat.title(),
-                    chat_unread,
-                    locked(Page::Chat),
-                    self.center_ui.page == Page::Chat,
-                ) {
-                    self.center_ui.page = Page::Chat;
-                }
                 let connected = self
                     .host
                     .as_ref()

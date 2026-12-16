@@ -372,7 +372,6 @@ impl DeviceCenterApp {
     fn account_access_section(&mut self, ui: &mut egui::Ui, access: Access) {
         let text = &t().center;
         cards::section_heading(ui, text.account_devices_and_friends, None, |_| {});
-        let mut friends = false;
         let mut sign_in = false;
         cards::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -381,16 +380,6 @@ impl DeviceCenterApp {
                     ui.set_min_height(theme::CONTROL_HEIGHT);
                     ui.label(RichText::new(text.other_account_devices).strong());
                     cards::chip(ui, text.full_control, GREEN);
-                });
-                ui.horizontal(|ui| {
-                    ui.set_min_height(theme::CONTROL_HEIGHT);
-                    ui.label(RichText::new(text.friends).strong());
-                    cards::chip(ui, text.as_granted, AMBER);
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        friends = ui
-                            .add(crate::ui::controls::secondary(text.manage_friends))
-                            .clicked();
-                    });
                 });
             } else {
                 ui.horizontal(|ui| {
@@ -403,10 +392,6 @@ impl DeviceCenterApp {
                 });
             }
         });
-        if friends {
-            self.center_ui.page = Page::Friends;
-            self.request_friends(super::super::friends::FriendOperation::Refresh);
-        }
         if sign_in {
             self.sign_in();
         }

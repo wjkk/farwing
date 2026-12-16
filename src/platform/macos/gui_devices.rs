@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DeviceTab {
     Mine,
-    Friends,
     Nearby,
     Recent,
 }
@@ -324,7 +323,7 @@ impl MacGuiApp {
             let state = lock_shared(&self.shared);
             let busy = match self.device_tab {
                 Nearby => state.lan_scanning,
-                Mine | Friends => state.server_devices_loading,
+                Mine => state.server_devices_loading,
                 Recent => false,
             };
             (busy, state.lan_hosts.len())
@@ -350,7 +349,7 @@ impl MacGuiApp {
         let nearby = format!("{}  {nearby_count}", text.tab_nearby);
         self.device_tabs(ui, &nearby);
         ui.add_space(12.0);
-        if matches!(self.device_tab, Mine | Friends) && self.account.is_none() {
+        if self.device_tab == Mine && self.account.is_none() {
             self.locked_card(ui);
             return;
         }
@@ -360,16 +359,11 @@ impl MacGuiApp {
         controls::page_scroll(("devices", self.device_tab)).show(ui, |ui| match self.device_tab {
             Nearby => self.nearby(ui, &query),
             Recent => self.draw_recent(ui, &query),
-            Mine | Friends => {
-                let owned = self.device_tab == Mine;
+            Mine => {
                 let (devices, error) = {
                     let state = lock_shared(&self.shared);
                     (
-                        if owned {
-                            state.server_devices.clone()
-                        } else {
-                            state.server_shared.clone()
-                        },
+                        state.server_devices.clone(),
                         state.server_devices_error.clone(),
                     )
                 };
@@ -382,7 +376,7 @@ impl MacGuiApp {
                     .filter(|d| matches(&query, &[&d.alias, &d.device_id, &d.platform_label()]))
                 {
                     found = true;
-                    ui.push_id(&dev.device_id, |ui| self.draw_server_device(ui, dev, owned));
+                    ui.push_id(&dev.device_id, |ui| self.draw_server_device(ui, dev, true));
                 }
                 if !found {
                     empty(
@@ -426,7 +420,6 @@ impl MacGuiApp {
             &mut self.device_tab,
             &[
                 (Mine, text.tab_mine),
-                (Friends, text.tab_friends),
                 (Nearby, nearby),
                 (Recent, text.tab_recent),
             ],

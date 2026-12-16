@@ -123,12 +123,18 @@ impl DeviceCenterApp {
             label(text.tab_recent, counts[3]),
         ];
         let before = self.direct.tab;
+        if self.direct.tab == DeviceTab::Friends {
+            self.direct.tab = if access == Access::Account {
+                DeviceTab::Mine
+            } else {
+                DeviceTab::Nearby
+            };
+        }
         if cards::tabs(
             ui,
             &mut self.direct.tab,
             &[
                 (DeviceTab::Mine, labels[0].as_str()),
-                (DeviceTab::Friends, labels[1].as_str()),
                 (DeviceTab::Nearby, labels[2].as_str()),
                 (DeviceTab::Recent, labels[3].as_str()),
             ],
