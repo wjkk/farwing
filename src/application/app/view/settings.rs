@@ -100,7 +100,10 @@ impl DeviceCenterApp {
                 ui.add_space(14.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for (group, tabs) in SettingsTab::groups() {
-                    ui.label(RichText::new(group).small().color(MUTED));
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(group).small().color(MUTED));
+                    });
                     for tab in tabs {
                         if nav_item(ui, tab.icon(), tab.label(), None, false, current == *tab) {
                             chosen = Some(*tab);

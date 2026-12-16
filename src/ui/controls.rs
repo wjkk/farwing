@@ -58,6 +58,13 @@ pub const HEIGHT: f32 = theme::CONTROL_HEIGHT;
 pub const COMPACT_HEIGHT: f32 = theme::COMPACT_HEIGHT;
 pub const ACCENT: Color32 = theme::ACCENT;
 
+pub(crate) fn status_dot(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32, glow: bool) {
+    if glow {
+        painter.circle_filled(center, radius + 3.0, color.gamma_multiply(0.22));
+    }
+    painter.circle_filled(center, radius, color);
+}
+
 #[cfg(feature = "desktop")]
 /// Pages use the whole remaining viewport for both scrolling and content.
 /// Preserve page IDs so each page retains independent scrolling state.
@@ -160,23 +167,29 @@ fn sized_switch(ui: &mut egui::Ui, value: &mut bool, size: egui::Vec2) -> egui::
         *value = !*value;
         response.mark_changed();
     }
-    ui.painter().rect_filled(
-        rect,
-        size.y / 2.0,
-        if *value { theme::ACCENT } else { theme::LINE },
-    );
-    ui.painter().circle_filled(
-        egui::pos2(
-            if *value {
-                rect.right() - size.y / 2.0
-            } else {
-                rect.left() + size.y / 2.0
-            },
-            rect.center().y,
-        ),
-        size.y / 2.0 - 3.0,
-        theme::TEXT,
-    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let t = ui.ctx().animate_bool_responsive(response.id, *value);
+    let on_track = if response.hovered() {
+        Color32::from_rgb(96, 156, 252)
+    } else {
+        theme::ACCENT
+    };
+    ui.painter().rect_filled(rect, size.y / 2.0, theme::SURFACE.lerp_to_gamma(on_track, t));
+    if t < 0.99 {
+        let border = if response.hovered() { theme::BORDER_FOCUS } else { theme::LINE };
+        ui.painter().rect_stroke(
+            rect,
+            size.y / 2.0,
+            Stroke::new(1.0, border.gamma_multiply(1.0 - t)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let center = egui::pos2(egui::lerp(rect.left() + size.y / 2.0..=rect.right() - size.y / 2.0, t), rect.center().y);
+    let radius = size.y / 2.0 - 3.0;
+    if *value {
+        ui.painter().circle_filled(center + vec2(0.0, 1.0), radius, Color32::from_black_alpha(55));
+    }
+    ui.painter().circle_filled(center, radius, if *value { Color32::WHITE } else { TEXT });
     response
 }
 
@@ -759,9 +772,10 @@ pub fn configure(style: &mut egui::Style, height: f32) {
 
 pub fn dialog_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(theme::BG)
+        .fill(Color32::from_rgb(24, 29, 38))
         .stroke(Stroke::new(1.0, LINE))
         .corner_radius(theme::PANEL_RADIUS)
+        .shadow(egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(128) })
         .inner_margin(egui::Margin::same(theme::DIALOG_MARGIN))
 }
 
@@ -797,7 +811,7 @@ pub(crate) fn release_notes(ui: &mut egui::Ui, notes: &str) {
 }
 
 pub fn primary(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).color(Color32::WHITE))
+    egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
         .fill(ACCENT)
         .stroke(Stroke::NONE)
         .min_size(vec2(64.0, HEIGHT))
@@ -814,7 +828,7 @@ pub(crate) fn centered_button(label: &str) -> egui::Button<'_> {
 pub(crate) fn centered_primary(label: &str) -> egui::Button<'_> {
     egui::Button::new((
         egui::Atom::grow(),
-        RichText::new(label).color(Color32::WHITE),
+        RichText::new(label).color(Color32::WHITE).strong(),
         egui::Atom::grow(),
     ))
     .gap(0.0)
@@ -978,20 +992,30 @@ pub(crate) fn value_button(
     label: impl Into<egui::WidgetText>,
 ) -> egui::Response {
     ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(0.0, 0.0);
+        ui.spacing_mut().button_padding = vec2(10.0, 0.0);
         let disabled = &mut ui.visuals_mut().widgets.noninteractive;
         disabled.weak_bg_fill = Color32::TRANSPARENT;
         disabled.bg_fill = Color32::TRANSPARENT;
         disabled.bg_stroke = Stroke::NONE;
         let inactive = &mut ui.visuals_mut().widgets.inactive;
-        inactive.weak_bg_fill = Color32::TRANSPARENT;
-        inactive.bg_fill = Color32::TRANSPARENT;
-        inactive.bg_stroke = Stroke::NONE;
-        ui.add_sized(
+        inactive.weak_bg_fill = theme::BG;
+        inactive.bg_fill = theme::BG;
+        inactive.bg_stroke = Stroke::new(1.0, LINE);
+        let response = ui.add_sized(
             size,
-            egui::Button::new((label.into(), egui::Atom::grow())).gap(0.0),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+            egui::Button::new((label.into(), egui::Atom::grow()))
+                .gap(0.0)
+                .corner_radius(theme::CONTROL_RADIUS),
+        );
+        if ui.is_enabled() && (response.hovered() || response.has_focus()) {
+            ui.painter().rect_stroke(
+                response.rect,
+                theme::CONTROL_RADIUS,
+                Stroke::new(1.0, theme::BORDER_FOCUS),
+                egui::StrokeKind::Inside,
+            );
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     })
     .inner
 }

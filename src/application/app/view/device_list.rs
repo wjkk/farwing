@@ -110,11 +110,18 @@ fn paint_row(
         } else {
             background
         };
-        ui.painter().rect_filled(rect, 8.0, fill);
+        ui.painter().rect_filled(rect, theme::PANEL_RADIUS, fill);
         ui.painter().rect_stroke(
             rect,
-            8.0,
-            Stroke::new(1.0, if row.selected { theme::BORDER_FOCUS } else { LINE }),
+            theme::PANEL_RADIUS,
+            Stroke::new(
+                1.0,
+                if row.selected || response.hovered() {
+                    theme::BORDER_FOCUS
+                } else {
+                    LINE
+                },
+            ),
             egui::StrokeKind::Inside,
         );
         let tile = egui::Rect::from_min_size(
@@ -122,6 +129,12 @@ fn paint_row(
             TILE,
         );
         paint_tile(ui, tile, &row.tile);
+        ui.painter().rect_stroke(
+            tile,
+            7.0,
+            Stroke::new(1.0, LINE),
+            egui::StrokeKind::Inside,
+        );
         // Actions first: the text gets what they leave.
         let mut buttons = ui.new_child(
             egui::UiBuilder::new()
@@ -144,8 +157,8 @@ fn paint_row(
             ui.add(egui::Label::new(RichText::new(row.title).strong()).truncate())
                 .on_hover_text(row.title);
             if let Some((status, color)) = row.status {
-                let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.0, color);
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                crate::ui::controls::status_dot(ui.painter(), dot.center(), 3.0, color, color == GREEN);
                 ui.label(RichText::new(status).size(theme::SMALL).color(color));
             }
             for (text, color) in row.chips {

@@ -7,29 +7,29 @@ mod device_center;
 #[cfg(feature = "desktop")]
 pub(crate) use device_center::*;
 
-pub const BG: Color32 = Color32::from_rgb(22, 26, 33);
-pub const SIDEBAR: Color32 = Color32::from_rgb(16, 20, 26);
-pub const SURFACE: Color32 = Color32::from_rgb(31, 37, 47);
-pub const LINE: Color32 = Color32::from_rgb(45, 53, 66);
-pub const TEXT: Color32 = Color32::from_rgb(231, 235, 242);
-pub const MUTED: Color32 = Color32::from_rgb(156, 167, 184);
-pub const ACCENT: Color32 = Color32::from_rgb(75, 136, 235);
-pub const GREEN: Color32 = Color32::from_rgb(102, 207, 156);
-pub const AMBER: Color32 = Color32::from_rgb(238, 190, 111);
-pub const RED: Color32 = Color32::from_rgb(241, 125, 132);
-pub const DANGER_FILL: Color32 = Color32::from_rgb(161, 56, 67);
+pub const BG: Color32 = Color32::from_rgb(18, 22, 29);
+pub const SIDEBAR: Color32 = Color32::from_rgb(13, 16, 22);
+pub const SURFACE: Color32 = Color32::from_rgb(27, 32, 42);
+pub const LINE: Color32 = Color32::from_rgb(41, 49, 64);
+pub const TEXT: Color32 = Color32::from_rgb(238, 242, 248);
+pub const MUTED: Color32 = Color32::from_rgb(144, 157, 178);
+pub const ACCENT: Color32 = Color32::from_rgb(79, 143, 247);
+pub const GREEN: Color32 = Color32::from_rgb(88, 212, 156);
+pub const AMBER: Color32 = Color32::from_rgb(242, 193, 102);
+pub const RED: Color32 = Color32::from_rgb(242, 122, 132);
+pub const DANGER_FILL: Color32 = Color32::from_rgb(179, 54, 68);
 pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(85, 34, 43);
 pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(140, 59, 72);
 pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 235, 238);
 pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
 pub const CONTROLLED_TITLE_GAP: f32 = 12.0;
-pub const HOVER: Color32 = Color32::from_rgb(44, 54, 69);
-pub const WINDOW_BORDER: Color32 = Color32::from_rgb(78, 101, 139);
-pub const BORDER_FOCUS: Color32 = Color32::from_rgb(81, 107, 142);
-pub const SELECTED: Color32 = Color32::from_rgb(33, 51, 77);
-pub const SELECTION: Color32 = Color32::from_rgb(40, 70, 112);
-pub const ACTIVE: Color32 = Color32::from_rgb(36, 60, 92);
-pub const DISABLED: Color32 = Color32::from_gray(90);
+pub const HOVER: Color32 = Color32::from_rgb(36, 44, 58);
+pub const WINDOW_BORDER: Color32 = Color32::from_rgb(66, 88, 122);
+pub const BORDER_FOCUS: Color32 = Color32::from_rgb(79, 122, 186);
+pub const SELECTED: Color32 = Color32::from_rgb(27, 45, 72);
+pub const SELECTION: Color32 = Color32::from_rgb(38, 72, 120);
+pub const ACTIVE: Color32 = Color32::from_rgb(33, 56, 89);
+pub const DISABLED: Color32 = Color32::from_rgb(92, 102, 118);
 pub const VIEWER_SCRIM: Color32 = Color32::from_rgba_premultiplied(8, 10, 14, 232);
 pub const CONNECTION_WALLPAPER_DIM: u8 = 166;
 pub const CONNECTION_WALLPAPER_DETAIL_DIM: u8 = 212;
@@ -96,8 +96,8 @@ pub const DEVICE_MENU_ROW_GAP: f32 = 2.0;
 pub const SCREEN_TAB_MIN_WIDTH: f32 = 108.0;
 pub const SCREEN_TAB_MAX_WIDTH: f32 = 184.0;
 pub const CONTEXT_MENU_WIDTH: f32 = 248.0;
-pub const CONTROL_RADIUS: u8 = 5;
-pub const PANEL_RADIUS: u8 = 8;
+pub const CONTROL_RADIUS: u8 = 7;
+pub const PANEL_RADIUS: u8 = 12;
 
 pub fn typography(style: &mut egui::Style, height: f32) {
     let size = if height < CONTROL_HEIGHT {
@@ -133,6 +133,12 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.selection.bg_fill = SELECTION;
     style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
     style.visuals.window_corner_radius = PANEL_RADIUS.into();
+    style.visuals.popup_shadow = egui::Shadow {
+        offset: [0, 8], blur: 22, spread: 0, color: Color32::from_black_alpha(96),
+    };
+    style.visuals.window_shadow = egui::Shadow {
+        offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(120),
+    };
     super::controls::configure(&mut style, CONTROL_HEIGHT);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.interaction.selectable_labels = false;

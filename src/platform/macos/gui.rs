@@ -813,13 +813,12 @@ impl MacGuiApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui, host: &HostRuntimeState) {
-        egui::Panel::bottom("center-status")
+        let panel = egui::Panel::bottom("center-status")
             .resizable(false)
             .exact_size(30.0)
             .frame(
                 egui::Frame::new()
                     .fill(SIDEBAR)
-                    .stroke(Stroke::new(1.0, LINE))
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| {
@@ -883,10 +882,13 @@ impl MacGuiApp {
                     });
                 });
             });
+        let rect = panel.response.rect;
+        ui.painter()
+            .hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, LINE));
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui, host: &HostRuntimeState) {
-        egui::Panel::left("center-navigation")
+        let panel = egui::Panel::left("center-navigation")
             .resizable(false)
             .exact_size(theme::SIDEBAR_WIDTH)
             .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(egui::Margin {
@@ -946,6 +948,11 @@ impl MacGuiApp {
                     self.account_footer(ui)
                 });
             });
+        ui.painter().vline(
+            panel.response.rect.right() - 0.5,
+            panel.response.rect.y_range(),
+            Stroke::new(1.0, LINE),
+        );
     }
 
     fn account_footer(&mut self, ui: &mut egui::Ui) {

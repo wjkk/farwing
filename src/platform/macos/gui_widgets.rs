@@ -213,6 +213,7 @@ pub(super) fn nav_item(
         vec2(ui.available_width(), theme::NAV_HEIGHT),
         Sense::click(),
     );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -222,10 +223,28 @@ pub(super) fn nav_item(
         )
     });
     if selected || response.hovered() || response.has_focus() {
-        ui.painter()
-            .rect_filled(rect, 5.0, if selected { theme::SELECTED } else { SURFACE });
+        ui.painter().rect_filled(
+            rect,
+            theme::CONTROL_RADIUS,
+            if selected { theme::SELECTED } else { SURFACE },
+        );
     }
-    if response.has_focus() {
+    if selected {
+        ui.painter().rect_stroke(
+            rect,
+            theme::CONTROL_RADIUS,
+            Stroke::new(1.0, BLUE.gamma_multiply(0.32)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 4.5, rect.center().y),
+                vec2(3.0, 18.0),
+            ),
+            1.5,
+            BLUE,
+        );
+    } else if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
             theme::CONTROL_RADIUS,
@@ -235,12 +254,12 @@ pub(super) fn nav_item(
     }
     paint_icon(
         ui.painter(),
-        egui::Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(22.0, 22.0)),
+        egui::Rect::from_center_size(rect.left_center() + vec2(22.0, 0.0), vec2(22.0, 22.0)),
         icon,
         if selected { BLUE } else { MUTED },
     );
     ui.painter().text(
-        rect.left_center() + vec2(42.0, 0.0),
+        rect.left_center() + vec2(44.0, 0.0),
         egui::Align2::LEFT_CENTER,
         title,
         FontId::proportional(crate::ui::theme::BODY),
@@ -254,13 +273,28 @@ pub(super) fn nav_item(
             MUTED,
         );
     } else if let Some(count) = count {
-        ui.painter().text(
-            rect.right_center() - vec2(12.0, 0.0),
-            egui::Align2::RIGHT_CENTER,
+        let color = if selected { TEXT } else { MUTED };
+        let galley = ui.painter().layout_no_wrap(
             count.to_string(),
-            FontId::proportional(crate::ui::theme::SMALL),
-            MUTED,
+            FontId::proportional(crate::ui::theme::TINY),
+            color,
         );
+        let badge_w = (galley.size().x + 12.0).max(20.0);
+        let badge = egui::Rect::from_center_size(
+            rect.right_center() - vec2(10.0 + badge_w * 0.5, 0.0),
+            vec2(badge_w, 18.0),
+        );
+        ui.painter().rect_filled(
+            badge,
+            9.0,
+            if selected {
+                BLUE.gamma_multiply(0.24)
+            } else {
+                LINE.gamma_multiply(0.65)
+            },
+        );
+        ui.painter()
+            .galley(badge.center() - galley.size() * 0.5, galley, color);
     }
     response.clicked()
 }
@@ -272,7 +306,13 @@ pub(super) fn form_row(
     content: impl FnOnce(&mut egui::Ui),
 ) {
     form_row_content(ui, label, hint, content);
-    ui.separator();
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, LINE.gamma_multiply(0.55)),
+    );
 }
 
 fn form_row_content(
@@ -360,13 +400,13 @@ pub(super) fn device_row(
         } else {
             SURFACE
         };
-        ui.painter().rect_filled(rect, 8.0, fill);
+        ui.painter().rect_filled(rect, theme::PANEL_RADIUS, fill);
         ui.painter().rect_stroke(
             rect,
-            8.0,
+            theme::PANEL_RADIUS,
             Stroke::new(
                 1.0,
-                if row.selected {
+                if row.selected || response.hovered() {
                     theme::BORDER_FOCUS
                 } else {
                     LINE
@@ -378,7 +418,9 @@ pub(super) fn device_row(
             egui::pos2(rect.left() + 12.0, rect.center().y - TILE.y / 2.0),
             TILE,
         );
-        ui.painter().rect_filled(tile, 6.0, BG);
+        ui.painter().rect_filled(tile, 7.0, BG);
+        ui.painter()
+            .rect_stroke(tile, 7.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
         let icon = egui::Rect::from_center_size(tile.center(), vec2(28.0, 28.0));
         system_icon(ui.painter(), icon, row.platform);
         // Actions first: the text gets what they leave.
@@ -427,8 +469,8 @@ pub(super) fn device_row(
                     .on_hover_text(row.title);
             });
             if let Some((status, color)) = row.status {
-                let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.0, color);
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                controls::status_dot(ui.painter(), dot.center(), 3.0, color, color == GREEN);
                 ui.label(RichText::new(status).size(theme::SMALL).color(color));
             }
             for (text, color) in row.chips {
@@ -579,8 +621,8 @@ fn system_icon(p: &egui::Painter, rect: egui::Rect, platform: farwing_protocol::
 }
 
 pub(super) fn dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 3.0, color);
+    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    controls::status_dot(ui.painter(), rect.center(), 3.0, color, color == GREEN);
 }
 
 pub(super) fn input(
@@ -612,27 +654,35 @@ pub(super) fn tabs<T: Copy + PartialEq>(
         let mut changed = false;
         egui::Frame::new()
             .fill(SIDEBAR)
+            .stroke(Stroke::new(1.0, LINE))
             .corner_radius(theme::PANEL_RADIUS)
-            .inner_margin(3)
+            .inner_margin(4)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     for &(option, label) in options {
                         let selected = *value == option;
-                        let button = egui::Button::new(RichText::new(label).color(if selected {
-                            TEXT
+                        let text = if selected {
+                            RichText::new(label).color(TEXT).strong()
                         } else {
-                            MUTED
-                        }))
-                        .fill(if selected {
-                            theme::SELECTED
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(Stroke::NONE)
-                        .truncate();
+                            RichText::new(label).color(MUTED)
+                        };
+                        let button = egui::Button::new(text)
+                            .fill(if selected {
+                                theme::SELECTED
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if selected {
+                                Stroke::new(1.0, theme::BORDER_FOCUS.gamma_multiply(0.8))
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(theme::CONTROL_RADIUS)
+                            .truncate();
                         if ui
                             .add_sized([width, 30.0], button)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(label)
                             .clicked()
                             && !selected

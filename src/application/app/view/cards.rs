@@ -58,7 +58,7 @@ const AVATAR_COLORS: [Color32; 6] = [
 
 /// The shared card: the controls' section frame with room inside.
 pub(super) fn card() -> egui::Frame {
-    crate::ui::controls::section_frame().inner_margin(egui::Margin::symmetric(14, 12))
+    crate::ui::controls::section_frame().inner_margin(egui::Margin::symmetric(18, 16))
 }
 
 /// Page title with one explanatory line under it, actions on the right.
@@ -107,9 +107,11 @@ pub(super) fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Respo
         color,
     );
     let (rect, response) =
-        ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
+        ui.allocate_exact_size(galley.size() + vec2(16.0, 6.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
+    ui.painter().rect_stroke(rect, rect.height() / 2.0,
+        Stroke::new(1.0, color.gamma_multiply(0.28)), egui::StrokeKind::Inside);
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
     response
@@ -180,24 +182,26 @@ pub(super) fn tabs<T: Copy + PartialEq>(
     let mut changed = false;
     egui::Frame::new()
         .fill(SIDEBAR)
+        .stroke(Stroke::new(1.0, LINE))
         .corner_radius(theme::PANEL_RADIUS)
-        .inner_margin(3)
+        .inner_margin(4)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for (option, label) in options {
                     let selected = *value == *option;
-                    let button = egui::Button::new(
-                        RichText::new(*label).color(if selected { TEXT } else { MUTED }),
-                    )
+                    let button = egui::Button::new(if selected {
+                        RichText::new(*label).color(TEXT).strong()
+                    } else { RichText::new(*label).color(MUTED) })
                     .fill(if selected {
                         theme::SELECTED
                     } else {
                         Color32::TRANSPARENT
                     })
-                    .stroke(Stroke::NONE)
+                    .stroke(if selected { Stroke::new(1.0, theme::BORDER_FOCUS.gamma_multiply(0.8)) } else { Stroke::NONE })
+                    .corner_radius(theme::CONTROL_RADIUS)
                     .min_size(vec2(150.0, 30.0));
-                    let response = ui.add(button);
+                    let response = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, *label)
                     });
@@ -356,12 +360,13 @@ pub(super) fn locked(
     let mut chosen = None;
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.add_space(12.0);
+        ui.add_space(18.0);
         ui.vertical_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
             let color = if offline { AMBER } else { BLUE };
             ui.painter()
-                .circle_filled(rect.center(), 20.0, color.gamma_multiply(0.14));
+                .circle_filled(rect.center(), 22.0, color.gamma_multiply(0.14));
+            ui.painter().circle_stroke(rect.center(), 22.0, Stroke::new(1.0, color.gamma_multiply(0.32)));
             if offline {
                 paint_icon(
                     ui.painter(),
@@ -372,7 +377,7 @@ pub(super) fn locked(
             } else {
                 paint_lock(ui.painter(), rect.center(), 18.0, color);
             }
-            ui.add_space(8.0);
+            ui.add_space(18.0);
             ui.label(RichText::new(title).size(theme::SECTION).strong());
             if let Some(detail) = detail {
                 ui.label(RichText::new(detail).size(theme::SMALL).color(MUTED));
@@ -445,6 +450,8 @@ pub(super) fn caps_icons(ui: &mut egui::Ui, list: &[String], empty: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, icon) + pad * 2.0, Sense::hover());
     ui.painter()
         .rect_filled(rect, rect.height() / 2.0, BLUE.gamma_multiply(0.16));
+    ui.painter().rect_stroke(rect, rect.height() / 2.0,
+        Stroke::new(1.0, BLUE.gamma_multiply(0.24)), egui::StrokeKind::Inside);
     for (index, cap) in granted.into_iter().enumerate() {
         let cell = egui::Rect::from_min_size(
             rect.min + pad + vec2(index as f32 * (icon + gap), 0.0),

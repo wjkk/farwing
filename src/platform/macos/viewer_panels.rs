@@ -59,17 +59,31 @@ impl HudButton {
     }
 
     fn draw(&self, ui: &mut egui::Ui) -> bool {
-        let color = if self.warning { AMBER } else { TEXT };
-        let mut button = egui::Button::new(RichText::new(self.label).color(color))
+        let label = if self.action == HudAction::Disconnect {
+            RichText::new(self.label).color(egui::Color32::WHITE).strong()
+        } else if self.warning {
+            RichText::new(self.label).color(AMBER)
+        } else if self.active {
+            RichText::new(self.label).color(TEXT).strong()
+        } else {
+            RichText::new(self.label).color(TEXT)
+        };
+        let mut button = egui::Button::new(label)
             .corner_radius(CONTROL_RADIUS)
             .min_size(vec2(self.width(ui), COMPACT_HEIGHT))
             .truncate();
         if self.action == HudAction::Disconnect {
             button = button.fill(DANGER_FILL).stroke(Stroke::NONE);
         } else if self.active {
-            button = button.fill(SELECTED).stroke(Stroke::new(1.0, ACCENT));
+            button = button
+                .fill(SELECTED)
+                .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.75)));
+        } else {
+            button = button.fill(egui::Color32::TRANSPARENT).stroke(Stroke::NONE);
         }
-        let response = ui.add_enabled(self.enabled, button);
+        let response = ui
+            .add_enabled(self.enabled, button)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if self.action == HudAction::SecureAttention && !self.enabled {
             response.on_disabled_hover_text(tr(
                 "被控未安装后台服务或输入驱动，无法发送 Ctrl+Alt+Del",
@@ -85,6 +99,7 @@ impl HudButton {
 fn hud_row(
     ui: &mut egui::Ui,
     host: &str,
+    live: bool,
     buttons: &[HudButton],
     disconnect: &HudButton,
 ) -> Option<HudAction> {
@@ -139,8 +154,16 @@ fn hud_row(
                     chosen = Some(button.action);
                 }
             }
-            if ui.available_width() > 12.0 {
+            if ui.available_width() > 24.0 {
                 ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(12.0, COMPACT_HEIGHT), egui::Sense::hover());
+                    controls::status_dot(
+                        ui.painter(),
+                        dot.center(),
+                        3.5,
+                        if live { theme::GREEN } else { AMBER },
+                        live,
+                    );
                     ui.add(egui::Label::new(RichText::new(host).strong().color(TEXT)).truncate())
                         .on_hover_text(host);
                 });
@@ -373,7 +396,7 @@ impl ActiveViewer {
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
         hud_panel(ui, SIDEBAR, egui::Margin::symmetric(10, 5), |ui| {
-            match hud_row(ui, &host, &buttons, &disconnect) {
+            match hud_row(ui, &host, streaming, &buttons, &disconnect) {
                 Some(Disconnect) => want_disconnect = true,
                 Some(Mini) => self.toggle_mini(win, embedded),
                 Some(Fullscreen) => win.set_fullscreen(
@@ -1229,6 +1252,7 @@ mod tests {
                     hud_row(
                         ui,
                         &"Very long host name 主机".repeat(20),
+                        true,
                         &buttons,
                         &disconnect,
                     );

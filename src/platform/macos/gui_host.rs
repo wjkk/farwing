@@ -440,11 +440,13 @@ impl MacGuiApp {
             ui.set_width(ui.available_width());
             let width = label_column(ui);
             ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
-                ui.painter().circle_filled(
+                let (dot, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
+                controls::status_dot(
+                    ui.painter(),
                     dot.center(),
                     4.5,
                     if state.running { GREEN } else { MUTED },
+                    state.running,
                 );
                 let name = ui.scope(|ui| {
                     ui.set_max_width((ui.available_width() - 320.0).max(90.0));

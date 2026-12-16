@@ -77,13 +77,26 @@ fn copy_chip(ui: &mut egui::Ui, salt: &str, text: &str, value: &str, copied: &st
         .data(|data| data.get_temp::<Instant>(id))
         .filter(|at| at.elapsed() < Duration::from_secs(2));
     let response = ui
-        .add(egui::Button::new(RichText::new(text).monospace()))
+        .add(
+            egui::Button::new(RichText::new(text).monospace())
+                .fill(BG)
+                .stroke(Stroke::new(1.0, if recent.is_some() { GREEN } else { LINE }))
+                .corner_radius(theme::CONTROL_RADIUS),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if recent.is_some() {
             copied
         } else {
             t().common.click_to_copy
         });
+    if response.hovered() && recent.is_none() {
+        ui.painter().rect_stroke(
+            response.rect,
+            theme::CONTROL_RADIUS,
+            Stroke::new(1.0, theme::BORDER_FOCUS),
+            egui::StrokeKind::Inside,
+        );
+    }
     if response.clicked() {
         ui.ctx().copy_text(value.to_owned());
         ui.ctx().data_mut(|data| data.insert_temp(id, Instant::now()));
@@ -158,9 +171,14 @@ impl DeviceCenterApp {
             ui.set_width(ui.available_width());
             let label_width = label_column(ui);
             ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot.center(), 4.5, if allowed { GREEN } else { MUTED });
+                let (dot, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
+                crate::ui::controls::status_dot(
+                    ui.painter(),
+                    dot.center(),
+                    4.5,
+                    if allowed { GREEN } else { MUTED },
+                    allowed,
+                );
                 ui.label(
                     RichText::new(
                         identity

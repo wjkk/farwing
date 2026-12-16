@@ -55,13 +55,12 @@ impl DeviceCenterApp {
     }
 
     pub(super) fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("center-status")
+        let panel = egui::Panel::bottom("center-status")
             .resizable(false)
             .exact_size(HEIGHT)
             .frame(
                 egui::Frame::new()
                     .fill(SIDEBAR)
-                    .stroke(Stroke::new(1.0, LINE))
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| {
@@ -82,19 +81,28 @@ impl DeviceCenterApp {
                                     .size(theme::TINY)
                                     .color(GREEN),
                             );
-                            let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.0, GREEN);
+                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                            crate::ui::controls::status_dot(ui.painter(), dot.center(), 3.0, GREEN, true);
                         }
                     });
                 });
             });
+        let rect = panel.response.rect;
+        ui.painter()
+            .hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, LINE));
     }
 
     /// The server's state and address, with what can be done about it.
     fn server_status(&mut self, ui: &mut egui::Ui) {
         let state = self.server_state();
-        let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-        ui.painter().circle_filled(dot.center(), 3.0, state.color());
+        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        crate::ui::controls::status_dot(
+            ui.painter(),
+            dot.center(),
+            3.0,
+            state.color(),
+            state == ServerState::Online,
+        );
         ui.label(RichText::new(state.label()).size(theme::TINY).color(TEXT));
         if matches!(state, ServerState::Connecting | ServerState::Online | ServerState::Unreachable)
             && !self.server_name.trim().is_empty()

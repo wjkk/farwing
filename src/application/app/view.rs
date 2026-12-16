@@ -175,8 +175,6 @@ enum Icon {
     Records,
     /// Notifications: a bell.
     Notices,
-    /// Chat: a speech bubble.
-    Chat,
 }
 
 pub(super) fn configure_visuals(ctx: &egui::Context) {
@@ -218,20 +216,6 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
                 s,
             ));
             p.line_segment([q(-2.0, 8.0), q(2.0, 8.0)], s);
-        }
-        Icon::Chat => {
-            p.add(egui::Shape::closed_line(
-                vec![
-                    q(-9.0, -7.0),
-                    q(9.0, -7.0),
-                    q(9.0, 4.0),
-                    q(-1.0, 4.0),
-                    q(-6.0, 8.5),
-                    q(-6.0, 4.0),
-                    q(-9.0, 4.0),
-                ],
-                s,
-            ));
         }
         Icon::Records => {
             p.circle_stroke(c, 8.5, s);
@@ -390,10 +374,16 @@ fn nav_item(
         )
     });
     if selected || response.hovered() || response.has_focus() {
-        ui.painter()
-            .rect_filled(rect, 5.0, if selected { theme::SELECTED } else { SURFACE });
+        ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, if selected { theme::SELECTED } else { SURFACE });
     }
-    if response.has_focus() {
+    if selected {
+        ui.painter().rect_stroke(rect, theme::CONTROL_RADIUS,
+            Stroke::new(1.0, BLUE.gamma_multiply(0.32)), egui::StrokeKind::Inside);
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(egui::pos2(rect.left() + 4.5, rect.center().y), vec2(3.0, 18.0)),
+            1.5, BLUE,
+        );
+    } else if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
             theme::CONTROL_RADIUS,
@@ -422,21 +412,26 @@ fn nav_item(
             MUTED,
         );
     } else if let Some(count) = count {
-        ui.painter().text(
-            rect.right_center() - vec2(12.0, 0.0),
-            egui::Align2::RIGHT_CENTER,
-            count.to_string(),
-            FontId::proportional(crate::ui::theme::SMALL),
-            MUTED,
+        let count = count.to_string();
+        let color = if selected { TEXT } else { MUTED };
+        let galley = ui.painter().layout_no_wrap(count, FontId::proportional(crate::ui::theme::TINY), color);
+        let badge_w = (galley.size().x + 12.0).max(20.0);
+        let badge = egui::Rect::from_center_size(
+            rect.right_center() - vec2(10.0 + badge_w * 0.5, 0.0),
+            vec2(badge_w, 18.0),
         );
+        ui.painter().rect_filled(badge, 9.0, if selected { BLUE.gamma_multiply(0.24) } else { LINE.gamma_multiply(0.65) });
+        ui.painter().galley(badge.center() - galley.size() * 0.5, galley, color);
     }
-    response.clicked()
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 
 fn form_row(ui: &mut egui::Ui, label: &str, hint: &str, content: impl FnOnce(&mut egui::Ui)) {
     form_row_content(ui, label, hint, content);
-    ui.separator();
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, LINE.gamma_multiply(0.55)));
 }
 
 fn form_row_content(
@@ -655,7 +650,7 @@ impl DeviceCenterApp {
         let locked = |page: Page| page.needs_account() && access != Access::Account;
         // An exact size: a remembered one shrinks for good after any frame
         // narrower than the sidebar (a minimised or restored window).
-        egui::Panel::left("center-navigation")
+        let panel = egui::Panel::left("center-navigation")
             .resizable(false)
             .exact_size(theme::SIDEBAR_WIDTH)
             .frame(
@@ -776,6 +771,7 @@ impl DeviceCenterApp {
                     self.center_ui.components.button(ui, active);
                 });
             });
+        ui.painter().vline(panel.response.rect.right() - 0.5, panel.response.rect.y_range(), Stroke::new(1.0, LINE));
     }
 
     fn draw_account_footer(&mut self, ui: &mut egui::Ui) {

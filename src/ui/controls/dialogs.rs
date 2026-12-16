@@ -26,7 +26,9 @@ fn paint_dialog_icon(ui: &mut egui::Ui, rect: Rect, icon: DialogIcon) {
         _ => theme::ACCENT,
     };
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, theme::CONTROL_RADIUS, theme::SURFACE);
+    p.rect_filled(rect, theme::CONTROL_RADIUS, color.gamma_multiply(0.14));
+    p.rect_stroke(rect, theme::CONTROL_RADIUS,
+        Stroke::new(1.0, color.gamma_multiply(0.32)), egui::StrokeKind::Inside);
     let c = rect.center();
     let s = Stroke::new(theme::ICON_STROKE, color);
     let line = |a: egui::Vec2, b: egui::Vec2| {

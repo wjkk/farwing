@@ -273,6 +273,7 @@ fn system_cjk() -> Option<&'static SystemCjkFont> {
     FONT.as_ref()
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn has_system_cjk() -> bool {
     system_cjk().is_some()
 }
