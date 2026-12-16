@@ -1,6 +1,8 @@
 //! ScreenCaptureKit display video (zero-copy CVPixelBuffer) and system audio capture,
 //! plus the Farwing host `capture` backend facade on macOS.
-pub(crate) use crate::media::capture::{EncodingAdapter, Screen, Source, SourceGone};
+pub(crate) use crate::media::capture::{Screen, SourceGone};
+#[cfg(feature = "publish")]
+pub(crate) use crate::media::capture::Source;
 use crate::media::video_color::HdrMetadata;
 use anyhow::{Context, Result, ensure};
 use std::ffi::c_void;
@@ -232,6 +234,18 @@ pub(crate) fn create_device(_adapter: u64) -> Result<(Device, ())> {
 
 pub(crate) fn screens() -> Result<Vec<Screen>> {
     super::display::active_screens()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EncodingAdapter {
+    #[serde(default)]
+    pub id: Option<crate::media::selection::GpuId>,
+    pub luid: u64,
+    pub vendor: u32,
+    pub name: String,
+    /// User-mode driver version; 0 when unknown.
+    #[serde(default)]
+    pub driver: u64,
 }
 
 pub(crate) fn encoding_adapters() -> Result<Vec<EncodingAdapter>> {

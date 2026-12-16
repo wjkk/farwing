@@ -210,6 +210,23 @@ pub(crate) fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
 }
 
 impl Hardware {
+    pub(crate) fn profile(&self) -> crate::platform::DeviceProfile {
+        crate::platform::DeviceProfile {
+            platform: crate::product::PLATFORM,
+            name: self.name.clone(),
+            os: self.os.clone(),
+            hardware: Some(farwing_protocol::api::HardwareInfo {
+                cpu: self.cpu.clone(),
+                base_board: self.base_board.clone(),
+                video: self.video.clone(),
+                // Local diagnostics use MiB, registration uses bytes.
+                memory: self.memory.saturating_mul(1024 * 1024),
+                screen: self.screen.clone(),
+                mac: self.mac.clone(),
+            }),
+        }
+    }
+
     pub fn read() -> Result<Self> {
         let uuid = host_uuid()?;
         let mut value = Self {

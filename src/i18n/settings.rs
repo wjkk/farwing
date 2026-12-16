@@ -1,10 +1,5 @@
 //! Settings pages and dialogs of the device centre (src/application/app/view settings and related modules).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PowerAction {
-    Wake,
-    Shutdown,
-    Reboot,
-}
+use crate::account::power::PowerAction;
 
 pub(crate) struct Settings {
     // Navigation

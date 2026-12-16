@@ -1,7 +1,13 @@
 //! macOS `FrameSource` trait matching the host pipeline contract.
-use super::capture::{Desktop, Device, Frame, Source};
-use crate::platform::cursor_shape::Snapshot;
+pub(crate) use super::capture::Device;
+use super::capture::{Desktop, Frame, Source};
+pub(crate) use crate::platform::activity::Work;
+pub(crate) use crate::platform::cursor_shape::Snapshot;
 use anyhow::Result;
+
+pub(crate) fn device_lost(device: &Device) -> bool {
+    device.is_removed()
+}
 
 pub(crate) trait FrameSource {
     fn device(&self) -> &Device;

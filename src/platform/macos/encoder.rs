@@ -1,6 +1,6 @@
 //! Apple VideoToolbox hardware H.264 / HEVC low-latency Annex-B encoder
 //! and Farwing host `encoder` facade on macOS.
-pub(crate) use crate::media::encoding::{Encoded, FrameControl, FrameTiming};
+pub(crate) use crate::media::encoding::{Encoded, FrameControl};
 use crate::media::encoding::{Backend, Capability, Codec, Color, Format, LtrOutput, Rate};
 use anyhow::{Context, Result, ensure};
 use std::ffi::c_void;

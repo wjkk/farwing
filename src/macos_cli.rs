@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 
 use crate::account::api::{DeviceInfo, ServerApi};
 use crate::account::client::AuthenticatedClient;
-use crate::account::server::ServerConfig;
+use crate::account::server::{ProfileServer as _, ServerConfig};
 
 pub fn probe() -> Result<()> {
     let hw = crate::platform::macos::device_profile::Hardware::read()?;
@@ -55,44 +55,47 @@ pub fn probe() -> Result<()> {
         );
     }
     println!("  neteq_ok  : output_samples={}", stats.output_samples);
-    let bgra = vec![0x80u8; 1280 * 720 * 4];
-    for (codec, dec_codec) in [
-        (crate::media::encoding::Codec::H264, crate::media::VideoCodec::H264),
-        (crate::media::encoding::Codec::H265, crate::media::VideoCodec::H265),
-    ] {
-        let started = std::time::Instant::now();
-        match crate::platform::macos::encoder::VideoToolboxEncoder::new(
-            1280, 720, codec, 60, 4_000_000,
-        )
-        .and_then(|mut enc| {
-            let hw_flag = enc.is_hardware();
-            let frame = enc.encode_bgra(&bgra, 1280 * 4, 0, true)?;
-            Ok((hw_flag, frame))
-        }) {
-            Ok((hw_flag, Some(frame))) => {
-                let parsed =
-                    crate::media::video_format::parse_stream_format(codec.media(), &frame.data);
-                let dec_ok = crate::platform::macos::decoder::VideoToolboxDecoder::new(dec_codec)
-                    .and_then(|mut dec| dec.decode_annex_b(&frame.data, 0))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|pb| (pb.width, pb.height) == (1280, 720));
-                println!(
-                    "  vt_{:<4}   : hw={} keyframe={} bytes={} parsed={} dec_720p={} ({:.1} ms)",
-                    format!("{codec:?}").to_ascii_lowercase(),
-                    hw_flag,
-                    frame.keyframe,
-                    frame.data.len(),
-                    parsed.is_some(),
-                    dec_ok,
-                    started.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-            Ok((hw_flag, None)) => {
-                println!("  vt_{:?}   : hw={} no output", codec, hw_flag);
-            }
-            Err(err) => {
-                println!("  vt_{:?}   : error={err:#}", codec);
+    #[cfg(all(feature = "publish", feature = "controller"))]
+    {
+        let bgra = vec![0x80u8; 1280 * 720 * 4];
+        for (codec, dec_codec) in [
+            (crate::media::encoding::Codec::H264, crate::media::VideoCodec::H264),
+            (crate::media::encoding::Codec::H265, crate::media::VideoCodec::H265),
+        ] {
+            let started = std::time::Instant::now();
+            match crate::platform::macos::encoder::VideoToolboxEncoder::new(
+                1280, 720, codec, 60, 4_000_000,
+            )
+            .and_then(|mut enc| {
+                let hw_flag = enc.is_hardware();
+                let frame = enc.encode_bgra(&bgra, 1280 * 4, 0, true)?;
+                Ok((hw_flag, frame))
+            }) {
+                Ok((hw_flag, Some(frame))) => {
+                    let parsed =
+                        crate::media::video_format::parse_stream_format(codec.media(), &frame.data);
+                    let dec_ok = crate::platform::macos::decoder::VideoToolboxDecoder::new(dec_codec)
+                        .and_then(|mut dec| dec.decode_annex_b(&frame.data, 0))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|pb| (pb.width, pb.height) == (1280, 720));
+                    println!(
+                        "  vt_{:<4}   : hw={} keyframe={} bytes={} parsed={} dec_720p={} ({:.1} ms)",
+                        format!("{codec:?}").to_ascii_lowercase(),
+                        hw_flag,
+                        frame.keyframe,
+                        frame.data.len(),
+                        parsed.is_some(),
+                        dec_ok,
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                Ok((hw_flag, None)) => {
+                    println!("  vt_{:?}   : hw={} no output", codec, hw_flag);
+                }
+                Err(err) => {
+                    println!("  vt_{:?}   : error={err:#}", codec);
+                }
             }
         }
     }
@@ -113,7 +116,7 @@ pub fn id() -> Result<()> {
     Ok(())
 }
 
-pub fn server_set(address: &str, pin: Option<&str>, ca_file: Option<&Path>) -> Result<()> {
+pub async fn server_set(address: &str, pin: Option<&str>, ca_file: Option<&Path>) -> Result<()> {
     let ca = ca_file
         .map(|path| {
             std::fs::read_to_string(path)
@@ -121,7 +124,9 @@ pub fn server_set(address: &str, pin: Option<&str>, ca_file: Option<&Path>) -> R
         })
         .transpose()?;
     let config = ServerConfig::new(address, pin, ca)?;
-    config.save()?;
+    if let Some(warning) = crate::account::server::save_checked(&config).await? {
+        println!("{warning}");
+    }
     println!("服务器已设置为 {}", config.origin());
     if let Some(pin) = config.pinned_fingerprint() {
         println!("已固定证书指纹 {pin}");
@@ -259,6 +264,7 @@ fn print_device(index: Option<usize>, device: &DeviceInfo) {
     );
 }
 
+#[cfg(feature = "controller")]
 pub async fn lan(seconds: u64) -> Result<()> {
     let found =
         crate::transport::direct::lan::discover(Duration::from_secs(seconds.clamp(1, 30))).await?;
@@ -280,6 +286,7 @@ pub async fn lan(seconds: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 pub fn trusted_list() -> Result<()> {
     let list = crate::transport::direct::store::trusted();
     if list.is_empty() {
@@ -298,6 +305,7 @@ pub fn trusted_list() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 pub fn trusted_add(
     device_id: &str,
     public_key: &str,
@@ -329,6 +337,7 @@ pub fn trusted_add(
     Ok(())
 }
 
+#[cfg(feature = "host")]
 pub fn trusted_remove(device_id: &str) -> Result<()> {
     let removed = crate::transport::direct::store::remove_trusted(device_id)?;
     if removed == 0 {
@@ -339,6 +348,7 @@ pub fn trusted_remove(device_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 pub async fn host(
     serverless: bool,
     allow: bool,
@@ -348,7 +358,7 @@ pub async fn host(
 ) -> Result<()> {
     use crate::session::{
         host_client::HostClient,
-        presence::{ActivePresence, PresenceEvent, PresenceState},
+        presence::{ActivePresence, PresenceEvent, PresenceMode, PresenceState},
     };
 
     if request_tcc {
@@ -375,7 +385,7 @@ pub async fn host(
         HostClient::local()?
     } else {
         match AuthenticatedClient::from_saved_session() {
-            Ok(account) => HostClient::from(std::sync::Arc::new(account)),
+            Ok(account) => HostClient::signed_in(std::sync::Arc::new(account)),
             Err(_) => {
                 println!("未检测到已登录服务器账号，自动以无服务器直连模式启动。");
                 HostClient::local()?
@@ -407,7 +417,7 @@ pub async fn host(
 
     let device = client.direct_device()?;
     let ips = crate::platform::macos::device_profile::lan_ipv4_addresses();
-    let presence = ActivePresence::start(client.clone());
+    let presence = ActivePresence::start_host(client.clone(), PresenceMode::current());
 
     // Wait briefly for the direct TLS endpoint to bind its port.
     let mut direct_port = None;
@@ -502,10 +512,12 @@ pub async fn host(
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 pub fn gui() -> Result<()> {
     crate::platform::macos::gui::run_gui_window()
 }
 
+#[cfg(feature = "controller")]
 pub fn connect(
     target: Option<String>,
     direct: Option<String>,
@@ -524,6 +536,7 @@ pub fn connect(
     run_viewer_window(connect_target)
 }
 
+#[cfg(feature = "host")]
 pub fn service_install(
     serverless: bool,
     port: Option<u16>,
@@ -560,6 +573,7 @@ pub fn service_install(
     Ok(())
 }
 
+#[cfg(feature = "host")]
 pub fn service_uninstall() -> Result<()> {
     let removed = crate::platform::macos::service::uninstall()?;
     if removed {
@@ -576,6 +590,7 @@ pub fn service_uninstall() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 pub fn service_start() -> Result<()> {
     let st = crate::platform::macos::service::start()?;
     println!(
@@ -587,6 +602,7 @@ pub fn service_start() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 pub fn service_stop() -> Result<()> {
     let stopped = crate::platform::macos::service::stop()?;
     if stopped {
@@ -603,6 +619,7 @@ pub fn service_stop() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 pub fn service_status() -> Result<()> {
     let st = crate::platform::macos::service::status()?;
     println!("LaunchAgent : {}", st.label);
@@ -622,7 +639,7 @@ pub fn service_status() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests {
     use crate::media::encoding::{Backend, Codec};
     use crate::platform::macos::{capture, encoder};

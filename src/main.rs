@@ -23,6 +23,7 @@ fn main() -> anyhow::Result<()> {
         command: Option<MacCommands>,
     }
 
+    #[cfg(feature = "host")]
     #[derive(Subcommand)]
     enum MacTrustedAction {
         /// 列出所有已信任的主控设备
@@ -41,6 +42,7 @@ fn main() -> anyhow::Result<()> {
         Remove { device_id: String },
     }
 
+    #[cfg(feature = "host")]
     #[derive(Subcommand)]
     enum MacServiceAction {
         /// 安装当前用户的 launchd LaunchAgent（开机/登录自动启动被控端）
@@ -109,11 +111,13 @@ fn main() -> anyhow::Result<()> {
         /// 列出当前账号下的设备
         Devices,
         /// 发现局域网中的 Farwing 被控端
+        #[cfg(feature = "controller")]
         Lan {
             #[arg(long, default_value_t = 2)]
             seconds: u64,
         },
         /// 作为 macOS 被控端运行（支持无服务器直连与 Farwing Server）
+        #[cfg(feature = "host")]
         Host {
             /// 强制无服务器纯直连模式（即使已登录服务器）
             #[arg(long)]
@@ -132,11 +136,13 @@ fn main() -> anyhow::Result<()> {
             seconds: Option<u64>,
         },
         /// 管理直连信任设备列表
+        #[cfg(feature = "host")]
         Trusted {
             #[command(subcommand)]
             action: MacTrustedAction,
         },
         /// 作为 macOS 主控端连接到 Farwing 被控端（原生 Metal + VideoToolbox 硬解窗口）
+        #[cfg(feature = "controller")]
         Connect {
             /// 服务器账号下的设备 ID 或别名
             target: Option<String>,
@@ -151,11 +157,13 @@ fn main() -> anyhow::Result<()> {
             ask: bool,
         },
         /// 管理 macOS 后台常驻被控服务（launchd LaunchAgent）
+        #[cfg(feature = "host")]
         Service {
             #[command(subcommand)]
             action: MacServiceAction,
         },
         /// 打开 Farwing macOS 原生图形主界面（双击 Farwing.app 时的默认入口）
+        #[cfg(feature = "desktop")]
         Gui,
     }
 
@@ -173,9 +181,20 @@ fn main() -> anyhow::Result<()> {
         .collect();
     let cli = MacCli::parse_from(raw_args);
     farwing::product::init_profile(cli.profile.as_deref())?;
+    #[cfg(feature = "desktop")]
     let command = cli.command.unwrap_or(MacCommands::Gui);
+    #[cfg(not(feature = "desktop"))]
+    let Some(command) = cli.command else {
+        use clap::CommandFactory;
+        MacCli::command().print_help()?;
+        return Ok(());
+    };
     // The Control Center installs the file logger used by diagnostic exports.
-    if !matches!(command, MacCommands::Gui) {
+    #[cfg(feature = "desktop")]
+    let gui = matches!(command, MacCommands::Gui);
+    #[cfg(not(feature = "desktop"))]
+    let gui = false;
+    if !gui {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -185,12 +204,14 @@ fn main() -> anyhow::Result<()> {
             .try_init();
     }
     match command {
+        #[cfg(feature = "desktop")]
         MacCommands::Gui => farwing::macos_cli::gui(),
         MacCommands::Probe => farwing::macos_cli::probe(),
         MacCommands::Id => farwing::macos_cli::id(),
         MacCommands::Server { action } => match action {
             MacServerAction::Set { address, pin, ca } => {
-                farwing::macos_cli::server_set(&address, pin.as_deref(), ca.as_deref())
+                tokio::runtime::Runtime::new()?
+                    .block_on(farwing::macos_cli::server_set(&address, pin.as_deref(), ca.as_deref()))
             }
             MacServerAction::Show => farwing::macos_cli::server_show(),
             MacServerAction::Probe { address } => tokio::runtime::Runtime::new()?
@@ -211,9 +232,11 @@ fn main() -> anyhow::Result<()> {
         MacCommands::Devices => {
             tokio::runtime::Runtime::new()?.block_on(farwing::macos_cli::devices())
         }
+        #[cfg(feature = "controller")]
         MacCommands::Lan { seconds } => {
             tokio::runtime::Runtime::new()?.block_on(farwing::macos_cli::lan(seconds))
         }
+        #[cfg(feature = "host")]
         MacCommands::Host {
             serverless,
             allow,
@@ -227,6 +250,7 @@ fn main() -> anyhow::Result<()> {
             request_tcc,
             seconds,
         )),
+        #[cfg(feature = "host")]
         MacCommands::Trusted { action } => match action {
             MacTrustedAction::List => farwing::macos_cli::trusted_list(),
             MacTrustedAction::Add {
@@ -237,12 +261,14 @@ fn main() -> anyhow::Result<()> {
             } => farwing::macos_cli::trusted_add(&device_id, &key, name.as_deref(), grants),
             MacTrustedAction::Remove { device_id } => farwing::macos_cli::trusted_remove(&device_id),
         },
+        #[cfg(feature = "controller")]
         MacCommands::Connect {
             target,
             direct,
             code,
             ask,
         } => farwing::macos_cli::connect(target, direct, code, ask),
+        #[cfg(feature = "host")]
         MacCommands::Service { action } => match action {
             MacServiceAction::Install {
                 serverless,
@@ -272,14 +298,17 @@ use farwing::account::client::AuthenticatedClient;
 #[cfg(windows)]
 use farwing::account::login;
 #[cfg(windows)]
+#[cfg(feature = "desktop")]
 use farwing::application::app;
 #[cfg(windows)]
 use farwing::diagnostics::logging;
 #[cfg(windows)]
+#[cfg(feature = "controller")]
 use farwing::media;
 #[cfg(windows)]
 use farwing::product;
 #[cfg(windows)]
+#[cfg(feature = "controller")]
 use farwing::session::controller;
 
 #[cfg(windows)]
@@ -308,6 +337,7 @@ struct Cli {
 #[cfg(windows)]
 #[derive(Subcommand)]
 enum Commands {
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     WolConfigure {
         #[arg(long)]
@@ -315,6 +345,7 @@ enum Commands {
         #[arg(long)]
         mac: String,
     },
+    #[cfg(feature = "desktop")]
     /// 使用当前程序包更新已安装版本
     Update {
         /// 不显示更新窗口；需要管理员权限时仍请求 Windows UAC
@@ -324,20 +355,25 @@ enum Commands {
         #[arg(long, requires = "silent")]
         no_elevate: bool,
     },
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     Notification { uri: String },
+    #[cfg(feature = "desktop")]
     /// 打开卸载窗口，选择是否保留驱动和本机数据
     Uninstall {
         #[arg(long, hide = true)]
         parent: Option<u32>,
     },
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     Service,
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     HostResident {
         #[arg(long)]
         parent: u32,
     },
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     InputAgent {
         #[arg(long)]
@@ -345,6 +381,7 @@ enum Commands {
         #[arg(long)]
         parent: u32,
     },
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     CaptureAgent {
         #[arg(long)]
@@ -352,6 +389,7 @@ enum Commands {
         #[arg(long)]
         parent: u32,
     },
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     DisplayAgent {
         #[arg(long)]
@@ -359,6 +397,7 @@ enum Commands {
         #[arg(long)]
         parent: u32,
     },
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     Component {
         #[arg(value_enum)]
@@ -377,20 +416,26 @@ enum Commands {
         #[arg(long, requires = "wait")]
         parent: Option<u32>,
     },
+    #[cfg(feature = "host")]
     #[command(hide = true)]
     DisplayRecovery { token: String },
+    #[cfg(feature = "plugins")]
     #[command(hide = true)]
     PluginVideoHost,
+    #[cfg(feature = "host")]
     #[command(hide = true)]
     EncoderProbe,
+    #[cfg(feature = "desktop")]
     #[command(hide = true)]
     DesktopAccess {
         #[arg(long)]
         parent: u32,
     },
 
+    #[cfg(feature = "plugins")]
     #[command(hide = true)]
     PluginHost { manifest: PathBuf },
+    #[cfg(feature = "desktop")]
     /// 打开完整图形设备中心
     Gui {
         #[arg(long)]
@@ -427,6 +472,7 @@ enum Commands {
     },
     /// 退出登录并从账号移除本机设备
     Logout,
+    #[cfg(feature = "host")]
     /// 无窗口运行被控端：保持在线并接受连接，按 Ctrl+C 退出
     Host {
         /// 开启“允许被控”并保存
@@ -453,12 +499,14 @@ enum Commands {
     },
     /// 显示本机的设备 ID 与设备公钥（信任本机时对方需要）
     Id,
+    #[cfg(feature = "controller")]
     /// 发现局域网中的 Farwing 被控端
     Lan {
         /// 等待应答的秒数
         #[arg(long, default_value_t = 2)]
         seconds: u64,
     },
+    #[cfg(feature = "host")]
     /// 管理本机信任的设备（无需访问码即可连接本机）
     Trusted {
         #[command(subcommand)]
@@ -466,6 +514,7 @@ enum Commands {
     },
     /// 以适合脚本处理的文本格式列出设备
     Devices,
+    #[cfg(feature = "controller")]
     /// 打开指定设备的观看窗口，关闭窗口或按 Ctrl+C 退出
     Connect {
         /// 设备的完整名称（必须唯一且完全匹配）
@@ -523,6 +572,7 @@ enum Commands {
         #[arg(long, hide = true)]
         dev_virtual_screen: bool,
     },
+    #[cfg(feature = "controller")]
     /// 经服务器连接一台设备（短号或设备 ID），打开观看窗口；无需登录
     Assist {
         /// 对方的 9 位短号或 16 位设备 ID
@@ -550,6 +600,7 @@ enum Commands {
         #[arg(long)]
         revoke: Option<String>,
     },
+    #[cfg(feature = "controller")]
     /// 开发验证：不打开窗口，直接调用功能服务
     #[command(hide = true)]
     Dev {
@@ -559,6 +610,7 @@ enum Commands {
 }
 
 #[cfg(windows)]
+#[cfg(all(feature = "controller", feature = "publish"))]
 #[derive(Subcommand)]
 enum DevCameraAction {
     /// 列出摄像头、支持的格式、默认格式与画面调整项（JSON）
@@ -593,6 +645,7 @@ enum DevCameraAction {
 }
 
 #[cfg(windows)]
+#[cfg(feature = "controller")]
 #[derive(Subcommand)]
 enum DevAction {
     /// 通过端口转发服务运行一条规则并输出状态
@@ -650,13 +703,16 @@ enum DevAction {
         #[arg(long)]
         allow_disruptive: bool,
     },
+    #[cfg(feature = "plugins")]
     /// 加载已安装的插件（独立宿主进程、ABI、程序描述），并在显卡上运行画面滤镜示例做检查
     Plugins,
+    #[cfg(all(feature = "controller", feature = "publish"))]
     /// 本机摄像头：列出摄像头、格式与画面调整，或打开一个检查采集
     Camera {
         #[command(subcommand)]
         action: DevCameraAction,
     },
+    #[cfg(all(feature = "controller", feature = "publish"))]
     /// 无窗口进入语音频道或私信通话，发送测试音，输出收到的各路声音的 JSON 统计
     Voice {
         /// 语音频道 ID
@@ -686,6 +742,7 @@ enum DevAction {
         #[arg(long)]
         watch: bool,
     },
+    #[cfg(all(feature = "controller", feature = "publish"))]
     /// 在一个输出设备上把类似说话的声音当作通话播放，同时录这个设备的回环两次（原样与去掉通话），逐秒输出剩下的通话声（dB）
     CallSound {
         /// 输出设备名称里的一段
@@ -804,6 +861,7 @@ enum GrantAction {
 }
 
 #[cfg(windows)]
+#[cfg(feature = "host")]
 #[derive(Subcommand)]
 enum TrustedAction {
     /// 列出本机信任的设备，以及信任本机的设备
@@ -861,25 +919,25 @@ fn main() -> Result<()> {
     farwing::application::bootstrap::initialize()?;
     let parsed = Cli::try_parse();
 
-    if !parsed.as_ref().is_ok_and(|cli| {
-        matches!(
-            &cli.command,
-            Some(
-                Commands::PluginHost { .. }
-                    | Commands::Notification { .. }
-                    | Commands::PluginVideoHost
-                    | Commands::EncoderProbe
-                    | Commands::DesktopAccess { .. }
-                    | Commands::DisplayRecovery { .. }
-                    | Commands::Component { .. }
-                    | Commands::Service
-                    | Commands::HostResident { .. }
-                    | Commands::InputAgent { .. }
-                    | Commands::CaptureAgent { .. }
-                    | Commands::DisplayAgent { .. }
-            )
-        )
-    }) {
+    let child_process = parsed.as_ref().is_ok_and(|cli| match &cli.command {
+        #[cfg(feature = "plugins")]
+        Some(Commands::PluginHost { .. } | Commands::PluginVideoHost) => true,
+        #[cfg(feature = "desktop")]
+        Some(
+            Commands::Notification { .. }
+            | Commands::DesktopAccess { .. }
+            | Commands::Component { .. }
+            | Commands::Service
+            | Commands::HostResident { .. }
+            | Commands::InputAgent { .. }
+            | Commands::CaptureAgent { .. }
+            | Commands::DisplayAgent { .. },
+        ) => true,
+        #[cfg(feature = "host")]
+        Some(Commands::EncoderProbe | Commands::DisplayRecovery { .. }) => true,
+        _ => false,
+    });
+    if !child_process {
         attach_parent_console();
     }
     let cli = parsed.unwrap_or_else(|error| error.exit());
@@ -891,6 +949,13 @@ fn main() -> Result<()> {
         println!("1");
         return Ok(());
     }
+    #[cfg(not(feature = "desktop"))]
+    let Some(command) = cli.command else {
+        use clap::CommandFactory;
+        Cli::command().print_help()?;
+        return Ok(());
+    };
+    #[cfg(feature = "desktop")]
     let command = cli.command.unwrap_or(Commands::Gui {
         background: false,
         fps: None,
@@ -899,13 +964,16 @@ fn main() -> Result<()> {
         transport: None,
     });
 
+    #[cfg(feature = "desktop")]
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
     }
+    #[cfg(feature = "desktop")]
     if matches!(command, Commands::Gui { .. }) && farwing::application::route_installed_gui()? {
         farwing::application::bootstrap::handoff();
         return Ok(());
     }
+    #[cfg(feature = "desktop")]
     let _instance = if matches!(command, Commands::Gui { .. }) {
         match if matches!(
             command,
@@ -927,16 +995,14 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let _logging = if matches!(command, Commands::Uninstall { .. }) {
-        None
-    } else {
-        Some(logging::init(
-            cli.log_level.as_deref(),
-            cli.log_file.as_deref(),
-        )?)
+    let _logging = match &command {
+        #[cfg(feature = "desktop")]
+        Commands::Uninstall { .. } => None,
+        _ => Some(logging::init(cli.log_level.as_deref(), cli.log_file.as_deref())?),
     };
-    tracing::info!(target: "farwing", version = env!("CARGO_PKG_VERSION"), "application started");
+    tracing::info!(target: "farwing", version = product::VERSION, "application started");
 
+    #[cfg(feature = "desktop")]
     if let Commands::Update { silent, no_elevate } = command {
         if !silent {
             return farwing::application::update_application(false, false).map(|_| ());
@@ -961,6 +1027,7 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    #[cfg(feature = "desktop")]
     if let Commands::Component {
         component,
         operation,
@@ -999,18 +1066,27 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let result = match command {
+        #[cfg(feature = "desktop")]
         Commands::WolConfigure { interface, mac } => {
             farwing::application::configure_wol(interface, mac)
         }
+        #[cfg(feature = "desktop")]
         Commands::Update { .. } => unreachable!(),
+        #[cfg(feature = "desktop")]
         Commands::Uninstall { parent } => farwing::application::uninstall_application(parent),
+        #[cfg(feature = "desktop")]
         Commands::Component { .. } => unreachable!(),
+        #[cfg(feature = "desktop")]
         Commands::Service => farwing::application::host_service(),
+        #[cfg(feature = "desktop")]
         Commands::HostResident { parent } => farwing::application::host_resident(parent),
+        #[cfg(feature = "desktop")]
         Commands::InputAgent { pipe, parent } => farwing::application::input_agent(&pipe, parent),
+        #[cfg(feature = "desktop")]
         Commands::CaptureAgent { pipe, parent } => {
             farwing::application::capture_agent(&pipe, parent)
         }
+        #[cfg(feature = "desktop")]
         Commands::DisplayAgent { job, parent: _ } => {
             let code = farwing::application::display_agent(&job);
             if code != 0 {
@@ -1018,15 +1094,22 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(feature = "host")]
         Commands::DisplayRecovery { token } => farwing::application::display_recovery(&token),
+        #[cfg(feature = "plugins")]
         Commands::PluginVideoHost => farwing::plugins::video::host(),
+        #[cfg(feature = "host")]
         Commands::EncoderProbe => farwing::application::encoder_probe(),
+        #[cfg(feature = "desktop")]
         Commands::DesktopAccess { parent } => farwing::application::desktop_access(parent),
+        #[cfg(feature = "desktop")]
         Commands::Notification { .. } => {
             unreachable!("notification activation is handled before application startup")
         }
 
+        #[cfg(feature = "plugins")]
         Commands::PluginHost { manifest } => farwing::plugins::host(&manifest),
+        #[cfg(feature = "desktop")]
         Commands::Gui {
             background,
             fps,
@@ -1066,9 +1149,9 @@ fn main() -> Result<()> {
             })
         }
         Commands::Server { action } => match action {
-            ServerAction::Set { address, pin, ca } => {
-                farwing::application::cli::server_set(&address, pin.as_deref(), ca.as_deref())
-            }
+            ServerAction::Set { address, pin, ca } => tokio::runtime::Runtime::new()?.block_on(
+                farwing::application::cli::server_set(&address, pin.as_deref(), ca.as_deref()),
+            ),
             ServerAction::Show => farwing::application::cli::server_show(),
             ServerAction::Probe { address } => tokio::runtime::Runtime::new()?
                 .block_on(farwing::application::cli::server_probe(&address)),
@@ -1095,6 +1178,7 @@ fn main() -> Result<()> {
         Commands::Logout => {
             tokio::runtime::Runtime::new()?.block_on(farwing::application::cli::logout())
         }
+        #[cfg(feature = "host")]
         Commands::Host {
             allow,
             deny,
@@ -1121,8 +1205,10 @@ fn main() -> Result<()> {
             ))
         }
         Commands::Id => farwing::application::cli::id(),
+        #[cfg(feature = "controller")]
         Commands::Lan { seconds } => tokio::runtime::Runtime::new()?
             .block_on(farwing::application::cli::lan(seconds)),
+        #[cfg(feature = "host")]
         Commands::Trusted { action } => match action {
             TrustedAction::List => farwing::application::cli::trusted_list(),
             TrustedAction::Add {
@@ -1138,6 +1224,7 @@ fn main() -> Result<()> {
                 farwing::application::cli::trusted_grant(&device_id, &grants)
             }
         },
+        #[cfg(feature = "controller")]
         Commands::Assist { target, code, mute } => {
             let mut options = media::preferences::load()?;
             options.muted = mute;
@@ -1145,6 +1232,7 @@ fn main() -> Result<()> {
                 &target, code, options,
             ))
         }
+        #[cfg(feature = "controller")]
         Commands::Dev { action } => {
             let mut options = media::preferences::load()?;
             let runtime = tokio::runtime::Runtime::new()?;
@@ -1197,6 +1285,7 @@ fn main() -> Result<()> {
                 } => runtime.block_on(farwing::application::cli::dev_clipboard(
                     &device_id, scratch, pull_only, options,
                 )),
+                #[cfg(all(feature = "controller", feature = "publish"))]
                 DevAction::Voice {
                     channel,
                     call,
@@ -1210,6 +1299,7 @@ fn main() -> Result<()> {
                 } => runtime.block_on(farwing::application::cli::dev_voice(
                     channel, call, answer, seconds, tone, camera, screen, share_audio, watch,
                 )),
+                #[cfg(all(feature = "controller", feature = "publish"))]
                 DevAction::CallSound { device, seconds, other } => {
                     runtime.block_on(farwing::application::cli::dev_call_sound(&device, seconds, other))
                 }
@@ -1249,7 +1339,9 @@ fn main() -> Result<()> {
                         options,
                     ))
                 }
+                #[cfg(feature = "plugins")]
                 DevAction::Plugins => farwing::application::cli::dev_plugins(),
+                #[cfg(all(feature = "controller", feature = "publish"))]
                 DevAction::Camera { action } => match action {
                     DevCameraAction::List => farwing::application::cli::dev_camera_list(),
                     DevCameraAction::Probe {
@@ -1330,6 +1422,7 @@ fn main() -> Result<()> {
         }
         Commands::Sessions { revoke } => tokio::runtime::Runtime::new()?
             .block_on(farwing::application::cli::auth_sessions(revoke)),
+        #[cfg(feature = "controller")]
         Commands::Connect {
             device,
             device_id,
@@ -1389,7 +1482,7 @@ fn main() -> Result<()> {
             if let Some(address) = direct {
                 let request = controller::DirectRequest::parse(&address, code, ask)?;
                 tokio::runtime::Runtime::new()?
-                    .block_on(controller::run_direct_viewer_window(request, options))
+                    .block_on(farwing::application::viewer::run_direct_viewer_window(request, options))
             } else {
                 tokio::runtime::Runtime::new()?.block_on(connect_device(device, options, device_id))
             }
@@ -1398,7 +1491,9 @@ fn main() -> Result<()> {
     if let Err(error) = &result {
         tracing::error!(target: "farwing", error = %format_args!("{error:#}"), "application stopped with an error");
     }
+    #[cfg(feature = "desktop")]
     drop(_instance);
+    #[cfg(feature = "desktop")]
     if result.is_ok() && farwing::application::take_installed_handoff() {
         farwing::application::launch_installed(std::env::args_os().skip(1))?;
     }
@@ -1416,12 +1511,13 @@ fn attach_parent_console() {
 }
 
 #[cfg(windows)]
+#[cfg(feature = "controller")]
 async fn connect_device(
     device: Option<String>,
     options: media::ConnectionMediaOptions,
     device_id: Option<String>,
 ) -> Result<()> {
-    controller::run_saved_viewer_window(
+    farwing::application::viewer::run_saved_viewer_window(
         device.unwrap_or_else(|| device_id.clone().expect("clap requires a target")),
         options,
         device_id,
@@ -1482,4 +1578,52 @@ fn print_device(index: Option<usize>, device: &api::DeviceInfo) {
         },
         device.participant_count()
     );
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_line_exposes_only_compiled_roles() {
+        let accepts = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("Farwing").chain(args.iter().copied())).is_ok()
+        };
+        assert!(accepts(&["login"]));
+        assert!(accepts(&["id"]));
+        let controller = cfg!(feature = "controller");
+        assert_eq!(accepts(&["assist", "123456789"]), controller);
+        assert_eq!(accepts(&["connect", "--direct", "localhost"]), controller);
+        assert_eq!(
+            accepts(&["dev", "files", "--device-id", "test", "--list", "/"]),
+            controller
+        );
+        assert_eq!(
+            accepts(&["dev", "voice", "--camera", "--screen", "primary"]),
+            controller && cfg!(feature = "publish")
+        );
+        let host = cfg!(feature = "host");
+        assert_eq!(accepts(&["host", "--serverless"]), host);
+        assert_eq!(accepts(&["trusted", "list"]), host);
+        assert_eq!(accepts(&["encoder-probe"]), host);
+        assert_eq!(accepts(&["display-recovery", "token"]), host);
+        for command in ["gui", "service", "update", "uninstall"] {
+            assert_eq!(accepts(&[command]), cfg!(feature = "desktop"), "{command}");
+        }
+        assert_eq!(
+            accepts(&["wol-configure", "--interface", "test", "--mac", "test"]),
+            cfg!(feature = "desktop")
+        );
+        for command in ["input-agent", "capture-agent"] {
+            assert_eq!(
+                accepts(&[command, "--pipe", "test", "--parent", "1"]),
+                cfg!(feature = "desktop"),
+                "{command}"
+            );
+        }
+        let plugins = cfg!(feature = "plugins");
+        assert_eq!(accepts(&["dev", "plugins"]), plugins);
+        assert_eq!(accepts(&["plugin-video-host"]), plugins);
+        assert_eq!(accepts(&["plugin-host", "manifest.json"]), plugins);
+    }
 }

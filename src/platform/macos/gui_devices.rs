@@ -496,7 +496,9 @@ impl MacGuiApp {
         self.rt.spawn(async move {
             let result = async {
                 let client = AuthenticatedClient::from_saved_session()?;
-                let receipt = client.power_owned_device(&device, action, || {}).await;
+                let receipt = crate::session::controller::power_owned_device(
+                    &client, &device, action, || {},
+                ).await;
                 client.close().await;
                 receipt
             }

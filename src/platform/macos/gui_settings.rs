@@ -138,7 +138,8 @@ impl MacGuiApp {
                 private_values,
             };
             self.export_result = None;
-            match bundle::Task::start(input, ui.ctx().clone()) {
+            let ctx = ui.ctx().clone();
+            match bundle::Task::start(input, move || ctx.request_repaint()) {
                 Ok(task) => self.export = Some(task),
                 Err(err) => self.export_result = Some(Err(format!("{err:#}"))),
             }

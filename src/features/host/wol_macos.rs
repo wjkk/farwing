@@ -1,6 +1,5 @@
-//! macOS WoL module reusing pure-Rust magic packet construction (`wol/packet.rs`).
-#[path = "wol/packet.rs"]
-pub(crate) mod packet;
+//! macOS WoL adapter and local magic-packet delivery.
+use crate::features::wol as packet;
 pub(crate) mod setup {
     use crate::session::host_client::HostClient;
     use anyhow::Result;
@@ -65,7 +64,7 @@ use anyhow::Result;
 use farwing_protocol::api::WolTarget;
 use packet::LanInfo;
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -108,10 +107,6 @@ impl Running {
     }
 }
 
-pub(crate) async fn wake_locally(target: &WolTarget) -> Result<u32> {
-    send(packet::Target::from_wire(target)?).await
-}
-
 fn local_target(mac: &str, network: Option<(Ipv4Addr, u8)>) -> Result<packet::Target> {
     let mac = mac.trim();
     if let Some((ip, prefix)) = network {
@@ -134,42 +129,13 @@ pub(crate) async fn send_magic_packet(
     mac_str: &str,
     ip_and_mask: Option<(Ipv4Addr, u8)>,
 ) -> Result<u32> {
-    send(local_target(mac_str, ip_and_mask)?).await
-}
-
-fn destinations(target: &packet::Target) -> Vec<SocketAddrV4> {
-    let mut addresses = Vec::with_capacity(4);
-    for addr in target.destinations() {
-        if addr.port() != 0 && !addresses.contains(&addr) {
-            addresses.push(addr);
-        }
-    }
-    addresses
-}
-
-async fn send(target: packet::Target) -> Result<u32> {
-    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-    socket.set_broadcast(true)?;
-    let packet = target.packet();
-    let mut sent = 0;
-    let mut last_error = None;
-    for address in destinations(&target) {
-        match socket.send_to(&packet, address).await {
-            Ok(_) => sent += 1,
-            Err(error) => last_error = Some(error),
-        }
-    }
-    if sent == 0
-        && let Some(error) = last_error
-    {
-        return Err(error.into());
-    }
-    Ok(sent)
+    packet::send(local_target(mac_str, ip_and_mask)?).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use packet::destinations;
 
     #[test]
     fn magic_packet_has_sync_and_sixteen_mac_copies() {

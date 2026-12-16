@@ -12,7 +12,7 @@ mod gui_settings;
 
 use gui_devices::{ConnectionRecordStore, RecentMetaStore};
 use super::{
-    device_profile,
+    CONTROL_CENTER_MIN, tr, device_profile,
     metal_view::MetalPresenter,
     service::{self, InstallOptions, ServiceStatus},
     tcc::{self, Permissions},
@@ -21,14 +21,14 @@ use super::{
 };
 use crate::account::{
     api::{DeviceInfo, ServerApi},
-    auth::{KeyringSessionStore, SessionStore as _},
+    auth::{CredentialStores, SessionStore as _},
     client::AuthenticatedClient,
     login::{self, Credentials},
-    server::ServerConfig,
+    server::{ProfileServer as _, ServerConfig},
 };
 use crate::session::{
     host_client::HostClient,
-    presence::{ActivePresence, PresenceEvent, PresenceState},
+    presence::{ActivePresence, PresenceEvent, PresenceMode, PresenceState},
 };
 use crate::transport::direct::{
     self, LocalDevice,
@@ -66,15 +66,6 @@ enum DirectAuthMode {
     Code,
     Key,
     Ask,
-}
-
-pub(super) const CONTROL_CENTER_MIN: LogicalSize<f64> = LogicalSize::new(820., 540.);
-
-pub(super) fn tr<'a>(zh: &'a str, en: &'a str) -> &'a str {
-    match crate::i18n::language() {
-        crate::i18n::Language::ZhCn => zh,
-        crate::i18n::Language::En => en,
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,6 +151,7 @@ struct AsyncSharedState {
     server_shared: Vec<DeviceInfo>,
     server_devices_error: Option<String>,
     server_busy: bool,
+    saved_server: Option<ServerConfig>,
     power_busy: bool,
     host_handle: Option<crate::features::host::Handle>,
     server_probe_output: Option<String>,
@@ -182,7 +174,7 @@ fn set_toast(shared: &Mutex<AsyncSharedState>, proxy: &EventLoopProxy<ViewerEven
 /// Tokio-backed [`AuthenticatedClient`] (safe to call on the AppKit main thread).
 fn saved_account(server: Option<&ServerConfig>) -> Option<String> {
     let key = server?.key();
-    KeyringSessionStore::new()
+    CredentialStores::for_profile().sessions()
         .ok()
         .and_then(|store| store.load().ok())
         .flatten()
@@ -519,7 +511,7 @@ impl MacGuiApp {
                     HostClient::local()?
                 } else {
                     match AuthenticatedClient::from_saved_session() {
-                        Ok(account) => HostClient::from(Arc::new(account)),
+                        Ok(account) => HostClient::signed_in(Arc::new(account)),
                         Err(_) => HostClient::local()?,
                     }
                 };
@@ -552,7 +544,7 @@ impl MacGuiApp {
                 } else {
                     ("服务器 + 直连双通道模式", "Server and direct")
                 };
-                let presence = ActivePresence::start(client.clone());
+                let presence = ActivePresence::start_host(client.clone(), PresenceMode::current());
 
                 let mut bound_port = None;
                 for _ in 0..30 {
@@ -1648,24 +1640,30 @@ impl MacGuiApp {
                         });
                     }
                 }
-                if ui.button(tr("保存服务器配置", "Save server")).clicked() {
+                if ui.add_enabled(!server_busy, egui::Button::new(tr("保存服务器配置", "Save server"))).clicked() {
                     let addr = self.server_addr_input.trim();
                     let pin = self.server_pin_input.trim();
-                    match ServerConfig::new(addr, (!pin.is_empty()).then_some(pin), None)
-                        .and_then(|cfg| {
-                            cfg.save()?;
-                            Ok(cfg)
-                        }) {
-                        Ok(cfg) => {
-                            self.server_config = Some(cfg);
-                            self.logged_in = saved_account(self.server_config.as_ref()).is_some();
-                            if self.logged_in {
-                                self.refresh_server_devices();
+                    let config = ServerConfig::new(addr, (!pin.is_empty()).then_some(pin), None);
+                    lock_shared(&self.shared).server_busy = true;
+                    let shared = Arc::clone(&self.shared);
+                    let proxy = self.proxy.clone();
+                    self.rt.spawn(async move {
+                        let result = async {
+                            let config = config?;
+                            let warning = crate::account::server::save_checked(&config).await?;
+                            lock_shared(&shared).saved_server = Some(config);
+                            Ok::<_, anyhow::Error>(warning)
+                        }.await;
+                        lock_shared(&shared).server_busy = false;
+                        match result {
+                            Ok(warning) => {
+                                let saved = tr("服务器配置已保存", "Server saved");
+                                let message = warning.map_or_else(|| saved.to_string(), |w| format!("{saved} · {w}"));
+                                set_toast(&shared, &proxy, message, false);
                             }
-                            set_toast(&self.shared, &self.proxy, tr("服务器配置已保存", "Server saved"), false);
+                            Err(err) => set_toast(&shared, &proxy, format!("{} {err:#}", tr("保存失败", "Save failed")), true),
                         }
-                        Err(err) => set_toast(&self.shared, &self.proxy, format!("{} {err:#}", tr("保存失败", "Save failed")), true),
-                    }
+                    });
                 }
                 if let Some(sha) = probe_sha
                     && ui.button(tr("采用探测到的指纹", "Use detected fingerprint")).clicked()
@@ -1870,6 +1868,14 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewerEvent) {
+        let saved = lock_shared(&self.shared).saved_server.take();
+        if let Some(config) = saved {
+            self.server_config = Some(config);
+            self.logged_in = saved_account(self.server_config.as_ref()).is_some();
+            if self.logged_in {
+                self.refresh_server_devices();
+            }
+        }
         if let ViewerEvent::Popout(id) = event {
             if let Some(viewer) = &self.viewer {
                 viewer.redraw_popout(id);

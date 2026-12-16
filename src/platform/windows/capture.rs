@@ -23,62 +23,13 @@ mod duplication;
 mod inventory;
 mod power;
 mod recovery;
+#[cfg(feature = "host")]
 mod warmup;
+#[cfg(feature = "host")]
 pub(crate) use warmup::{keep_for_reconnect, warm_up};
 
-/// Read the state of the active interactive desktop session.
-///
-/// When running inside the Session 0 background service, inspect the active
-/// console session (`WTSGetActiveConsoleSessionId`) rather than Session 0; a
-/// console session with no signed-in user is reported as locked (`Some(true)`).
-/// Unknown/failure is not an unlocked session; callers retain their last
-/// confirmed report.
-pub(crate) fn session_locked() -> Option<bool> {
-    use windows::Win32::System::RemoteDesktop::*;
-    let session_id = match super::host_service::process::session(std::process::id()) {
-        Ok(0) => {
-            let active = super::host_service::process::active_session();
-            if active == u32::MAX {
-                return None;
-            }
-            if !super::host_service::process::logged_on(active) {
-                return Some(true);
-            }
-            active
-        }
-        _ => WTS_CURRENT_SESSION,
-    };
-    let mut buffer = windows::core::PWSTR::null();
-    let mut length = 0;
-    unsafe {
-        WTSQuerySessionInformationW(
-            None,
-            session_id,
-            WTSSessionInfoEx,
-            &mut buffer,
-            &mut length,
-        )
-        .ok()?;
-        let locked = if !buffer.is_null() && length as usize >= std::mem::size_of::<WTSINFOEXW>() {
-            let info = &*buffer.0.cast::<WTSINFOEXW>();
-            if info.Level == 1 {
-                match info.Data.WTSInfoExLevel1.SessionFlags as u32 {
-                    WTS_SESSIONSTATE_LOCK => Some(true),
-                    WTS_SESSIONSTATE_UNLOCK => Some(false),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if !buffer.is_null() {
-            WTSFreeMemory(buffer.0.cast());
-        }
-        locked
-    }
-}
+#[cfg(feature = "host")]
+pub(crate) use super::desktop_state::session_locked;
 
 fn active_source_names(targets: Vec<super::display::topology::Target>) -> Option<Vec<String>> {
     if targets
@@ -262,6 +213,7 @@ pub(crate) fn refresh(selected: &Screen) -> Result<Screen> {
     Ok(found)
 }
 pub(crate) fn create_device(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    #[cfg(feature = "host")]
     if let Some(device) = warmup::take(luid) {
         let context = unsafe { device.GetImmediateContext() }?;
         return Ok((device, context));
@@ -362,55 +314,6 @@ pub(super) fn create_d3d11_device(
         ))
     }
 }
-use super::adapter_type;
-
-pub(crate) use crate::media::capture::EncodingAdapter;
-
-/// Encoding inventory only. Display enumeration and source capture keep IDD outputs.
-pub(crate) fn encoding_adapters() -> Result<Vec<EncodingAdapter>> {
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let mut result = Vec::new();
-        for index in 0..64 {
-            let adapter = match factory.EnumAdapters1(index) {
-                Ok(a) => a,
-                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(error) => return Err(error.into()),
-            };
-            let desc = adapter.GetDesc1()?;
-            if matches!(desc.VendorId, 0x10de | 0x1002 | 0x8086) {
-                if adapter_type::indirect(desc.AdapterLuid) == Some(true) {
-                    continue;
-                }
-                result.push(EncodingAdapter {
-                    id: adapter_type::address(desc.AdapterLuid).map(|location| {
-                        crate::media::selection::GpuId {
-                            vendor: desc.VendorId,
-                            device: desc.DeviceId,
-                            subsystem: desc.SubSysId,
-                            revision: desc.Revision,
-                            location,
-                        }
-                    }),
-                    luid: (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
-                        | u64::from(desc.AdapterLuid.LowPart),
-                    vendor: desc.VendorId,
-                    name: String::from_utf16_lossy(
-                        &desc.Description[..desc
-                            .Description
-                            .iter()
-                            .position(|c| *c == 0)
-                            .unwrap_or(desc.Description.len())],
-                    ),
-                    driver: adapter
-                        .CheckInterfaceSupport(&IDXGIDevice::IID)
-                        .map_or(0, |version| version as u64),
-                });
-            }
-        }
-        Ok(result)
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct Frame {
@@ -426,6 +329,7 @@ pub(crate) struct Frame {
 enum Backend {
     Dxgi(Duplication),
     Gdi(super::gdi::Capture),
+    #[cfg(feature = "host")]
     Remote(Box<super::capture_service::Client>),
 }
 pub(crate) struct Desktop {
@@ -449,6 +353,7 @@ impl Desktop {
     /// The background host, like the portable host, captures through the
     /// service's capture agent: only the agent runs on the secure desktop.
     pub fn open_selected(selected: &Screen) -> Result<Self> {
+        #[cfg(feature = "host")]
         if let Some(remote) = super::capture_service::Client::connect(selected)? {
             return Ok(Self {
                 device: remote.device.clone(),
@@ -492,6 +397,7 @@ impl Desktop {
         let device = match &backend {
             Backend::Dxgi(d) => d.device.clone(),
             Backend::Gdi(g) => g.device.clone(),
+            #[cfg(feature = "host")]
             Backend::Remote(_) => unreachable!(),
         };
         let recovery = recovery::Recovery::new(
@@ -518,6 +424,7 @@ impl Desktop {
         match &self.backend {
             Backend::Dxgi(_) => "DXGI",
             Backend::Gdi(_) => "GDI",
+            #[cfg(feature = "host")]
             Backend::Remote(r) => r.backend_name(),
         }
     }
@@ -525,6 +432,7 @@ impl Desktop {
         match &self.backend {
             Backend::Dxgi(d) => d.source_hdr.is_some(),
             Backend::Gdi(_) => false,
+            #[cfg(feature = "host")]
             Backend::Remote(r) => r.hdr,
         }
     }
@@ -533,6 +441,7 @@ impl Desktop {
         self.device = match &backend {
             Backend::Dxgi(d) => d.device.clone(),
             Backend::Gdi(g) => g.device.clone(),
+            #[cfg(feature = "host")]
             Backend::Remote(r) => r.device.clone(),
         };
         self.backend = backend;
@@ -546,6 +455,7 @@ impl Desktop {
         hdr: bool,
         maximum: (u32, u32),
     ) -> Result<Option<Frame>> {
+        #[cfg(feature = "host")]
         if let Backend::Remote(remote) = &mut self.backend {
             let result = remote.next(timeout, tier, cursor, hdr, maximum);
             self.device = remote.device.clone();
@@ -635,6 +545,7 @@ impl Desktop {
         let frame = match &mut self.backend {
             Backend::Dxgi(d) => d.next(timeout, tier, cursor, hdr, maximum),
             Backend::Gdi(g) => g.next(request, cursor).map(Some),
+            #[cfg(feature = "host")]
             Backend::Remote(_) => unreachable!(),
         };
         match frame {

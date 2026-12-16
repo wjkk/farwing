@@ -45,6 +45,22 @@ impl Reservation {
     }
 }
 
+pub(crate) async fn reserve(
+    key: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Reservation>> {
+    let name = format!("Presence.{key}");
+    loop {
+        if let Some(lock) = Reservation::try_acquire(&name)? {
+            return Ok(Some(lock));
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(None),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => (),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

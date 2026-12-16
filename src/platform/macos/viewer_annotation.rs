@@ -1,5 +1,5 @@
 //! Annotation tools use logical canvas coordinates. Only the wire representation is normalized.
-use super::gui::tr;
+use super::tr;
 use crate::features::stream_control::{
     StreamControlHandle,
     annotation::{Point, Stroke, Style},
@@ -303,20 +303,28 @@ pub(super) fn paint(ui: &egui::Ui, sc: &StreamControlHandle, screen: i32, rect: 
             painter.add(egui::Shape::line(points, (width, ink)));
         }
     }
-    for p in sc
-        .participants()
+    let participants = sc.participants();
+    for click in participants.clicks().into_iter().filter(|c| c.screen_id == screen) {
+        use crate::protocol::participants::button;
+        let tint = match click.button {
+            button::LEFT => Color32::from_rgb(0x3B, 0x82, 0xF6),
+            button::RIGHT => Color32::from_rgb(0xF9, 0x73, 0x16),
+            _ => Color32::from_rgb(0x9C, 0xA3, 0xAF),
+        };
+        let pos = rect.min + rect.size() * vec2(click.x, click.y);
+        let fade = 1.0 - click.progress.clamp(0.0, 1.0);
+        painter.circle_stroke(pos, 6.0 + 16.0 * (1.0 - fade * fade), (2.5, tint.gamma_multiply(fade)));
+    }
+    for p in participants
         .pointers()
         .into_iter()
         .filter(|p| p.screen_id == screen)
     {
         let pos = rect.min + rect.size() * vec2(p.x, p.y);
         let tint = color(0xff000000 | p.color).gamma_multiply(p.opacity);
-        painter.circle(
-            pos,
-            5.,
-            tint,
-            (1., Color32::BLACK.gamma_multiply(p.opacity)),
-        );
+        if !p.you && !p.controlling {
+            painter.circle(pos, 5., tint, (1., Color32::BLACK.gamma_multiply(p.opacity)));
+        }
         painter.text(
             pos + vec2(8., 0.),
             egui::Align2::LEFT_CENTER,

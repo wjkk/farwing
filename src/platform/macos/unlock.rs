@@ -464,14 +464,19 @@ mod tests {
             .resolve(LocalDisplayInfo::FALLBACK)
             .expect("resolve media profile");
         let (sc, outgoing, _echo_rx) =
-            StreamControlHandle::new(profile, PerformanceMonitor::new("test"));
+            StreamControlHandle::new(
+                profile,
+                PerformanceMonitor::new("test"),
+                crate::features::stream_control::ControlEndpoints::native(),
+                crate::protocol::peer::hello(&[]),
+            );
         sc.set_feature_policy(crate::account::feature_ability::FeaturePolicy::direct());
         sc.set_viewing_enabled(true);
         sc.mouse()
             .set_keyboard_platform(farwing_protocol::Platform::Windows);
         sc.set_data_channel_open(peer::channel::CONTROL, true);
         sc.set_data_channel_open(peer::channel::SESSION, true);
-        sc.set_mouse_transport_ready(true);
+        sc.set_transport_connected(true);
 
         let mut features = std::collections::BTreeMap::new();
         features.insert(feature::CLIPBOARD.to_owned(), 1);

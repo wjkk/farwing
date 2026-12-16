@@ -11,6 +11,7 @@ pub const MAX_TOTAL_MIB: u64 = 256;
 pub const RETENTION_DAYS: u64 = 14;
 
 pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
+    #[cfg(feature = "host")]
     if crate::platform::vault::applies()? {
         let base = crate::platform::vault::root()?;
         return Ok((base.clone(), base.join("logs")));

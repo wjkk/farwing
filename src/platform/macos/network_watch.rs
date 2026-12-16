@@ -5,6 +5,39 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use tokio::sync::Notify;
 
+pub(crate) use super::device_profile::lan_ipv4_addresses;
+pub(crate) use super::route::current;
+#[cfg(feature = "controller")]
+pub(crate) use super::route::{Fingerprint, fingerprint};
+
+#[cfg(feature = "controller")]
+pub(crate) struct ConnectionEvents {
+    changes: Arc<Changes>,
+    watcher: Option<Watcher>,
+}
+
+#[cfg(feature = "controller")]
+impl ConnectionEvents {
+    pub(crate) fn new() -> Self {
+        let changes = Arc::new(Changes::default());
+        let watcher = Watcher::new(changes.clone()).ok();
+        Self { changes, watcher }
+    }
+
+    pub(crate) fn path(&self) -> Option<Fingerprint> {
+        self.watcher.as_ref().map(|_| fingerprint())
+    }
+
+    pub(crate) async fn next(&mut self) -> farwing_client_core::session::signal::ice::NetworkEvent {
+        use farwing_client_core::session::signal::ice::NetworkEvent;
+        if self.watcher.is_none() {
+            return std::future::pending().await;
+        }
+        self.changes.notify.notified().await;
+        NetworkEvent::Route
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Changes {
     pub notify: Notify,

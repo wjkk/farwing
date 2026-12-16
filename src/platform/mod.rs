@@ -7,20 +7,32 @@ pub(crate) mod cursor_shape;
 pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    camera, capture, decoder, display, display_hdr, encoder, graphics, loopback, source, surface,
-    swapchain, transfer, video_shader,
+    credentials, deadline, device_profile, display, display_hdr, graphics, network, presence,
+    wol,
 };
-#[cfg(windows)]
-pub(crate) use windows::device_profile;
-#[cfg(windows)]
-pub(crate) use windows::host_service::vault;
-#[cfg(windows)]
-pub(crate) use windows::wol as network_watch;
-
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    camera, capture, device_profile, display, display_hdr, encoder, loopback, network_watch,
-    source, transfer, vault,
+    capture as graphics, credentials, device_profile, display, lock as presence,
+    network_watch as network,
 };
+#[cfg(all(target_os = "macos", feature = "publish"))]
+pub(crate) use macos::{camera, capture, source};
+#[cfg(all(target_os = "macos", feature = "controller"))]
+pub(crate) use macos::display_hdr;
+#[cfg(all(target_os = "macos", feature = "host"))]
+pub(crate) use macos::{encoder, loopback, transfer, vault};
+#[cfg(all(windows, feature = "controller"))]
+pub(crate) use windows::{call_sound, decoder, mixer, surface, swapchain, video_shader};
+#[cfg(all(windows, feature = "publish"))]
+pub(crate) use windows::{camera, capture, source};
+#[cfg(all(windows, feature = "controller", feature = "publish"))]
+pub(crate) use windows::{input::keyboard::key_down, voice_video, window_capture};
+#[cfg(all(windows, feature = "host"))]
+pub(crate) use windows::{
+    encoder, host_service::{service::secure_attention_available, vault}, loopback,
+    input::pointer::available as pointer_input_available, transfer,
+};
+
+pub(crate) use farwing_client_core::account::DeviceProfile;

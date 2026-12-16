@@ -5,32 +5,14 @@ fn main() {
         "Farwing currently supports Windows and macOS only (got target_os={target_os:?})"
     );
     if target_os == "windows" {
-        println!("cargo:rerun-if-changed=assets/windows.rc");
-        println!("cargo:rerun-if-changed=assets/windows.manifest");
-        println!("cargo:rerun-if-changed=assets/icon.ico");
-        println!("cargo:rerun-if-changed=assets/tray");
-        #[cfg(windows)]
-        let rc_path = std::path::PathBuf::from("assets/windows.rc");
-        #[cfg(not(windows))]
-        let rc_path = {
-            let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
-                .expect("CARGO_MANIFEST_DIR")
-                .replace('\\', "/");
-            let raw = std::fs::read_to_string("assets/windows.rc").expect("read assets/windows.rc");
-            let rewritten = raw.replace("\"assets/", &format!("\"{manifest_dir}/assets/"));
-            let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
-                .join("windows-cross.rc");
-            std::fs::write(&path, rewritten).expect("write cross-compile windows.rc");
-            path
-        };
-        embed_resource::compile_for(&rc_path, ["Farwing"], embed_resource::NONE)
-            .manifest_required()
-            .expect("compile Windows application icon");
+        windows_resources();
+        #[cfg(feature = "desktop")]
         bundle_drivers();
-    } else if target_os == "macos" {
+    } else {
         build_macos_native();
     }
     build_neteq(&target_os);
+    #[cfg(feature = "controller")]
     build_fonts();
 }
 
@@ -72,10 +54,40 @@ fn build_macos_native() {
     }
 }
 
+fn windows_resources() {
+    println!("cargo:rerun-if-changed=assets/windows.rc");
+    println!("cargo:rerun-if-changed=assets/windows.manifest");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    let defines: &[&str] = if cfg!(feature = "desktop") {
+        println!("cargo:rerun-if-changed=assets/tray");
+        &[]
+    } else {
+        &["FARWING_NO_TRAY"]
+    };
+    #[cfg(windows)]
+    let rc_path = std::path::PathBuf::from("assets/windows.rc");
+    #[cfg(not(windows))]
+    let rc_path = {
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR")
+            .replace('\\', "/");
+        let raw = std::fs::read_to_string("assets/windows.rc").expect("read assets/windows.rc");
+        let rewritten = raw.replace("\"assets/", &format!("\"{manifest_dir}/assets/"));
+        let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+            .join("windows-cross.rc");
+        std::fs::write(&path, rewritten).expect("write cross-compile windows.rc");
+        path
+    };
+    embed_resource::compile_for(&rc_path, ["Farwing"], defines)
+        .manifest_required()
+        .expect("compile Windows application icon");
+}
+
 /// Signed driver packages are optional build inputs. Farwing does not ship
 /// prebuilt driver binaries; a package is embedded only when all of its files
 /// are present (see drivers/README.md), otherwise the installer reports that
 /// this build has no driver package and the rest of the client is unaffected.
+#[cfg(feature = "desktop")]
 fn bundle_drivers() {
     use std::path::PathBuf;
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -172,6 +184,7 @@ fn bundle_drivers() {
     std::fs::write(output.join("driver_certificate.rs"), generated).unwrap();
 }
 
+#[cfg(feature = "controller")]
 fn build_fonts() {
     use std::io::Write;
     let directory = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

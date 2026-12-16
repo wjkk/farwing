@@ -15,7 +15,7 @@ use crate::features::{file_transfer, port_mapping};
 use super::{
     capture::CvPixelBuffer,
     decoder::VideoToolboxDecoder,
-    gui::tr,
+    tr,
     keymap::map_macos_key_for_remote,
     metal_view::MetalPresenter,
     unlock::{self, UnlockCredential},
@@ -25,13 +25,13 @@ use crate::account::api::Purpose;
 use crate::account::client::AuthenticatedClient;
 use crate::diagnostics::performance::{PerformanceMonitor, RenderedFrameTiming};
 use crate::features::remote_input::{BUTTONS, MouseMode, RemoteInput, SystemCommand};
-use crate::features::stream_control::{self, StreamControlHandle, StreamControlPreferences, StreamQuality};
+use crate::features::stream_control::{self, StreamControlHandle, StreamQuality};
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::{CodecPreference, ConnectionMediaOptions, LocalDisplayInfo, VideoCodec};
 use crate::transport::direct::{self, Target, client::Auth};
 use crate::transport::rtc::{
-    EncodedVideoFrame, FrameSenderTiming, IceServer, MediaKind, NativePeer, RtpForwardConfig,
-    RtpForwarder, VideoFrameSink, VideoReceiverFeedback, VideoTrackSource,
+    EncodedVideoFrame, FrameSenderTiming, MediaKind, NativePeer, RtpForwardConfig,
+    RtpForwarder, VideoFrameSink, VideoTrackSource,
 };
 use crate::transport::signal::{NegotiationEvent, SignalRole, SignalSession};
 use anyhow::{Context, Result, bail};
@@ -305,7 +305,8 @@ async fn establish_controller_session(
     let profile = options.resolve(display_info)?;
     let mut settings = stream_control::default_settings(profile);
     settings.quality = defaults.quality;
-    let preferences = StreamControlPreferences::from_saved(settings, profile);
+    let preferences = stream_control::saved_preferences(settings);
+    let visit = uuid::Uuid::new_v4().to_string();
 
     let (mut signal, local_identity, host_name, host_device_id, host_platform, feature_policy, account_guard) =
         match target {
@@ -352,11 +353,11 @@ async fn establish_controller_session(
                     .with_context(|| format!("{} {device_query}", tr("未找到账号设备", "Account device not found")))?
                     .clone();
                 set_status(&state, &proxy, format!("{} ({})…", tr("正在请求信令票据", "Requesting a session ticket"), matched.alias));
-                let visit = uuid::Uuid::new_v4().to_string();
                 let ticket = client
-                    .join_device(&matched.device_id, Purpose::Desktop, &visit)
+                    .join_device(&matched.device_id, Purpose::Desktop, false, &visit)
                     .await?;
-                let signal = SignalSession::connect(ticket, SignalRole::Controller).await?;
+                let signal = SignalSession::connect_cancellable(ticket, SignalRole::Controller, &cancel).await?;
+                let policy = client.feature_catalog().policy(&matched.device_id);
                 let local_id = crate::transport::signal::identity::Local {
                     identity: direct::local_device()?.identity,
                     pake: None,
@@ -367,7 +368,7 @@ async fn establish_controller_session(
                     matched.alias,
                     matched.device_id,
                     Some(matched.platform),
-                    crate::account::feature_ability::FeaturePolicy::direct(),
+                    policy,
                     Some(client),
                 )
             }
@@ -381,38 +382,24 @@ async fn establish_controller_session(
     }
     set_status(&state, &proxy, format!("{} {host_name}…", tr("已认证，正在协商编解码", "Authenticated. Negotiating codecs with")));
 
+    let decoders = super::decoder::detect_macos_decoder_support(profile);
+    let start = crate::session::negotiation::build_session_start(
+        &local_identity.identity.device_id,
+        &decoders,
+        profile,
+        Some(preferences),
+        crate::session::negotiation::ControlPurpose::Viewing,
+        &visit,
+    )?;
     let control = signal
-        .start_control(
-            local_identity,
-            profile,
-            Some(preferences),
-            crate::session::negotiation::ControlPurpose::Viewing,
-        )
+        .start_controller(local_identity, start)
         .await
         .context("session.start handshake failed")?;
-
-    let transport = if control.force_relay {
-        crate::media::TransportChoice::Relay
-    } else {
-        options.transport
-    };
-
+    let transport = control.transport(options.transport);
     let peer = Arc::new(
-        NativePeer::new_with_profile(
-            control
-                .ice_servers
-                .iter()
-                .map(|server| IceServer {
-                    urls: server.urls.clone(),
-                    username: server.username.clone(),
-                    credential: server.credential.clone(),
-                })
-                .collect(),
-            transport,
-            profile,
-        )
-        .await
-        .context("create WebRTC NativePeer")?,
+        crate::session::controller::connect_peer(control.ice_servers.clone(), transport, profile)
+            .await
+            .context("create WebRTC NativePeer")?,
     );
 
     let sc = peer.stream_control_handle();
@@ -464,7 +451,7 @@ async fn establish_controller_session(
     };
 
     signal
-        .negotiate(&control, &peer, Some(&neg_progress))
+        .negotiate(&control, &*peer, Some(&neg_progress))
         .await
         .context("WebRTC SDP/ICE negotiation failed")?;
 
@@ -491,11 +478,10 @@ async fn establish_controller_session(
 
     let (signal_shutdown, signal_shutdown_rx) = oneshot::channel();
     let signal_peer = Arc::clone(&peer);
-    let signal_control = control.clone();
     let signal_task = tokio::spawn(signal.keep_alive(
         signal_shutdown_rx,
-        Some(signal_peer),
-        Some(signal_control),
+        signal_peer,
+        control,
     ));
 
     Ok((peer, forwarder, signal_shutdown, signal_task, account_guard))
@@ -558,7 +544,6 @@ async fn spawn_decode_worker(
     let (done, finished) = oneshot::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = Arc::clone(&stop);
-    let feedback = track.feedback.clone();
     // The peer's session snapshot delegates media counters to its active track.
     let perf = track.performance.clone();
     let handle = std::thread::Builder::new()
@@ -593,11 +578,11 @@ async fn spawn_decode_worker(
                     });
                 }
                 let decoder = decoder.as_mut().expect("initialized above");
-                let started = Instant::now();
+                let timer = frame.completion.timer();
                 match decoder.decode_annex_b(&frame.data, i64::from(frame.rtp_timestamp)) {
                     Ok(Some(pb)) => {
                         let decoded_at = Instant::now();
-                        let elapsed = decoded_at.duration_since(started);
+                        let elapsed = decoded_at.duration_since(timer.submitted_at);
                         if first_picture {
                             perf.set_decoder(if decoder.is_hardware() {
                                 "Apple VideoToolbox 硬件"
@@ -615,10 +600,7 @@ async fn spawn_decode_worker(
                             frame.sender_timing,
                         );
                         frame.completion.complete(VideoDecodeResult::Decoded);
-                        let _ = feedback.send(VideoReceiverFeedback::DecodeTiming {
-                            duration: elapsed,
-                            finished_at: decoded_at,
-                        });
+                        timer.finish(decoded_at);
                         {
                             let mut s = lock_state(&state);
                             s.latest = Some(pb);
@@ -876,7 +858,7 @@ impl ActiveViewer {
         win.set_window_level(WindowLevel::Normal);
         if let Some(size) = self.mini_restore.take() {
             if embedded {
-                win.set_min_inner_size(Some(super::gui::CONTROL_CENTER_MIN));
+                win.set_min_inner_size(Some(super::CONTROL_CENTER_MIN));
             }
             let _ = win.request_inner_size(size);
         }
@@ -1435,10 +1417,24 @@ impl WindowInput {
                     MouseButton::Forward => BUTTONS[4],
                     MouseButton::Other(_) => return Ok(()),
                 };
-                if pressed {
-                    if options.consumed || self.position().is_none() {
-                        return Ok(());
+                if pressed && (options.consumed || self.position().is_none()) {
+                    return Ok(());
+                }
+                if self.focused && sc.share_pointer() && (pressed || self.pressed_buttons & mask != 0) {
+                    use crate::protocol::participants::{Click, button, phase};
+                    let wire_button = match button {
+                        MouseButton::Left => Some(button::LEFT),
+                        MouseButton::Right => Some(button::RIGHT),
+                        MouseButton::Middle => Some(button::MIDDLE),
+                        _ => None,
+                    };
+                    if let Some(button) = wire_button {
+                        let phase = if pressed { phase::DOWN } else { phase::UP };
+                        sc.send_pointer(screen, self.normalized(), Some(Click { button, phase }));
+                        win.request_redraw();
                     }
+                }
+                if pressed {
                     self.pressed_buttons |= mask;
                 } else {
                     self.pressed_buttons &= !mask;
@@ -2300,7 +2296,7 @@ async fn run_video(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::host::{EncodingSettings, format::Negotiated};
+    use crate::media::publish::{EncodingSettings, format::Negotiated};
     use crate::media::encoding::{Backend, Codec};
     use crate::platform::macos::{capture, decoder, encoder, keymap::winit_keycode_to_hid};
 
@@ -2366,7 +2362,12 @@ mod tests {
         let profile = ConnectionMediaOptions::default()
             .resolve(LocalDisplayInfo::FALLBACK)
             .unwrap();
-        let (sc, _messages, _echo) = StreamControlHandle::new(profile, monitor.clone());
+        let (sc, _messages, _echo) = StreamControlHandle::new(
+            profile,
+            monitor.clone(),
+            crate::features::stream_control::ControlEndpoints::native(),
+            crate::protocol::peer::hello(&[]),
+        );
         sc.set_viewing_enabled(true);
         let hello =
             farwing_protocol::peer::Hello::new(env!("CARGO_PKG_VERSION"), Default::default());
@@ -2374,6 +2375,7 @@ mod tests {
             .unwrap();
 
         let now = Instant::now();
+        use farwing_net::rtc::receive::ReceiveStats as _;
         track.record_received_frame(Duration::ZERO, 90_000, now, true, None, Duration::ZERO);
         record_frame_timing(
             &track,
@@ -2517,6 +2519,7 @@ mod tests {
             &ctrl_decoders,
             EncodingSettings::default(),
             screens[0].adapter,
+            crate::media::selection::resolve_gpu,
         )
         .expect("macOS host and macOS controller must share common hardware formats");
 

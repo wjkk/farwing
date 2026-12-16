@@ -1600,11 +1600,9 @@ dependencies = [
 
 [[package]]
 name = "farwing"
-version = "0.1.11"
+version = "0.2.1"
 dependencies = [
- "aes-gcm",
  "anyhow",
- "async-trait",
  "base64 0.22.1",
  "bytemuck",
  "bytes",
@@ -1613,6 +1611,7 @@ dependencies = [
  "clap",
  "cpal",
  "crossbeam-queue",
+ "dpi",
  "dunce",
  "egui",
  "egui-directx11",
@@ -1621,7 +1620,9 @@ dependencies = [
  "epaint_default_fonts",
  "farwing-amf-sys",
  "farwing-bootstrap",
+ "farwing-client-core",
  "farwing-codec",
+ "farwing-net",
  "farwing-nvenc-sys",
  "farwing-plugin-api",
  "farwing-protocol",
@@ -1629,12 +1630,7 @@ dependencies = [
  "farwing-vpl-sys",
  "flate2",
  "futures-util",
- "goog_cc",
- "hkdf",
- "hmac",
- "hyper",
  "image",
- "kcp",
  "keyring",
  "keyring-core",
  "libc",
@@ -1651,7 +1647,6 @@ dependencies = [
  "regex",
  "reqwest",
  "rustls",
- "rustls-native-certs",
  "semver",
  "serde",
  "serde_json",
@@ -1667,16 +1662,13 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "unicode-segmentation",
  "url",
  "uuid",
  "webp",
  "webrtc",
- "webrtc-srtp",
  "windows",
  "windows-core",
  "winit",
- "x25519-dalek",
  "zip",
 ]
 
@@ -1719,6 +1711,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "farwing-client-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "bytes",
+ "chrono",
+ "farwing-codec",
+ "farwing-net",
+ "farwing-protocol",
+ "hkdf",
+ "prost",
+ "rand 0.9.5",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "unicode-segmentation",
+ "url",
+ "uuid",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "farwing-codec"
 version = "0.1.0"
 dependencies = [
@@ -1740,6 +1763,35 @@ dependencies = [
 [[package]]
 name = "farwing-h265-syntax"
 version = "0.1.0"
+
+[[package]]
+name = "farwing-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "farwing-codec",
+ "farwing-protocol",
+ "farwing-rtc-wire",
+ "futures-util",
+ "goog_cc",
+ "kcp",
+ "rand 0.9.5",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "webrtc",
+ "webrtc-srtp",
+]
 
 [[package]]
 name = "farwing-nvenc-sys"

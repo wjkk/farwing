@@ -1,4 +1,4 @@
-use super::{gui::tr, viewer::ViewerEvent};
+use super::{tr, viewer::ViewerEvent};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::mpsc;

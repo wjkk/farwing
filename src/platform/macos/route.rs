@@ -1,13 +1,7 @@
 //! macOS IPv4/IPv6 default route fingerprint without sending packets.
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
-/// Local address and gateway of the default IPv4 route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Network {
-    pub local: Ipv4Addr,
-    /// `None` for an on-link default route (no next hop).
-    pub gateway: Option<Ipv4Addr>,
-}
+use farwing_net::nat::Network;
 
 /// The current default IPv4 route, queried from the kernel routing table
 /// without sending any packets.
