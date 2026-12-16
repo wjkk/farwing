@@ -645,6 +645,9 @@ pub(crate) const ZH_CN: App = App {
 };
 
 pub(crate) const EN: App = App {
+    #[cfg(target_os = "macos")]
+    window_title: |product| format!("{product} · Control Center"),
+    #[cfg(not(target_os = "macos"))]
     window_title: |product| format!("{product} · Control center"),
     display_detect_failed: |error| format!("Couldn't detect displays: {error}"),
     join_warnings: |a, b| format!("{a}; {b}"),

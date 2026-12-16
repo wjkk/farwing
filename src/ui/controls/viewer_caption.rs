@@ -36,7 +36,7 @@ pub(crate) fn viewer_fullscreen_handle(ui: &mut egui::Ui) -> (egui::Response, eg
 
 #[derive(Clone, Copy)]
 pub(crate) enum ViewerCaptionIcon {
-    #[cfg(feature = "plugins")]
+    #[cfg(all(windows, feature = "plugins"))]
     Plugins,
     Annotation,
     OneToOne,
@@ -189,7 +189,7 @@ fn paint_caption_icon(
             super::AnnotationIcon::Pen,
             color,
         ),
-        #[cfg(feature = "plugins")]
+        #[cfg(all(windows, feature = "plugins"))]
         ViewerCaptionIcon::Plugins => crate::plugins::paint_plugin_icon(painter, rect, color),
         ViewerCaptionIcon::OneToOne => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

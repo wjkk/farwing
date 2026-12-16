@@ -38,8 +38,8 @@ pub mod transport;
 
 #[cfg(all(windows, feature = "plugins"))]
 pub mod plugins;
-#[cfg(all(windows, feature = "controller"))]
-mod ui;
+#[cfg(feature = "controller")]
+pub(crate) mod ui;
 
 pub(crate) mod platform;
 

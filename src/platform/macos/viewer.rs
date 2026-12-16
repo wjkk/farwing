@@ -28,7 +28,7 @@ use crate::features::remote_input::{BUTTONS, MouseMode, RemoteInput, SystemComma
 use crate::features::stream_control::{self, StreamControlHandle, StreamQuality};
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::{CodecPreference, ConnectionMediaOptions, LocalDisplayInfo, VideoCodec};
-use crate::transport::direct::{self, Target, client::Auth};
+use crate::transport::direct::{self, client::Auth};
 use crate::transport::rtc::{
     EncodedVideoFrame, FrameSenderTiming, MediaKind, NativePeer, RtpForwardConfig,
     RtpForwarder, VideoFrameSink, VideoTrackSource,
@@ -36,10 +36,8 @@ use crate::transport::rtc::{
 use crate::transport::signal::{NegotiationEvent, SignalRole, SignalSession};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
-use std::io::Read as _;
-use std::path::Path;
 use std::sync::{
-    Arc, LazyLock, Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -52,7 +50,7 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, PhysicalKey},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId, WindowLevel},
+    window::{CursorIcon, Window, WindowAttributes, WindowId, WindowLevel},
 };
 
 const INPUT_OWNER: u64 = 1;
@@ -82,7 +80,13 @@ impl Default for ViewerDefaults {
 pub enum ConnectTarget {
     Direct {
         address: String,
+        expected: Option<String>,
         code: Option<String>,
+        ask: bool,
+    },
+    #[cfg(feature = "desktop")]
+    Assist {
+        request: crate::account::assist::AssistRequest,
         ask: bool,
     },
     Server {
@@ -94,6 +98,8 @@ impl ConnectTarget {
     pub(crate) fn display_label(&self) -> String {
         match self {
             Self::Direct { address, .. } => address.clone(),
+            #[cfg(feature = "desktop")]
+            Self::Assist { request, .. } => request.target.clone(),
             Self::Server { device_query } => device_query.clone(),
         }
     }
@@ -198,88 +204,14 @@ fn set_status(
     let _ = proxy.send_event(ViewerEvent::Wake);
 }
 
-/// Install Farwing's bundled Latin/icon fonts plus macOS system CJK font into `egui`.
+/// Install Farwing's shared bundled Latin/icon fonts plus aligned macOS system CJK font into `egui`.
 ///
 /// Farwing builds `egui` with `default-features = false`, so a fresh `egui::Context`
 /// starts with zero fonts until fonts are explicitly installed.
 pub(crate) fn install_macos_fonts(ctx: &egui::Context) -> bool {
-    static FONTS: LazyLock<(egui::FontDefinitions, bool)> = LazyLock::new(|| {
-        let mut fonts = egui::FontDefinitions::empty();
-        macro_rules! load_bundled {
-            ($name:literal, $scale:expr) => {{
-                let mut bytes = Vec::new();
-                flate2::read::ZlibDecoder::new(
-                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".zlib")).as_slice(),
-                )
-                .read_to_end(&mut bytes)
-                .expect("invalid bundled font");
-                let bytes: &'static [u8] = Vec::leak(bytes);
-                fonts.font_data.insert(
-                    $name.into(),
-                    Arc::new(egui::FontData::from_static(bytes).tweak(egui::FontTweak {
-                        scale: $scale,
-                        ..Default::default()
-                    })),
-                );
-            }};
-        }
-        load_bundled!("Hack", 1.0);
-        load_bundled!("Ubuntu-Light", 1.0);
-        load_bundled!("NotoEmoji-Regular", 0.81);
-        load_bundled!("emoji-icon-font", 0.90);
-
-        fonts.families.insert(
-            egui::FontFamily::Monospace,
-            [
-                "Hack",
-                "Ubuntu-Light",
-                "NotoEmoji-Regular",
-                "emoji-icon-font",
-            ]
-            .map(String::from)
-            .into(),
-        );
-        fonts.families.insert(
-            egui::FontFamily::Proportional,
-            ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"]
-                .map(String::from)
-                .into(),
-        );
-
-        let cjk_candidates = [
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            "/System/Library/Fonts/STHeiti Medium.ttc",
-            "/System/Library/Fonts/STHeiti Light.ttc",
-            "/System/Library/Fonts/Supplemental/Songti.ttc",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        ];
-        let mut has_cjk = false;
-        for path in cjk_candidates {
-            if !Path::new(path).is_file() {
-                continue;
-            }
-            if let Ok(bytes) = std::fs::read(path) {
-                let bytes: &'static [u8] = Vec::leak(bytes);
-                let name = "macos-system-cjk".to_owned();
-                fonts
-                    .font_data
-                    .insert(name.clone(), Arc::new(egui::FontData::from_static(bytes)));
-                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                    fonts.families.entry(family).or_default().push(name.clone());
-                }
-                tracing::debug!(path, "installed macOS system CJK font for egui");
-                has_cjk = true;
-                break;
-            }
-        }
-        (fonts, has_cjk)
-    });
-
-    let (fonts, has_cjk) = &*FONTS;
-    ctx.set_fonts(fonts.clone());
-    ctx.set_visuals(egui::Visuals::dark());
-    *has_cjk
+    crate::ui::fonts::install(ctx);
+    crate::ui::theme::configure(ctx);
+    crate::ui::fonts::has_system_cjk()
 }
 
 /// Establish a controller WebRTC session (direct or server) and return the active peer + forwarder.
@@ -310,17 +242,22 @@ async fn establish_controller_session(
 
     let (mut signal, local_identity, host_name, host_device_id, host_platform, feature_policy, account_guard) =
         match target {
-            ConnectTarget::Direct { address, code, ask } => {
+            ConnectTarget::Direct { address, code, ask, expected } => {
                 set_status(&state, &proxy, format!("{} {address}…", tr("正在直连", "Connecting directly to")));
-                let target = Target::parse(&address)?;
+                let request = crate::session::controller::DirectRequest::parse(&address, code, ask)?;
                 let local = direct::local_device()?;
-                let auth = match code {
-                    Some(c) => Auth::Code(Some(c)),
-                    None if ask => Auth::Code(None),
-                    None => Auth::Key,
+                let auth = request.auth;
+                let by_key = matches!(auth, Auth::Key);
+                let connect = |method| {
+                    direct::client::connect(&request.target, &local, method, expected.as_deref(), &cancel)
                 };
-                let connected =
-                    direct::client::connect(&target, &local, auth, None, &cancel).await?;
+                let connected = match connect(auth).await {
+                    Err(error) if by_key && crate::account::api::failure_code(&error)
+                        == Some(crate::account::api::ErrorCode::Forbidden) => {
+                        connect(Auth::Code(None)).await?
+                    }
+                    result => result?,
+                };
                 let host_name = connected.host.name.clone();
                 let host_device_id = connected.host.device_id.clone();
                 let host_platform = connected.host.platform;
@@ -336,6 +273,46 @@ async fn establish_controller_session(
                     Some(host_platform),
                     crate::account::feature_ability::FeaturePolicy::direct(),
                     None,
+                )
+            }
+            #[cfg(feature = "desktop")]
+            ConnectTarget::Assist { mut request, ask } => {
+                use farwing_client_core::session::controller::assist::AssistConnection;
+                set_status(&state, &proxy, tr("正在请求连接…", "Requesting access…").to_owned());
+                let client = Arc::new(
+                    AuthenticatedClient::from_saved_session()
+                        .or_else(|_| AuthenticatedClient::guest_with_runtime())?,
+                );
+                if ask {
+                    client.ready().await?;
+                    request.pending = Some(client.assist_join(&request.target, Vec::new(), true).await?);
+                }
+                let (mut assist, controller) =
+                    AssistConnection::resolve(&*client, request, None).await?;
+                let joined = assist.join(
+                    &*client,
+                    &controller,
+                    &visit,
+                    None,
+                    &cancel,
+                    &direct::client::ProfileHistory,
+                ).await?;
+                let signal = SignalSession::connect_cancellable(
+                    joined.ticket, SignalRole::Controller, &cancel,
+                ).await?;
+                let policy = client.feature_catalog().policy(&joined.host.device_id);
+                let local = crate::transport::signal::identity::Local {
+                    identity: direct::local_device()?.identity,
+                    pake: joined.pake_key,
+                };
+                (
+                    signal,
+                    local,
+                    joined.host.alias,
+                    joined.host.device_id,
+                    Some(joined.host.platform),
+                    policy,
+                    Some(client),
                 )
             }
             ConnectTarget::Server { device_query } => {
@@ -894,6 +871,8 @@ impl ActiveViewer {
     fn target_vault_key(&self) -> Option<String> {
         match &self.target {
             ConnectTarget::Direct { address, .. } => unlock::direct_target_key(address),
+            #[cfg(feature = "desktop")]
+            ConnectTarget::Assist { request, .. } => unlock::server_target_key(&request.target),
             ConnectTarget::Server { device_query } => unlock::server_target_key(device_query),
         }
     }
@@ -1643,7 +1622,7 @@ impl SecondaryWindow {
         let frame = lock_state(&self.state).latest.clone();
         let rect = canvas_rect(&self.win, frame.as_ref(), 0.);
         let raw = self.egui.take_egui_input(&self.win);
-        let output = self.ctx.run_ui(raw, |ui| {
+        let mut output = self.ctx.run_ui(raw, |ui| {
             self.input.overlay(ui, &self.sc, self.screen, rect);
             if frame.is_none() {
                 ui.label(tr("等待首帧画面…", "Waiting for video…"));
@@ -1655,6 +1634,7 @@ impl SecondaryWindow {
         self.presenter.apply_textures_delta(&output.textures_delta);
         self.presenter.render(frame.as_ref(), &primitives, 0.);
         self.presenter.free_textures(&output.textures_delta.free);
+        output.textures_delta.clear();
         self.input.sync_cursor(&self.win, &self.sc);
     }
 }
@@ -1792,7 +1772,7 @@ impl MacViewerApp {
         let frame = self.viewer.as_ref().and_then(ActiveViewer::latest_frame);
         let mut action = ViewerAction::None;
 
-        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             if let Some(viewer) = self.viewer.as_mut() {
                 action = viewer.draw_ui(ui, &win, false, frame.as_ref());
             }
@@ -1806,6 +1786,7 @@ impl MacViewerApp {
         let top_inset_px = self.viewer.as_ref().map_or(0.0, ActiveViewer::top_inset_px);
         presenter.render(frame.as_ref(), &primitives, top_inset_px);
         presenter.free_textures(&full_output.textures_delta.free);
+        full_output.textures_delta.clear();
         if let Some(viewer) = self.viewer.as_mut() {
             viewer.sync_cursor(&win);
         }

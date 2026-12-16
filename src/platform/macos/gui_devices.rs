@@ -1,6 +1,23 @@
+use super::super::unlock;
 use super::*;
+use crate::account::assist::{AssistRequest, is_short_number, normalize_target};
 use crate::{account::power::PowerAction, features::host::wol, storage};
+use farwing_protocol::Platform;
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DeviceTab {
+    Mine,
+    Friends,
+    Nearby,
+    Recent,
+}
+
+impl DeviceTab {
+    pub(super) fn initial(signed_in: bool) -> Self {
+        if signed_in { Self::Mine } else { Self::Nearby }
+    }
+}
 
 const RECENTS: &str = "macos_recents.json";
 const RECORDS: &str = "macos_records.json";
@@ -10,6 +27,7 @@ const RECORD_LIMIT: usize = 200;
 #[serde(default)]
 struct RecentMeta {
     pinned: bool,
+    favorite: bool,
     remark: String,
     wol_mac: String,
     wol_ip: String,
@@ -48,6 +66,7 @@ fn known_key(host: &KnownHost) -> String {
 fn target_key(target: &ConnectTarget) -> String {
     match target {
         ConnectTarget::Direct { address, .. } => direct_key(address),
+        ConnectTarget::Assist { request, .. } => format!("assist:{}", request.target),
         ConnectTarget::Server { device_query } => format!("server:{device_query}"),
     }
 }
@@ -97,7 +116,9 @@ impl RecentMetaStore {
 
     fn sorted(&self) -> Vec<String> {
         let mut rows: Vec<_> = self.0.iter().collect();
-        rows.sort_by_key(|(_, meta)| std::cmp::Reverse((meta.pinned, meta.last_connected)));
+        rows.sort_by_key(|(_, meta)| {
+            std::cmp::Reverse((meta.pinned, meta.favorite, meta.last_connected))
+        });
         rows.into_iter().map(|(key, _)| key.clone()).collect()
     }
 
@@ -173,6 +194,16 @@ impl MacGuiApp {
     pub(super) fn record_launch(&mut self, target: &ConnectTarget) {
         let (mode, auth) = match target {
             ConnectTarget::Server { .. } => ("server", "account"),
+            ConnectTarget::Assist { request, ask } => (
+                "server",
+                if *ask {
+                    "ask"
+                } else if request.has_code() {
+                    "code"
+                } else {
+                    "key"
+                },
+            ),
             ConnectTarget::Direct { code: Some(_), .. } => ("direct", "code"),
             ConnectTarget::Direct { ask: true, .. } => ("direct", "ask"),
             ConnectTarget::Direct { .. } => ("direct", "key"),
@@ -245,7 +276,17 @@ impl MacGuiApp {
         let Some(meta) = self.recents.0.get(key) else {
             return;
         };
-        let target = if let Some(id) = key.strip_prefix("server:") {
+        let target = if let Some(id) = key.strip_prefix("assist:") {
+            let Ok(mut request) = AssistRequest::new(id, String::new()) else {
+                return;
+            };
+            request.expected_publisher_id =
+                (!meta.device_id.is_empty()).then(|| meta.device_id.clone());
+            ConnectTarget::Assist {
+                request,
+                ask: false,
+            }
+        } else if let Some(id) = key.strip_prefix("server:") {
             ConnectTarget::Server {
                 device_query: id.into(),
             }
@@ -262,6 +303,7 @@ impl MacGuiApp {
             self.prefs.save();
             ConnectTarget::Direct {
                 address: address(key).into(),
+                expected: (!meta.device_id.is_empty()).then(|| meta.device_id.clone()),
                 code: None,
                 ask,
             }
@@ -269,47 +311,559 @@ impl MacGuiApp {
         self.start_viewer(target);
     }
 
-    pub(super) fn draw_recent(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
-            ui.strong(tr("最近连接", "Recent"));
-            if self.recents.0.is_empty() {
-                ui.weak(tr("暂无最近连接", "No recent connections"));
+    pub(super) fn draw_devices(&mut self, ui: &mut egui::Ui) {
+        use DeviceTab::*;
+        if self.device_tab == Nearby
+            && self
+                .last_scan
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+        {
+            self.scan_lan();
+        }
+        let (busy, nearby_count) = {
+            let state = lock_shared(&self.shared);
+            let busy = match self.device_tab {
+                Nearby => state.lan_scanning,
+                Mine | Friends => state.server_devices_loading,
+                Recent => false,
+            };
+            (busy, state.lan_hosts.len())
+        };
+        cards::page_header(ui, Page::Devices.title(), "", |ui| {
+            if busy {
+                ui.add_sized([34.0, 34.0], egui::Spinner::new().size(18.0));
+            } else if glyph(ui, Icon::Refresh, t().common.refresh, MUTED)
+                .on_hover_text(t().common.refresh)
+                .clicked()
+            {
+                match self.device_tab {
+                    Nearby => self.scan_lan(),
+                    Recent => self.refresh_local_snapshots(),
+                    _ if self.account.is_some() => self.refresh_server_devices(),
+                    _ => self.server_dialog = true,
+                }
             }
-            for key in self.recents.sorted() {
-                let meta = self.recents.0.get_mut(&key).unwrap();
-                let mut changed = false;
-                let mut connect = false;
-                let mut remove = false;
-                let mut wake = false;
-                ui.push_id(&key, |ui| {
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(&meta.host_name);
-                        ui.label(address(&key));
-                        let pin = if meta.pinned {
+        });
+        self.connect_bar(ui);
+        ui.add_space(12.0);
+        let text = &t().center;
+        let nearby = format!("{}  {nearby_count}", text.tab_nearby);
+        self.device_tabs(ui, &nearby);
+        ui.add_space(12.0);
+        if matches!(self.device_tab, Mine | Friends) && self.account.is_none() {
+            self.locked_card(ui);
+            return;
+        }
+        input(ui, &mut self.device_search, text.search_devices, false);
+        ui.add_space(4.0);
+        let query = self.device_search.trim().to_lowercase();
+        controls::page_scroll(("devices", self.device_tab)).show(ui, |ui| match self.device_tab {
+            Nearby => self.nearby(ui, &query),
+            Recent => self.draw_recent(ui, &query),
+            Mine | Friends => {
+                let owned = self.device_tab == Mine;
+                let (devices, error) = {
+                    let state = lock_shared(&self.shared);
+                    (
+                        if owned {
+                            state.server_devices.clone()
+                        } else {
+                            state.server_shared.clone()
+                        },
+                        state.server_devices_error.clone(),
+                    )
+                };
+                if let Some(error) = error {
+                    cards::banner(ui, &error, cards::Tone::Warning);
+                }
+                let mut found = false;
+                for dev in devices
+                    .iter()
+                    .filter(|d| matches(&query, &[&d.alias, &d.device_id, &d.platform_label()]))
+                {
+                    found = true;
+                    ui.push_id(&dev.device_id, |ui| self.draw_server_device(ui, dev, owned));
+                }
+                if !found {
+                    empty(
+                        ui,
+                        if busy {
+                            text.loading_devices
+                        } else {
+                            tr("暂无设备", "No devices")
+                        },
+                    );
+                }
+            }
+        });
+        if let Some((device, action)) = &self.confirm_power {
+            let label = format!(
+                "{} · {} ({})",
+                action.label(),
+                device.alias,
+                device.device_id
+            );
+            if let Some(confirmed) = cards::confirm(
+                ui.ctx(),
+                "remote-power",
+                action.label(),
+                &label,
+                tr("确认执行", "Confirm action"),
+            ) {
+                let (device, action) = self.confirm_power.take().unwrap();
+                if confirmed {
+                    self.power_device(device, action);
+                }
+            }
+        }
+    }
+
+    fn device_tabs(&mut self, ui: &mut egui::Ui, nearby: &str) {
+        use DeviceTab::*;
+        let text = &t().center;
+        if tabs(
+            ui,
+            &mut self.device_tab,
+            &[
+                (Mine, text.tab_mine),
+                (Friends, text.tab_friends),
+                (Nearby, nearby),
+                (Recent, text.tab_recent),
+            ],
+        ) {
+            self.device_search.clear();
+            self.confirm_power = None;
+            if self.device_tab == Nearby {
+                self.scan_lan();
+            }
+        }
+    }
+
+    fn connect_bar(&mut self, ui: &mut egui::Ui) {
+        let text = &t().center;
+        let mut connect = false;
+        let mut ask = self.prefs.auth_mode == DirectAuthMode::Ask;
+        cards::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let response = ui.add_sized(
+                    [ui.available_width() - 92.0, theme::CONTROL_HEIGHT],
+                    singleline_input(&mut self.prefs.direct_address).hint_text(text.target_hint),
+                );
+                if response.changed() {
+                    self.access_code.clear();
+                }
+                connect = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                connect |= ui
+                    .add_enabled(
+                        !self.prefs.direct_address.trim().is_empty(),
+                        primary(t().common.connect),
+                    )
+                    .clicked();
+            });
+            self.sync_unlock_form();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(text.access_code)
+                        .size(theme::SMALL)
+                        .color(MUTED),
+                );
+                let label = tr("Windows 锁屏密码", "Windows password");
+                let measure = |text: &str, size| {
+                    ui.painter()
+                        .layout_no_wrap(text.into(), FontId::proportional(size), TEXT)
+                        .size()
+                        .x
+                };
+                let reserved = measure(label, theme::SMALL)
+                    + measure(text.ask_for_approval, theme::BODY)
+                    + 88.0;
+                let width = (ui.available_width() - reserved).clamp(90.0, 220.0);
+                let response = ui
+                    .add_enabled_ui(!ask, |ui| {
+                        ui.add_sized(
+                            [width, theme::CONTROL_HEIGHT],
+                            singleline_input(&mut self.access_code)
+                                .password(true)
+                                .hint_text(t().common.optional),
+                        )
+                    })
+                    .inner;
+                connect |= response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(8.0);
+                if ui.checkbox(&mut ask, text.ask_for_approval).changed() {
+                    self.prefs.auth_mode = if ask {
+                        DirectAuthMode::Ask
+                    } else {
+                        DirectAuthMode::Code
+                    };
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    controls::configure(ui.style_mut(), theme::COMPACT_HEIGHT);
+                    let color = if self.unlock_has_saved { GREEN } else { MUTED };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).small().color(color))
+                                .selected(self.unlock_edit_open),
+                        )
+                        .clicked()
+                    {
+                        self.unlock_edit_open = !self.unlock_edit_open;
+                        self.unlock_password_input.clear();
+                    }
+                });
+            });
+            if self.unlock_edit_open {
+                self.unlock_editor(ui);
+            }
+        });
+        if connect {
+            let address = self.prefs.direct_address.trim().to_owned();
+            self.connect_input(&address, ask, None);
+        }
+    }
+
+    fn connect_input(&mut self, address: &str, ask: bool, expected: Option<String>) {
+        let code = if ask { "" } else { self.access_code.trim() };
+        let target = if let Ok(id) = normalize_target(address) {
+            let state = lock_shared(&self.shared);
+            let account_device = state
+                .server_devices
+                .iter()
+                .chain(&state.server_shared)
+                .any(|d| d.device_id == id);
+            let local = state
+                .lan_hosts
+                .iter()
+                .find(|h| h.announce.device_id == id)
+                .map(|h| h.target().to_string());
+            drop(state);
+            if account_device && code.is_empty() && !ask {
+                ConnectTarget::Server { device_query: id }
+            } else if let Some(address) = local.or_else(|| {
+                self.known_hosts
+                    .iter()
+                    .find(|h| {
+                        self.server_config.is_none() && h.device_id == id && !h.address.is_empty()
+                    })
+                    .map(|h| h.address.clone())
+            }) {
+                ConnectTarget::Direct {
+                    address,
+                    expected: Some(id),
+                    code: (!code.is_empty()).then(|| code.to_owned()),
+                    ask,
+                }
+            } else if self.server_config.is_some() {
+                match AssistRequest::new(&id, code.to_owned()) {
+                    Ok(request) => ConnectTarget::Assist { request, ask },
+                    Err(error) => {
+                        set_toast(&self.shared, &self.proxy, error.to_string(), true);
+                        return;
+                    }
+                }
+            } else {
+                set_toast(
+                    &self.shared,
+                    &self.proxy,
+                    if is_short_number(&id) {
+                        t().center.short_number_needs_server
+                    } else {
+                        tr(
+                            "未找到设备，请输入地址或设置服务器",
+                            "Device not found. Enter an address or set up a server.",
+                        )
+                    },
+                    true,
+                );
+                return;
+            }
+        } else {
+            if let Err(error) = direct::Target::parse(address) {
+                set_toast(
+                    &self.shared,
+                    &self.proxy,
+                    format!("{} · {error}", t().center.unrecognized_target),
+                    true,
+                );
+                return;
+            }
+            ConnectTarget::Direct {
+                address: address.to_owned(),
+                expected,
+                code: (!code.is_empty()).then(|| code.to_owned()),
+                ask,
+            }
+        };
+        self.prefs.auth_mode = if ask {
+            DirectAuthMode::Ask
+        } else if code.is_empty() {
+            DirectAuthMode::Key
+        } else {
+            DirectAuthMode::Code
+        };
+        self.access_code.clear();
+        self.prefs.save();
+        self.start_viewer(target);
+    }
+
+    fn nearby(&mut self, ui: &mut egui::Ui, query: &str) {
+        let (hosts, error) = {
+            let state = lock_shared(&self.shared);
+            (state.lan_hosts.clone(), state.lan_error.clone())
+        };
+        if let Some(error) = error {
+            cards::banner(ui, &error, cards::Tone::Warning);
+        }
+        let mut found = false;
+        for host in hosts {
+            let addr = host.target().to_string();
+            let dev = &host.announce;
+            if !matches(
+                query,
+                &[&dev.name, &dev.device_id, &addr, dev.platform.as_str()],
+            ) {
+                continue;
+            }
+            found = true;
+            let row = Row {
+                title: &dev.name,
+                platform: dev.platform,
+                status: Some((tr("在线", "Online"), GREEN)),
+                chips: &[],
+                grants: None,
+                detail: &format!(
+                    "{} · {addr}",
+                    crate::account::api::device_id_text(&dev.device_id)
+                ),
+                selected: false,
+            };
+            let mut connect = false;
+            let mut fill = false;
+            let clicked = device_row(ui, &row, |ui| {
+                connect = ui.add(primary(t().common.connect)).clicked();
+                fill = ui
+                    .add(controls::secondary(tr("填入地址", "Use address")))
+                    .clicked();
+            });
+            if clicked || fill || connect {
+                if self.prefs.direct_address != addr {
+                    self.access_code.clear();
+                }
+                self.prefs.direct_address = addr.clone();
+                self.prefs.save();
+            }
+            if connect {
+                self.connect_input(
+                    &addr,
+                    self.prefs.auth_mode == DirectAuthMode::Ask,
+                    Some(dev.device_id.clone()),
+                );
+                break;
+            }
+        }
+        if !found {
+            empty(ui, t().center.no_nearby_devices);
+        }
+    }
+
+    pub(super) fn sync_unlock_form(&mut self) {
+        let addr = &self.prefs.direct_address;
+        let key = if let Ok(id) = normalize_target(addr) {
+            if is_short_number(&id) {
+                unlock::server_target_key(&id)
+            } else {
+                unlock::device_key(&id)
+            }
+        } else {
+            unlock::direct_target_key(addr)
+        }
+        .unwrap_or_default();
+        if self.unlock_loaded_key == key {
+            return;
+        }
+        self.unlock_password_input.clear();
+        let saved = if key.is_empty() {
+            None
+        } else {
+            unlock::load(&key).ok().flatten()
+        };
+        self.unlock_has_saved = saved.is_some();
+        self.unlock_auto_enabled = saved.is_none_or(|c| c.auto_unlock);
+        self.unlock_loaded_key = key;
+    }
+
+    pub(super) fn unlock_editor(&mut self, ui: &mut egui::Ui) {
+        self.sync_unlock_form();
+        ui.horizontal_wrapped(|ui| {
+            let key = &self.unlock_loaded_key;
+            let hint = if self.unlock_has_saved {
+                tr("留空沿用旧密码", "Keep saved password")
+            } else {
+                tr("Windows 登录密码", "Windows password")
+            };
+            ui.add(
+                singleline_input(&mut self.unlock_password_input)
+                    .password(true)
+                    .desired_width(180.0)
+                    .hint_text(hint),
+            );
+            ui.checkbox(
+                &mut self.unlock_auto_enabled,
+                tr("连接时自动解锁", "Auto-unlock"),
+            );
+            if ui
+                .add_enabled(!key.is_empty(), primary(tr("保存", "Save")))
+                .clicked()
+            {
+                let result = (|| -> Result<()> {
+                    let password = if self.unlock_password_input.is_empty() {
+                        unlock::load(key)?
+                            .context(tr(
+                                "请先输入 Windows 登录密码",
+                                "Enter the Windows password",
+                            ))?
+                            .password
+                    } else {
+                        self.unlock_password_input.clone()
+                    };
+                    unlock::save(
+                        key,
+                        &unlock::UnlockCredential {
+                            password,
+                            auto_unlock: self.unlock_auto_enabled,
+                        },
+                    )
+                })();
+                match result {
+                    Ok(()) => {
+                        self.unlock_has_saved = true;
+                        self.unlock_password_input.clear();
+                        self.unlock_edit_open = false;
+                        set_toast(
+                            &self.shared,
+                            &self.proxy,
+                            tr(
+                                "密码已保存到本机保险库",
+                                "Password saved in the local vault",
+                            ),
+                            false,
+                        );
+                    }
+                    Err(error) => self.report_save(Err(error)),
+                }
+            }
+            if self.unlock_has_saved && ui.button(tr("清除", "Clear")).clicked() {
+                match unlock::delete(key) {
+                    Ok(()) => {
+                        self.unlock_has_saved = false;
+                        self.unlock_password_input.clear();
+                        self.unlock_auto_enabled = true;
+                    }
+                    Err(error) => self.report_save(Err(error)),
+                }
+            }
+        });
+    }
+
+    fn draw_recent(&mut self, ui: &mut egui::Ui, query: &str) {
+        let mut found = false;
+        for key in self.recents.sorted() {
+            let meta = self.recents.0.get_mut(&key).unwrap();
+            if !matches(
+                query,
+                &[
+                    &meta.host_name,
+                    &meta.device_id,
+                    &meta.remark,
+                    address(&key),
+                ],
+            ) {
+                continue;
+            }
+            found = true;
+            let mut changed = false;
+            let mut connect = false;
+            let mut remove = false;
+            let mut wake = false;
+            ui.push_id(&key, |ui| {
+                let title = if !meta.remark.trim().is_empty() {
+                    &meta.remark
+                } else if !meta.host_name.is_empty() {
+                    &meta.host_name
+                } else {
+                    address(&key)
+                };
+                let mut chips = Vec::new();
+                if meta.pinned {
+                    chips.push((tr("已置顶", "Pinned"), BLUE));
+                }
+                if meta.favorite {
+                    chips.push((t().center.favorite, AMBER));
+                }
+                if meta.trusted {
+                    chips.push((tr("已信任", "Trusted"), GREEN));
+                }
+                let open = self.details.as_ref() == Some(&key);
+                let row = Row {
+                    title,
+                    platform: Platform::parse(&meta.platform).unwrap_or(Platform::Unknown),
+                    chips: &chips,
+                    grants: None,
+                    status: None,
+                    detail: &format!(
+                        "{} · {} · {}",
+                        address(&key),
+                        meta.host_name,
+                        cards::when(meta.last_connected)
+                    ),
+                    selected: open,
+                };
+                let mut edit = false;
+                let clicked = device_row(ui, &row, |ui| {
+                    connect = ui.add(primary(t().common.connect)).clicked();
+                    edit = glyph(ui, Icon::Edit, tr("详情与备注", "Details and note"), MUTED)
+                        .on_hover_text(tr("详情与备注", "Details and note"))
+                        .clicked();
+                    if ui
+                        .button(if meta.pinned {
                             tr("取消置顶", "Unpin")
                         } else {
                             tr("置顶", "Pin")
-                        };
-                        if ui.button(pin).clicked() {
-                            meta.pinned = !meta.pinned;
-                            changed = true;
-                        }
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut meta.remark)
-                                    .hint_text(tr("备注", "Remark"))
-                                    .desired_width(120.0),
-                            )
-                            .changed();
-                        connect = ui.button(tr("连接", "Connect")).clicked();
-                        let open = self.details.as_ref() == Some(&key);
-                        if ui.selectable_label(open, tr("详情", "Details")).clicked() {
-                            self.details = (!open).then(|| key.clone());
-                        }
-                        remove = ui.button(tr("移除", "Remove")).clicked();
-                    });
-                    if self.details.as_ref() == Some(&key) {
+                        })
+                        .clicked()
+                    {
+                        meta.pinned = !meta.pinned;
+                        changed = true;
+                    }
+                });
+                if clicked || edit {
+                    self.details = (!open).then(|| key.clone());
+                }
+                if self.details.as_ref() == Some(&key) {
+                    cards::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            changed |= ui
+                                .add(
+                                    singleline_input(&mut meta.remark)
+                                        .hint_text(tr("备注", "Note")),
+                                )
+                                .changed();
+                            if ui
+                                .button(if meta.favorite {
+                                    t().center.remove_favorite
+                                } else {
+                                    t().center.add_to_favorites
+                                })
+                                .clicked()
+                            {
+                                meta.favorite = !meta.favorite;
+                                changed = true;
+                            }
+                            remove = ui.button(t().common.remove).clicked();
+                        });
                         let unknown = tr("未知", "Unknown");
                         let id = if meta.device_id.is_empty() {
                             unknown
@@ -338,7 +892,7 @@ impl MacGuiApp {
                             ui.label("WoL MAC");
                             changed |= ui
                                 .add(
-                                    egui::TextEdit::singleline(&mut meta.wol_mac)
+                                    singleline_input(&mut meta.wol_mac)
                                         .desired_width(145.0)
                                         .hint_text("02:00:00:00:00:01"),
                                 )
@@ -346,7 +900,7 @@ impl MacGuiApp {
                             ui.label("IPv4");
                             changed |= ui
                                 .add(
-                                    egui::TextEdit::singleline(&mut meta.wol_ip)
+                                    singleline_input(&mut meta.wol_ip)
                                         .desired_width(110.0)
                                         .hint_text(tr("可选", "Optional")),
                                 )
@@ -359,38 +913,41 @@ impl MacGuiApp {
                                 .button(tr("发送 WoL 唤醒包", "Send WoL packet"))
                                 .clicked();
                         });
-                    }
-                });
-                if wake {
-                    let (mac, ip, prefix) =
-                        (meta.wol_mac.clone(), meta.wol_ip.clone(), meta.wol_prefix);
-                    self.wake_device(mac, ip, prefix);
+                    });
                 }
-                if remove {
-                    let id = &self.recents.0[&key].device_id;
-                    if self
-                        .known_hosts
-                        .iter()
-                        .any(|h| h.device_id == *id && known_key(h) == key)
-                        && let Err(error) = direct::store::forget_host(id)
-                    {
-                        self.report_save(Err(error));
-                        continue;
-                    }
-                    self.recents.0.remove(&key);
-                    self.details = None;
-                    changed = true;
-                }
-                if changed {
-                    self.report_save(self.recents.save());
-                    self.sync_tray();
-                }
-                if connect {
-                    self.connect_recent(&key);
-                    break;
-                }
+            });
+            if wake {
+                let (mac, ip, prefix) =
+                    (meta.wol_mac.clone(), meta.wol_ip.clone(), meta.wol_prefix);
+                self.wake_device(mac, ip, prefix);
             }
-        });
+            if remove {
+                let id = &self.recents.0[&key].device_id;
+                if self
+                    .known_hosts
+                    .iter()
+                    .any(|h| h.device_id == *id && known_key(h) == key)
+                    && let Err(error) = direct::store::forget_host(id)
+                {
+                    self.report_save(Err(error));
+                    continue;
+                }
+                self.recents.0.remove(&key);
+                self.details = None;
+                changed = true;
+            }
+            if changed {
+                self.report_save(self.recents.save());
+                self.sync_tray();
+            }
+            if connect {
+                self.connect_recent(&key);
+                break;
+            }
+        }
+        if !found {
+            empty(ui, tr("暂无最近连接", "No recent connections"));
+        }
     }
 
     fn wake_device(&self, mac: String, ip: String, prefix: u8) {
@@ -418,71 +975,55 @@ impl MacGuiApp {
         });
     }
 
-    pub(super) fn draw_server_device(&mut self, ui: &mut egui::Ui, dev: &DeviceInfo, owned: bool) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(&dev.alias);
-            ui.label(format!(
-                "{} · {} · {} {}",
-                dev.device_id,
+    fn draw_server_device(&mut self, ui: &mut egui::Ui, dev: &DeviceInfo, owned: bool) {
+        let detail = format!(
+            "{} · {} · {}",
+            crate::account::api::device_id_text(&dev.device_id),
+            dev.platform_label(),
+            dev.version_name
+        );
+        let row = Row {
+            title: &dev.alias,
+            platform: dev.platform,
+            status: Some((
                 dev.status_label(),
-                dev.platform_label(),
-                dev.version_name
-            ));
+                if dev.is_connected() { GREEN } else { MUTED },
+            )),
+            chips: &[],
+            grants: dev.is_shared().then_some(dev.granted.as_slice()),
+            detail: &detail,
+            selected: false,
+        };
+        let busy = lock_shared(&self.shared).power_busy;
+        device_row(ui, &row, |ui| {
             if ui
-                .button(tr("经服务器连接", "Connect via server"))
+                .add(primary(t().common.connect))
+                .on_hover_text(dev.capabilities.join(", "))
                 .clicked()
             {
                 self.start_viewer(ConnectTarget::Server {
                     device_query: dev.device_id.clone(),
                 });
             }
-        });
-        ui.weak(format!(
-            "{} {}",
-            tr("能力", "Capabilities"),
-            dev.capabilities.join(", ")
-        ));
-        if !owned || dev.is_shared() {
-            return;
-        }
-        let busy = lock_shared(&self.shared).power_busy;
-        ui.add_enabled_ui(!busy, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for action in [
-                    PowerAction::Wake,
-                    PowerAction::Reboot,
-                    PowerAction::Shutdown,
-                ] {
-                    let available = match action {
-                        PowerAction::Wake => dev.is_offline() && dev.support_wol,
-                        _ => dev.is_connected(),
-                    };
-                    if ui
-                        .add_enabled(available, egui::Button::new(action.label()))
-                        .clicked()
-                    {
-                        self.confirm_power = Some((dev.clone(), action));
-                    }
-                }
-            });
-            if let Some((device, action)) = &self.confirm_power
-                && device.device_id == dev.device_id
-            {
-                let label = format!(
-                    "{} {} · {} ({})?",
-                    tr("确认", "Confirm"),
-                    action.label(),
-                    device.alias,
-                    device.device_id
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(label);
-                    if ui.button(tr("确认执行", "Confirm action")).clicked() {
-                        let (device, action) = self.confirm_power.take().unwrap();
-                        self.power_device(device, action);
-                    }
-                    if ui.button(tr("取消", "Cancel")).clicked() {
-                        self.confirm_power = None;
+            if owned && !dev.is_shared() {
+                ui.menu_button(tr("电源", "Power"), |ui| {
+                    for action in [
+                        PowerAction::Wake,
+                        PowerAction::Reboot,
+                        PowerAction::Shutdown,
+                    ] {
+                        let allowed = if matches!(action, PowerAction::Wake) {
+                            dev.is_offline() && dev.support_wol
+                        } else {
+                            dev.is_connected()
+                        };
+                        if ui
+                            .add_enabled(!busy && allowed, egui::Button::new(action.label()))
+                            .clicked()
+                        {
+                            self.confirm_power = Some((dev.clone(), action));
+                            ui.close();
+                        }
                     }
                 });
             }
@@ -496,9 +1037,9 @@ impl MacGuiApp {
         self.rt.spawn(async move {
             let result = async {
                 let client = AuthenticatedClient::from_saved_session()?;
-                let receipt = crate::session::controller::power_owned_device(
-                    &client, &device, action, || {},
-                ).await;
+                let receipt =
+                    crate::session::controller::power_owned_device(&client, &device, action, || {})
+                        .await;
                 client.close().await;
                 receipt
             }

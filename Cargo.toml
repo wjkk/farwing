@@ -77,6 +77,7 @@ zip = { optional = true, version = "8.6.0", default-features = false, features =
 regex = { version = "1.13.1", optional = true }
 # LAN discovery needs SO_REUSEADDR before bind.
 socket2 = "0.6"
+memmap2 = { version = "0.9.11", optional = true }
 
 [build-dependencies]
 cc = "1.2"
@@ -101,7 +102,6 @@ windows-core = "0.62.2"
 farwing-plugin-api = { optional = true, path = "plugins/sdk" }
 farwing-codec = { path = "crates/codec", default-features = false }
 libloading = { version = "0.8.9", optional = true }
-memmap2 = { version = "0.9.11", optional = true }
 farwing-nvenc-sys = { optional = true, path = "vendor/nvenc-sys" }
 egui-directx11 = { optional = true, path = "vendor/egui-directx11" }
 windows = { version = "0.62.2", default-features = false, features = [

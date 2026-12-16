@@ -5,11 +5,170 @@ use crate::features::stream_control::{
     RemoteDisplayMode, RemoteScreen, StreamControlSnapshot, StreamQuality, wire::DisplayKind,
 };
 use crate::features::viewing_settings::WeakNetwork;
-use crate::protocol::peer::feature;
 use crate::media::{
     CodecPreference, FrameRateChoice,
     audio::{AudioSnapshot, MAX_VOLUME, encoder::Quality},
 };
+use crate::protocol::peer::feature;
+use crate::ui::{
+    controls,
+    theme::{
+        self, ACCENT, AMBER, COMPACT_HEIGHT, CONTROL_RADIUS, DANGER_FILL, LINE, MUTED, SELECTED,
+        SIDEBAR, SURFACE, TEXT,
+    },
+};
+use egui::{Align, FontId, RichText, Stroke, vec2};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HudAction {
+    Drawer(ViewerDrawer),
+    Control,
+    Relative,
+    Stats,
+    Unlock,
+    SecureAttention,
+    Details,
+    Fullscreen,
+    Mini,
+    Disconnect,
+}
+
+struct HudButton {
+    action: HudAction,
+    label: &'static str,
+    active: bool,
+    enabled: bool,
+    warning: bool,
+}
+
+impl HudButton {
+    fn new(action: HudAction, label: &'static str, active: bool) -> Self {
+        Self {
+            action,
+            label,
+            active,
+            enabled: true,
+            warning: false,
+        }
+    }
+
+    fn width(&self, ui: &egui::Ui) -> f32 {
+        let font = FontId::proportional(theme::COMPACT_TEXT);
+        let text = ui.painter().layout_no_wrap(self.label.into(), font, TEXT);
+        text.size().x.ceil() + 18.0
+    }
+
+    fn draw(&self, ui: &mut egui::Ui) -> bool {
+        let color = if self.warning { AMBER } else { TEXT };
+        let mut button = egui::Button::new(RichText::new(self.label).color(color))
+            .corner_radius(CONTROL_RADIUS)
+            .min_size(vec2(self.width(ui), COMPACT_HEIGHT))
+            .truncate();
+        if self.action == HudAction::Disconnect {
+            button = button.fill(DANGER_FILL).stroke(Stroke::NONE);
+        } else if self.active {
+            button = button.fill(SELECTED).stroke(Stroke::new(1.0, ACCENT));
+        }
+        let response = ui.add_enabled(self.enabled, button);
+        if self.action == HudAction::SecureAttention && !self.enabled {
+            response.on_disabled_hover_text(tr(
+                "被控未安装后台服务或输入驱动，无法发送 Ctrl+Alt+Del",
+                "The host requires the background service or input driver",
+            ));
+            return false;
+        }
+        response.clicked()
+    }
+}
+
+// Reserve the trailing actions first. Only complete buttons go on the row.
+fn hud_row(
+    ui: &mut egui::Ui,
+    host: &str,
+    buttons: &[HudButton],
+    disconnect: &HudButton,
+) -> Option<HudAction> {
+    let mut chosen = None;
+    ui.spacing_mut().item_spacing.x = 5.0;
+    let gap = ui.spacing().item_spacing.x;
+    let available = ui.available_width();
+    let mut remaining = available - disconnect.width(ui) - gap;
+    let mut visible = buttons.len();
+    for button in buttons {
+        remaining -= button.width(ui) + gap;
+    }
+    let more = tr("更多", "More");
+    if remaining < 90.0 && visible > 0 {
+        remaining -= ui
+            .painter()
+            .layout_no_wrap(more.into(), FontId::proportional(theme::COMPACT_TEXT), TEXT)
+            .size()
+            .x
+            .ceil()
+            + 24.0
+            + gap;
+        while visible > 0 && remaining < 90.0 {
+            visible -= 1;
+            remaining += buttons[visible].width(ui) + gap;
+        }
+    }
+    ui.allocate_ui_with_layout(
+        vec2(available, COMPACT_HEIGHT),
+        egui::Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.set_height(COMPACT_HEIGHT);
+            if disconnect.draw(ui) {
+                chosen = Some(disconnect.action);
+            }
+            if visible < buttons.len() {
+                ui.menu_button(more, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.ctx().content_rect().height() - 70.0).max(COMPACT_HEIGHT))
+                        .show(ui, |ui| {
+                            for item in &buttons[visible..] {
+                                if item.draw(ui) {
+                                    chosen = Some(item.action);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+            }
+            for button in buttons[..visible].iter().rev() {
+                if button.draw(ui) {
+                    chosen = Some(button.action);
+                }
+            }
+            if ui.available_width() > 12.0 {
+                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(host).strong().color(TEXT)).truncate())
+                        .on_hover_text(host);
+                });
+            }
+        },
+    );
+    chosen
+}
+
+fn hud_panel(
+    ui: &mut egui::Ui,
+    fill: egui::Color32,
+    margin: egui::Margin,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    let panel = egui::Frame::NONE
+        .fill(fill)
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            controls::configure(ui.style_mut(), COMPACT_HEIGHT);
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            content(ui);
+        });
+    let rect = panel.response.rect;
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE));
+}
 
 impl ActiveViewer {
     pub(crate) fn draw_ui(
@@ -19,7 +178,17 @@ impl ActiveViewer {
         embedded: bool,
         frame: Option<&CvPixelBuffer>,
     ) -> ViewerAction {
-        let (track_index, host_name, route, status_line, error_msg, sc_opt, hud_notice, generation, perf) = {
+        let (
+            track_index,
+            host_name,
+            route,
+            status_line,
+            error_msg,
+            sc_opt,
+            hud_notice,
+            generation,
+            perf,
+        ) = {
             let mut s = lock_state(&self.state);
             if s.hud_notice
                 .as_ref()
@@ -40,7 +209,9 @@ impl ActiveViewer {
             )
         };
         let sc = sc_opt.as_ref();
-        let screen = sc.and_then(|sc| sc.mouse_screen(track_index)).map_or(0, |s| s.0);
+        let screen = sc
+            .and_then(|sc| sc.mouse_screen(track_index))
+            .map_or(0, |s| s.0);
         if let Some(sc) = sc {
             sc.annotation_tick();
             if let Some(error) = sc.annotation_take_error() {
@@ -108,160 +279,192 @@ impl ActiveViewer {
         } else {
             host_name
         };
-        egui::Frame::NONE
-            .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 235))
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    if ui.selectable_label(self.mini_restore.is_some(), tr("迷你置顶", "Mini")).clicked() {
-                        self.toggle_mini(win, embedded);
-                    }
-                    if self.mini_restore.is_some() {
-                        want_disconnect = ui.button(tr("断开", "Disconnect")).clicked();
-                        return;
-                    }
-                    ui.strong(host);
-                    if let (Some(sc), Some(snap), Some(audio)) = (sc, snap.as_ref(), audio.as_ref())
-                    {
-                        if ui
-                            .selectable_label(self.drawer == ViewerDrawer::Display, tr("显示/画质", "Display"))
-                            .clicked()
-                        {
-                            self.toggle_drawer(ViewerDrawer::Display);
-                            self.custom_bitrate = snap.settings.custom_bitrate_mbps;
-                        }
-                        let label = if sc.audio().settings().muted {
-                            egui::RichText::new(tr("声音 (静音)", "Audio (muted)"))
-                        } else if streaming && !audio.receiving {
-                            egui::RichText::new(tr("声音", "Audio"))
-                                .color(egui::Color32::from_rgb(235, 192, 109))
-                        } else {
-                            egui::RichText::new(tr("声音", "Audio"))
-                        };
-                        if ui
-                            .selectable_label(self.drawer == ViewerDrawer::Audio, label)
-                            .clicked()
-                        {
-                            self.toggle_drawer(ViewerDrawer::Audio);
-                            if self.drawer == ViewerDrawer::Audio {
-                                let _ = sc.audio().refresh_output_devices();
-                                if sc.microphone_available() {
-                                    let _ = sc.microphone().refresh_input_devices();
-                                }
-                            }
-                        }
-                        if (sc.annotation_snapshot().supported || sc.peer_supports(feature::ANNOTATION))
-                            && ui.selectable_label(self.drawer == ViewerDrawer::Annotation,
-                                tr("批注", "Annotate")).clicked()
-                        {
-                            self.toggle_drawer(ViewerDrawer::Annotation);
-                        }
-                        for (drawer, label) in [
-                            (ViewerDrawer::Files, tr("文件", "Files")),
-                            (ViewerDrawer::Ports, tr("端口", "Ports")),
-                            (ViewerDrawer::Clipboard, tr("剪贴板", "Clipboard")),
-                        ] {
-                            if ui.selectable_label(self.drawer == drawer, label).clicked() {
-                                self.toggle_drawer(drawer);
-                            }
-                        }
-                        ui.toggle_value(&mut self.perf_overlay_open, tr("性能", "Stats"));
-                        if windows {
-                            self.unlock_buttons(ui, sc, saved_cred.as_ref());
-                        }
-                        let ctrl_label = if controlling {
-                            tr("控制中", "Controlling")
-                        } else {
-                            tr("仅观看", "View only")
-                        };
-                        if ui.selectable_label(controlling, ctrl_label).clicked() {
-                            self.toggle_control();
-                        }
-                        if ui
-                            .selectable_label(self.relative_mouse, tr("相对鼠标", "Relative mouse"))
-                            .clicked()
-                        {
-                            self.toggle_relative();
-                        }
-                    }
-                    if ui
-                        .button(if self.hud_expanded {
-                            tr("精简", "Compact")
-                        } else {
-                            tr("详情", "Details")
-                        })
-                        .clicked()
-                    {
-                        self.hud_expanded = !self.hud_expanded;
-                    }
-                    if ui.button(tr("全屏", "Full screen")).clicked() {
-                        win.set_fullscreen(
-                            win.fullscreen()
-                                .is_none()
-                                .then_some(Fullscreen::Borderless(None)),
-                        );
-                    }
-                    want_disconnect = ui
-                        .button(if embedded {
-                            tr("断开并返回", "Disconnect and return")
-                        } else {
-                            tr("断开", "Disconnect")
-                        })
-                        .clicked();
-                });
-                if let Some(notice) = hud_notice {
-                    ui.colored_label(egui::Color32::from_rgb(255, 210, 110), notice);
-                } else if self.hud_expanded
-                    && let Some(perf) = &perf
-                    && let Some(pb) = &frame
-                {
-                    ui.add(
-                        egui::Label::new(format!(
-                            "{} · {} · {}x{} · {:.0} FPS · {} {:.1} ms · {}",
-                            perf.video_codec,
-                            perf.decoder,
-                            pb.width,
-                            pb.height,
-                            perf.decode_fps,
-                            tr("解码", "Decode"),
-                            perf.decode_pipeline_delay_ms,
-                            route,
-                        ))
-                        .truncate(),
-                    );
+        use HudAction::*;
+        let mini = self.mini_restore.is_some();
+        let mut buttons = Vec::new();
+        if !mini {
+            if let (Some(sc), Some(audio)) = (sc, audio.as_ref()) {
+                let drawer = |kind, label| HudButton::new(Drawer(kind), label, self.drawer == kind);
+                buttons.push(drawer(ViewerDrawer::Display, tr("显示/画质", "Display")));
+                let muted = sc.audio().settings().muted;
+                let mut audio_button = drawer(
+                    ViewerDrawer::Audio,
+                    if muted {
+                        tr("声音 (静音)", "Audio (muted)")
+                    } else {
+                        tr("声音", "Audio")
+                    },
+                );
+                audio_button.warning = !muted && streaming && !audio.receiving;
+                buttons.push(audio_button);
+                buttons.push(HudButton::new(
+                    Control,
+                    if controlling {
+                        tr("控制中", "Controlling")
+                    } else {
+                        tr("仅观看", "View only")
+                    },
+                    controlling,
+                ));
+                if sc.annotation_snapshot().supported || sc.peer_supports(feature::ANNOTATION) {
+                    buttons.push(drawer(ViewerDrawer::Annotation, tr("批注", "Annotate")));
                 }
-            });
+                buttons.push(drawer(ViewerDrawer::Files, tr("文件", "Files")));
+                buttons.push(drawer(ViewerDrawer::Ports, tr("端口", "Ports")));
+                buttons.push(drawer(ViewerDrawer::Clipboard, tr("剪贴板", "Clipboard")));
+                buttons.push(HudButton::new(
+                    Stats,
+                    tr("性能", "Stats"),
+                    self.perf_overlay_open,
+                ));
+                buttons.push(HudButton::new(
+                    Relative,
+                    tr("相对鼠标", "Relative mouse"),
+                    self.relative_mouse,
+                ));
+                if windows {
+                    let busy = self.unlock_in_progress.load(Ordering::Acquire);
+                    let label = if busy {
+                        tr("解锁中…", "Unlocking…")
+                    } else {
+                        tr("一键解锁", "Unlock")
+                    };
+                    buttons.push(HudButton {
+                        enabled: !busy,
+                        ..HudButton::new(Unlock, label, false)
+                    });
+                    let password = if saved_cred.is_some() {
+                        tr("锁屏密码(已存)", "Password (saved)")
+                    } else {
+                        tr("锁屏密码", "Password")
+                    };
+                    buttons.push(drawer(ViewerDrawer::Unlock, password));
+                    buttons.push(HudButton {
+                        enabled: sc.peer_supports(feature::INPUT_SAS),
+                        ..HudButton::new(SecureAttention, "Ctrl+Alt+Del", false)
+                    });
+                }
+            }
+            buttons.push(HudButton::new(
+                Details,
+                if self.hud_expanded {
+                    tr("精简", "Compact")
+                } else {
+                    tr("详情", "Details")
+                },
+                self.hud_expanded,
+            ));
+            buttons.push(HudButton::new(
+                Fullscreen,
+                tr("全屏", "Full screen"),
+                win.fullscreen().is_some(),
+            ));
+        }
+        buttons.push(HudButton::new(Mini, tr("迷你置顶", "Mini"), mini));
+        let disconnect = HudButton::new(
+            Disconnect,
+            if embedded && !mini {
+                tr("断开并返回", "Disconnect and return")
+            } else {
+                tr("断开", "Disconnect")
+            },
+            false,
+        );
+        let spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        hud_panel(ui, SIDEBAR, egui::Margin::symmetric(10, 5), |ui| {
+            match hud_row(ui, &host, &buttons, &disconnect) {
+                Some(Disconnect) => want_disconnect = true,
+                Some(Mini) => self.toggle_mini(win, embedded),
+                Some(Fullscreen) => win.set_fullscreen(
+                    win.fullscreen()
+                        .is_none()
+                        .then_some(winit::window::Fullscreen::Borderless(None)),
+                ),
+                Some(Details) => self.hud_expanded = !self.hud_expanded,
+                Some(Control) => self.toggle_control(),
+                Some(Relative) => self.toggle_relative(),
+                Some(Stats) => self.perf_overlay_open = !self.perf_overlay_open,
+                Some(SecureAttention) => self.send_ctrl_alt_del(),
+                Some(Unlock) => {
+                    if let Some(cred) = &saved_cred {
+                        self.drawer = ViewerDrawer::None;
+                        self.trigger_unlock(cred.password.clone(), false);
+                    } else {
+                        self.drawer = ViewerDrawer::Unlock;
+                        self.set_hud_notice(tr(
+                            "请先输入并保存此 Windows 主机的登录密码",
+                            "Enter and save the Windows password first",
+                        ));
+                    }
+                }
+                Some(Drawer(drawer)) => {
+                    self.toggle_drawer(drawer);
+                    if self.drawer == ViewerDrawer::Display
+                        && let Some(snap) = &snap
+                    {
+                        self.custom_bitrate = snap.settings.custom_bitrate_mbps;
+                    }
+                    if self.drawer == ViewerDrawer::Audio
+                        && let Some(sc) = sc
+                    {
+                        let _ = sc.audio().refresh_output_devices();
+                        if sc.microphone_available() {
+                            let _ = sc.microphone().refresh_input_devices();
+                        }
+                    }
+                }
+                None => {}
+            }
+            if let Some(notice) = hud_notice {
+                ui.add(egui::Label::new(RichText::new(&notice).small().color(AMBER)).truncate())
+                    .on_hover_text(notice);
+            }
+            if self.hud_expanded
+                && let (Some(perf), Some(pb)) = (&perf, frame)
+            {
+                let telemetry = format!(
+                    "{} · {} · {}×{} · {:.0} FPS · {} {:.1} ms · {}",
+                    perf.video_codec,
+                    perf.decoder,
+                    pb.width,
+                    pb.height,
+                    perf.decode_fps,
+                    tr("解码", "Decode"),
+                    perf.decode_pipeline_delay_ms,
+                    route
+                );
+                ui.add(egui::Label::new(RichText::new(&telemetry).small().color(MUTED)).truncate())
+                    .on_hover_text(telemetry);
+            }
+        });
 
         if self.drawer != ViewerDrawer::None
             && let (Some(sc), Some(snap), Some(audio)) = (sc, &snap, &audio)
         {
-            egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(24, 30, 40, 245))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    egui::ScrollArea::vertical()
-                        .max_height(ui.available_height() * 0.55)
-                        .id_salt(self.drawer)
-                        .show(ui, |ui| match self.drawer {
-                            ViewerDrawer::Display => self.display_drawer(ui, sc, snap),
-                            ViewerDrawer::Annotation => {
-                                let result = self.tools.drawer(ui, sc, INPUT_OWNER, screen);
-                                self.report_error(result);
-                            }
-                            ViewerDrawer::Audio => self.audio_drawer(ui, sc, audio, streaming),
-                            ViewerDrawer::Unlock => {
-                                self.unlock_drawer(ui, saved_cred.as_ref(), sc.host_locked())
-                            }
-                            ViewerDrawer::Files => self.files_drawer(ui, sc),
-                            ViewerDrawer::Ports => self.ports_drawer(ui),
-                            ViewerDrawer::Clipboard => self.clipboard_drawer(ui, sc),
-                            ViewerDrawer::None => {}
-                        });
-                });
+            hud_panel(ui, SURFACE, egui::Margin::symmetric(12, 8), |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(ui.available_height() * 0.55)
+                    .id_salt(self.drawer)
+                    .show(ui, |ui| match self.drawer {
+                        ViewerDrawer::Display => self.display_drawer(ui, sc, snap),
+                        ViewerDrawer::Annotation => {
+                            let result = self.tools.drawer(ui, sc, INPUT_OWNER, screen);
+                            self.report_error(result);
+                        }
+                        ViewerDrawer::Audio => self.audio_drawer(ui, sc, audio, streaming),
+                        ViewerDrawer::Unlock => {
+                            self.unlock_drawer(ui, saved_cred.as_ref(), sc.host_locked())
+                        }
+                        ViewerDrawer::Files => self.files_drawer(ui, sc),
+                        ViewerDrawer::Ports => self.ports_drawer(ui),
+                        ViewerDrawer::Clipboard => self.clipboard_drawer(ui, sc),
+                        ViewerDrawer::None => {}
+                    });
+            });
         }
-        // Measure after wrapping and scrolling so Metal and input share the same inset.
+        ui.spacing_mut().item_spacing.y = spacing;
+        // Metal and input share the measured inset including telemetry and the drawer.
         let canvas = ui.available_rect_before_wrap();
         self.top_inset_px = (canvas.top() * ui.ctx().pixels_per_point()).ceil();
         if let Some(sc) = sc {
@@ -284,11 +487,7 @@ impl ActiveViewer {
                     ui.vertical_centered(|ui| {
                         ui.add_space((ui.available_height() * 0.36).max(32.0));
                         if let Some(err) = &error_msg {
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .size(16.0)
-                                    .color(egui::Color32::from_rgb(255, 110, 110)),
-                            );
+                            ui.label(egui::RichText::new(err).size(16.0).color(theme::RED));
                             ui.add_space(16.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0));
@@ -313,7 +512,7 @@ impl ActiveViewer {
                                     &status_line
                                 })
                                 .size(16.0)
-                                .color(egui::Color32::LIGHT_GRAY),
+                                .color(MUTED),
                             );
                         }
                     });
@@ -364,7 +563,7 @@ impl ActiveViewer {
             if self.pulling_clipboard.is_some() { ui.spinner(); }
         });
         if let Some(error) = status.error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
+            ui.colored_label(theme::RED, error);
         }
     }
 
@@ -405,49 +604,6 @@ impl ActiveViewer {
         }
     }
 
-    fn unlock_buttons(
-        &mut self,
-        ui: &mut egui::Ui,
-        sc: &StreamControlHandle,
-        saved: Option<&UnlockCredential>,
-    ) {
-        let busy = self.unlock_in_progress.load(Ordering::Acquire);
-        if ui
-            .add_enabled(
-                !busy,
-                egui::Button::new(if busy { tr("解锁中…", "Unlocking…") } else { tr("一键解锁", "Unlock") }),
-            )
-            .clicked()
-        {
-            if let Some(cred) = saved {
-                self.drawer = ViewerDrawer::None;
-                self.trigger_unlock(cred.password.clone(), false);
-            } else {
-                self.drawer = ViewerDrawer::Unlock;
-                self.set_hud_notice("请先输入并保存此 Windows 主机的登录密码");
-            }
-        }
-        let label = if saved.is_some() {
-            tr("锁屏密码(已存)", "Password (saved)")
-        } else {
-            tr("锁屏密码", "Password")
-        };
-        if ui
-            .selectable_label(self.drawer == ViewerDrawer::Unlock, label)
-            .clicked()
-        {
-            self.toggle_drawer(ViewerDrawer::Unlock);
-        }
-        let sas_available = sc.peer_supports(crate::protocol::peer::feature::INPUT_SAS);
-        if ui
-            .add_enabled(sas_available, egui::Button::new("Ctrl+Alt+Del"))
-            .on_disabled_hover_text("被控未安装后台服务或输入驱动，无法发送 Ctrl+Alt+Del")
-            .clicked()
-        {
-            self.send_ctrl_alt_del();
-        }
-    }
-
     fn unlock_drawer(
         &mut self,
         ui: &mut egui::Ui,
@@ -459,14 +615,14 @@ impl ActiveViewer {
         let mut want_clear_pwd = false;
         let mut want_close_drawer = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Windows 登录密码：").color(egui::Color32::WHITE));
+            ui.label(egui::RichText::new("Windows 登录密码：").color(TEXT));
             let hint = if saved_cred.is_some() {
                 "已保存（留空沿用旧密码，输入则更新）"
             } else {
                 "输入 Windows 登录密码（仅存本机 0600 保险库）"
             };
             let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.unlock_password_input)
+                controls::singleline(&mut self.unlock_password_input,COMPACT_HEIGHT)
                     .password(true)
                     .hint_text(hint)
                     .desired_width(240.0),
@@ -475,7 +631,7 @@ impl ActiveViewer {
                 want_save_and_unlock = true;
             }
             ui.checkbox(&mut self.unlock_auto_enabled, "下次锁屏自动解锁");
-            if ui.button("保存并解锁").clicked() {
+            if ui.add(controls::primary("保存并解锁")).clicked() {
                 want_save_and_unlock = true;
             }
             if ui.button("仅保存").clicked() {
@@ -495,7 +651,7 @@ impl ActiveViewer {
             ui.label(
                 egui::RichText::new(lock_tag)
                     .size(12.0)
-                    .color(egui::Color32::from_rgb(155, 168, 186)),
+                    .color(MUTED),
             );
         });
 
@@ -963,9 +1119,9 @@ impl ActiveViewer {
 fn status_line(ui: &mut egui::Ui, message: &str, error: bool) {
     if !message.is_empty() {
         let color = if error {
-            egui::Color32::LIGHT_RED
+            theme::RED
         } else {
-            egui::Color32::LIGHT_BLUE
+            ACCENT
         };
         ui.colored_label(color, message);
     }
@@ -1001,13 +1157,13 @@ fn performance_overlay(
         .fixed_pos(canvas.left_bottom() + egui::vec2(12.0, -12.0))
         .show(ui.ctx(), |ui| {
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(12, 18, 28, 210))
+                .fill(theme::VIEWER_SCRIM)
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.set_max_width(320.0);
                     ui.colored_label(
-                        egui::Color32::from_rgb(126, 224, 213),
+                        theme::GREEN,
                         format!(
                             "{} · {width}×{height} · {}",
                             perf.video_codec, perf.connection
@@ -1033,4 +1189,70 @@ fn performance_overlay(
                     });
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_keeps_one_centerline_with_long_titles_and_overflow() {
+        let ctx = egui::Context::default();
+        install_macos_fonts(&ctx);
+        let buttons = [
+            "显示/画质",
+            "Audio (muted)",
+            "Controlling",
+            "Annotate",
+            "Files",
+            "Ports",
+            "Clipboard",
+            "相对鼠标",
+            "Ctrl+Alt+Del",
+            "Details",
+            "Full screen",
+            "Mini",
+        ]
+        .map(|label| HudButton::new(HudAction::Details, label, false));
+        let disconnect = HudButton::new(HudAction::Disconnect, "Disconnect and return", false);
+        for width in [360.0, 480.0, 820.0, 1080.0, 1440.0] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 540.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                hud_panel(ui, SIDEBAR, egui::Margin::symmetric(10, 5), |ui| {
+                    hud_row(
+                        ui,
+                        &"Very long host name 主机".repeat(20),
+                        &buttons,
+                        &disconnect,
+                    );
+                });
+                assert_eq!(ui.available_rect_before_wrap().top(), COMPACT_HEIGHT + 10.0);
+            });
+            output.textures_delta.clear();
+            let mut labels = Vec::new();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!((rect.center().y - 18.0).abs() <= 1.0, "{width}: {rect:?}");
+                    assert!(
+                        rect.left() >= 0.0 && rect.right() <= width,
+                        "{width}: {rect:?}"
+                    );
+                    assert!(
+                        labels.iter().all(|previous| !rect.intersects(*previous)),
+                        "{width}: {rect:?}"
+                    );
+                    labels.push(rect);
+                }
+            }
+            assert!(labels.len() >= 3);
+        }
+    }
 }

@@ -527,7 +527,12 @@ pub fn connect(
     use crate::platform::macos::viewer::{ConnectTarget, run_viewer_window};
 
     let connect_target = if let Some(address) = direct {
-        ConnectTarget::Direct { address, code, ask }
+        ConnectTarget::Direct {
+            address,
+            code,
+            ask,
+            expected: None,
+        }
     } else if let Some(device_query) = target {
         ConnectTarget::Server { device_query }
     } else {

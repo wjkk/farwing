@@ -169,7 +169,7 @@ pub(crate) fn window_icon() -> winit::window::Icon {
         .expect("embedded window icon dimensions")
 }
 
-#[cfg(feature = "controller")]
+#[cfg(all(windows, feature = "controller"))]
 pub(crate) fn set_taskbar_icon(window: &winit::window::Window) {
     use winit::platform::windows::WindowExtWindows;
     window.set_taskbar_icon(Some(window_icon()));
