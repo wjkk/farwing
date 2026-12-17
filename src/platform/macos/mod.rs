@@ -38,6 +38,8 @@ pub(crate) mod unlock;
 pub(crate) mod vault;
 #[cfg(feature = "controller")]
 pub(crate) mod viewer;
+
+pub(crate) mod webview_bridge;
 #[cfg(feature = "controller")]
 mod viewer_annotation;
 

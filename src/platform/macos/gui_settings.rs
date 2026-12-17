@@ -771,7 +771,7 @@ impl MacGuiApp {
         }
     }
 
-    fn check_updates(&self, server: ServerConfig) {
+    pub(super) fn check_updates(&self, server: ServerConfig) {
         let proxy = self.proxy.clone();
         let shared = self.shared.clone();
         self.rt.spawn(async move {
@@ -911,7 +911,7 @@ impl MacGuiApp {
         }
     }
 
-    fn save_server(&mut self, sign_in: bool) {
+    pub(super) fn save_server(&mut self, sign_in: bool) {
         let pin = self.server_pin_input.trim();
         let config = ServerConfig::new(
             self.server_addr_input.trim(),
@@ -980,7 +980,7 @@ impl MacGuiApp {
         });
     }
 
-    fn probe_server(&self) {
+    pub(super) fn probe_server(&self) {
         if lock_shared(&self.shared).server_busy {
             return;
         }

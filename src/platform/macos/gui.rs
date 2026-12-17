@@ -15,6 +15,8 @@ mod cards;
 mod gui_devices;
 #[path = "gui_host.rs"]
 mod gui_host;
+#[path = "gui_ipc.rs"]
+mod gui_ipc;
 #[path = "gui_records.rs"]
 mod gui_records;
 #[path = "gui_settings.rs"]
@@ -32,6 +34,7 @@ use super::{
     viewer::{
         ActiveViewer, ConnectTarget, ViewerAction, ViewerDefaults, ViewerEvent, install_macos_fonts,
     },
+    webview_bridge::MacWebView,
 };
 use crate::account::{
     api::{DeviceInfo, ServerApi},
@@ -234,6 +237,7 @@ struct MacGuiApp {
     force_quit: bool,
     window: Option<Arc<Window>>,
     presenter: Option<MetalPresenter>,
+    webview: Option<MacWebView>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     startup_error: Option<String>,
@@ -330,6 +334,7 @@ impl MacGuiApp {
             force_quit: false,
             window: None,
             presenter: None,
+            webview: None,
             egui_ctx,
             egui_state: None,
             startup_error: None,
@@ -434,6 +439,9 @@ impl MacGuiApp {
         let label = target.display_label();
         match ActiveViewer::start_with_defaults(target, self.proxy.clone(), self.prefs.viewer_defaults()) {
             Ok(viewer) => {
+                if let Some(wv) = self.webview.as_mut() {
+                    wv.set_visible(false);
+                }
                 if let Some(win) = &self.window {
                     win.set_title(&format!("Farwing — {label}"));
                     win.request_redraw();
@@ -468,6 +476,10 @@ impl MacGuiApp {
         self.unlock_password_input.clear();
         self.unlock_has_saved=false;
         self.refresh_local_snapshots();
+        if let Some(wv) = self.webview.as_mut() {
+            wv.set_visible(true);
+        }
+        self.push_webview_state();
     }
 
     fn scan_lan(&mut self) {
@@ -723,6 +735,7 @@ impl MacGuiApp {
             }
         }
         self.stop_local_host();
+        self.webview = None;
         self.tray = None;
         self.prefs.save();
         event_loop.exit();
@@ -1048,7 +1061,7 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
         }
         let attrs = WindowAttributes::default()
             .with_title((t().app.window_title)(crate::APP_NAME))
-            .with_inner_size(LogicalSize::new(1080.0, 720.0))
+            .with_inner_size(LogicalSize::new(1180.0, 760.0))
             .with_min_inner_size(CONTROL_CENTER_MIN);
         let win = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -1085,7 +1098,10 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
             None,
         );
         self.egui_state = Some(egui_state);
-        win.request_redraw();
+        self.webview = unsafe { MacWebView::attach(ns_view, self.proxy.clone()) };
+        if self.webview.is_none() {
+            win.request_redraw();
+        }
         self.window = Some(win);
         self.tray = MacTray::new(self.proxy.clone());
         self.sync_tray();
@@ -1130,9 +1146,12 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
             self.update_record(false);
         } else {
             self.sync_account(self.server_config.clone());
+            self.process_webview();
         }
-        if let Some(win) = &self.window {
-            win.request_redraw();
+        if self.viewer.is_some() || self.webview.is_none() {
+            if let Some(win) = &self.window {
+                win.request_redraw();
+            }
         }
     }
 
@@ -1172,7 +1191,10 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
         };
 
         match &event {
-            WindowEvent::Focused(true) if self.viewer.is_none() => self.tcc_perms = tcc::preflight(),
+            WindowEvent::Focused(true) if self.viewer.is_none() => {
+                self.tcc_perms = tcc::preflight();
+                self.push_webview_state();
+            }
             WindowEvent::CloseRequested => {
                 if !self.force_quit && self.tray.is_some()
                     && (self.prefs.minimize_to_tray || self.host_cancel.is_some())
@@ -1204,7 +1226,9 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.render_frame();
+                if self.viewer.is_some() || self.webview.is_none() {
+                    self.render_frame();
+                }
             }
             _ => {
                 if let (Some(win), Some(viewer)) = (self.window.as_ref(), self.viewer.as_mut()) {
@@ -1249,10 +1273,12 @@ impl ApplicationHandler<ViewerEvent> for MacGuiApp {
                     || state.host.starting
                     || state.diag_running
             };
-            let refresh = Duration::from_millis(if busy { 33 } else { 500 });
+            let refresh = Duration::from_millis(if busy { 120 } else { 500 });
             if self.last_refresh.elapsed() >= refresh {
                 self.last_refresh = Instant::now();
-                if let Some(win) = &self.window {
+                if self.webview.is_some() {
+                    self.process_webview();
+                } else if let Some(win) = &self.window {
                     win.request_redraw();
                 }
             }
@@ -1363,7 +1389,7 @@ mod tests {
         assert_eq!(legacy.default_codec, "auto");
         assert_eq!(legacy.default_quality, "auto");
         let prefs = GuiPrefs {
-            direct_address: "154.40.43.66:28890".to_owned(),
+            direct_address: "203.0.113.10:28890".to_owned(),
             auth_mode: DirectAuthMode::Key,
             host_serverless: false,
             host_port: "28891".to_owned(),
@@ -1377,7 +1403,7 @@ mod tests {
         };
         let encoded = serde_json::to_string(&prefs).expect("serialize GuiPrefs");
         let decoded: GuiPrefs = serde_json::from_str(&encoded).expect("deserialize GuiPrefs");
-        assert_eq!(decoded.direct_address, "154.40.43.66:28890");
+        assert_eq!(decoded.direct_address, "203.0.113.10:28890");
         assert_eq!(decoded.auth_mode, DirectAuthMode::Key);
         assert!(!decoded.host_serverless);
         assert_eq!(decoded.host_port, "28891");

@@ -15,23 +15,23 @@ enum RecordsTab {
 #[derive(Default)]
 pub(super) struct RecordsUi {
     tab: RecordsTab,
-    connections: Option<Vec<ConnectionRecord>>,
-    events: Option<Vec<AccountEvent>>,
-    more_connections: bool,
-    more_events: bool,
-    pending: Option<mpsc::Receiver<Result<RecordResult, String>>>,
-    error: Option<String>,
+    pub(super) connections: Option<Vec<ConnectionRecord>>,
+    pub(super) events: Option<Vec<AccountEvent>>,
+    pub(super) more_connections: bool,
+    pub(super) more_events: bool,
+    pub(super) pending: Option<mpsc::Receiver<Result<RecordResult, String>>>,
+    pub(super) error: Option<String>,
     /// Records opened to their details.
     open: std::collections::HashSet<i64>,
 }
 
-enum RecordOperation {
+pub(super) enum RecordOperation {
     /// Connections (`before`: the last one shown, for the next page).
     Connections(Option<i64>),
     Events(Option<i64>),
 }
 
-enum RecordResult {
+pub(super) enum RecordResult {
     Connections(Option<i64>, Vec<ConnectionRecord>),
     Events(Option<i64>, Vec<AccountEvent>),
 }
@@ -60,7 +60,7 @@ fn small(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(MUTED)).wrap());
 }
 
-fn duration(seconds: i64) -> String {
+pub(super) fn duration(seconds: i64) -> String {
     let text = &t().records;
     let s = seconds.max(0) as u64;
     match (s / 3600, (s % 3600) / 60) {
@@ -70,7 +70,7 @@ fn duration(seconds: i64) -> String {
     }
 }
 
-fn bytes(n: u64) -> String {
+pub(super) fn bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if n < 1024 {
         return format!("{n} B");
@@ -85,14 +85,14 @@ fn bytes(n: u64) -> String {
 }
 
 /// `serde` name of a wire enum (`own`, `desktop`).
-fn wire_name<T: serde::Serialize>(value: T) -> String {
+pub(super) fn wire_name<T: serde::Serialize>(value: T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(s)) => s,
         _ => String::new(),
     }
 }
 
-fn party(p: &RecordParty) -> String {
+pub(super) fn party(p: &RecordParty) -> String {
     let account = if p.nickname.is_empty() {
         &p.username
     } else {
@@ -110,7 +110,7 @@ fn party(p: &RecordParty) -> String {
     }
 }
 
-fn joined(parts: &[&str]) -> String {
+pub(super) fn joined(parts: &[&str]) -> String {
     parts
         .iter()
         .filter(|p| !p.is_empty())
@@ -309,7 +309,7 @@ fn record_card(ui: &mut egui::Ui, r: &ConnectionRecord, open: bool) -> bool {
     toggled
 }
 
-fn event_detail(e: &AccountEvent) -> String {
+pub(super) fn event_detail(e: &AccountEvent) -> String {
     let text = &t().records;
     let field = |key: &str| {
         e.detail
@@ -371,7 +371,7 @@ fn event_card(ui: &mut egui::Ui, e: &AccountEvent) {
 }
 
 impl MacGuiApp {
-    fn request_records(&mut self, operation: RecordOperation) {
+    pub(super) fn request_records(&mut self, operation: RecordOperation) {
         let (sender, receiver) = mpsc::channel();
         self.history.pending = Some(receiver);
         self.history.error = None;
@@ -388,7 +388,7 @@ impl MacGuiApp {
             let _ = proxy.send_event(ViewerEvent::Wake);
         });
     }
-    fn finish_records(&mut self, result: std::result::Result<RecordResult, String>) {
+    pub(super) fn finish_records(&mut self, result: std::result::Result<RecordResult, String>) {
         let page = crate::account::api::RECORD_PAGE;
         self.history.pending = None;
         match result {

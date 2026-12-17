@@ -63,7 +63,7 @@ impl fmt::Debug for UnlockCredential {
     }
 }
 
-/// Normalize a direct address (e.g. `154.40.43.66` or `154.40.43.66:28890`) into
+/// Normalize a direct address (e.g. `203.0.113.10` or `203.0.113.10:28890`) into
 /// a stable vault lookup key.
 pub(crate) fn direct_target_key(address: &str) -> Option<String> {
     let trimmed = address.trim();
@@ -428,12 +428,12 @@ mod tests {
     #[test]
     fn direct_target_key_normalizes_default_port() {
         assert_eq!(
-            direct_target_key("154.40.43.66"),
-            Some("direct:154.40.43.66:28890".to_owned())
+            direct_target_key("203.0.113.10"),
+            Some("direct:203.0.113.10:28890".to_owned())
         );
         assert_eq!(
-            direct_target_key("154.40.43.66:28890"),
-            Some("direct:154.40.43.66:28890".to_owned())
+            direct_target_key("203.0.113.10:28890"),
+            Some("direct:203.0.113.10:28890".to_owned())
         );
     }
 

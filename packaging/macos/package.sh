@@ -83,6 +83,11 @@ case "${RAW_ARCH}" in
 esac
 
 if [[ -z "${BINARY_PATH}" ]]; then
+    if [[ -d "${ROOT_DIR}/ui/macos-control-center" ]] && command -v npm >/dev/null 2>&1; then
+        echo "==> Building macOS WebView Control Center frontend..."
+        (cd "${ROOT_DIR}/ui/macos-control-center" && [[ -d node_modules ]] || npm install --no-audit --no-fund)
+        (cd "${ROOT_DIR}/ui/macos-control-center" && npm run build)
+    fi
     echo "==> Building Farwing (profile=${PROFILE})..."
     case "${PROFILE}" in
         release)
@@ -129,14 +134,20 @@ sed "s|@VERSION@|${VERSION}|g" \
     > "${APP_STAGE}/Contents/Info.plist"
 /usr/bin/plutil -lint -s "${APP_STAGE}/Contents/Info.plist"
 
-ICON_SRC="${ROOT_DIR}/assets/icon-256.png"
+ICON_SRC="${ROOT_DIR}/packaging/macos/icon-1024.png"
+if [[ ! -f "${ICON_SRC}" ]]; then
+    ICON_SRC="${ROOT_DIR}/assets/icon-256.png"
+fi
 if [[ -f "${ICON_SRC}" ]]; then
     ICONSET_DIR="${STAGE_DIR}/Farwing.iconset"
     mkdir -p "${ICONSET_DIR}"
-    for size in 16 32 128 256; do
-        sips -z "${size}" "${size}" "${ICON_SRC}" --out "${ICONSET_DIR}/icon_${size}x${size}.png" >/dev/null
+    ICON_MAX_PX="$(sips -g pixelWidth "${ICON_SRC}" | awk '/pixelWidth:/{print $2}')"
+    for size in 16 32 128 256 512; do
+        if [[ "${size}" -le "${ICON_MAX_PX}" ]]; then
+            sips -z "${size}" "${size}" "${ICON_SRC}" --out "${ICONSET_DIR}/icon_${size}x${size}.png" >/dev/null
+        fi
         size2x=$((size * 2))
-        if [[ "${size2x}" -le 256 ]]; then
+        if [[ "${size2x}" -le "${ICON_MAX_PX}" ]]; then
             sips -z "${size2x}" "${size2x}" "${ICON_SRC}" --out "${ICONSET_DIR}/icon_${size}x${size}@2x.png" >/dev/null
         fi
     done

@@ -28,7 +28,7 @@
 ./scripts/regression.sh --mode full
 
 # 3. 完整自动回归 + 实机跨平台公网 Windows 直连拉流回归（L0 + L1 + L2 + L3）
-./scripts/regression.sh --mode full --remote-direct 154.40.43.66:28890
+./scripts/regression.sh --mode full --remote-direct 203.0.113.10:28890
 
 # 4. 启用本机 macOS Host ↔ Viewer 回环串流（需当前终端已授予 macOS 录屏权限）
 ./scripts/regression.sh --mode quick --with-loopback
@@ -84,7 +84,7 @@
 
 ## 5. L3 — 跨平台实机联调自动回归（参数化自动）
 
-通过 `--remote-direct <HOST:PORT>`（如 `154.40.43.66:28890`）与可选 `--remote-code <CODE>`、`--server-url <URL>` 触发。
+通过 `--remote-direct <HOST:PORT>`（如 `203.0.113.10:28890`）与可选 `--remote-code <CODE>`、`--server-url <URL>` 触发。
 
 | 用例编号 | 级别 | 用例名称 | 执行方式与日志级别 | 严格通过标准 |
 | --- | --- | --- | --- | --- |
@@ -179,7 +179,7 @@
 1. **合并与冲突审计**：完成 `git merge origin/next` 后，核对 `crates/net`、`crates/client-core` 与 `src/platform/windows` 的差异范围，确保最小侵入。
 2. **执行全自动回归（L0 + L1 + L2 + L3）**：
    ```bash
-   ./scripts/regression.sh --mode full --remote-direct 154.40.43.66:28890
+   ./scripts/regression.sh --mode full --remote-direct 203.0.113.10:28890
    ```
    检查终端汇总表及生成的 `target/regression/report-*.md`，**所有非 SKIP 项必须 100% PASS**。
 3. **安装新包并执行 L4 P0 人工回归**：

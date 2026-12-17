@@ -20,7 +20,9 @@ fn build_macos_native() {
     let sources = [
         "src/platform/macos/native/macos_media.mm",
         "src/platform/macos/native/macos_viewer.mm",
+        "src/platform/macos/native/macos_webview.mm",
     ];
+    println!("cargo:rerun-if-changed=ui/macos-control-center/dist/index.html");
     let mut build = cc::Build::new();
     build
         .cpp(true)
@@ -49,6 +51,7 @@ fn build_macos_native() {
         "ScreenCaptureKit",
         "SystemConfiguration",
         "AVFoundation",
+        "WebKit",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

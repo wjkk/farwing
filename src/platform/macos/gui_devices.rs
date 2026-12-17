@@ -24,20 +24,20 @@ const RECORD_LIMIT: usize = 200;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct RecentMeta {
-    pinned: bool,
-    favorite: bool,
-    remark: String,
-    wol_mac: String,
-    wol_ip: String,
+pub(super) struct RecentMeta {
+    pub(super) pinned: bool,
+    pub(super) favorite: bool,
+    pub(super) remark: String,
+    pub(super) wol_mac: String,
+    pub(super) wol_ip: String,
     #[serde(default = "default_prefix")]
-    wol_prefix: u8,
-    last_connected: i64,
-    host_name: String,
-    device_id: String,
-    platform: String,
+    pub(super) wol_prefix: u8,
+    pub(super) last_connected: i64,
+    pub(super) host_name: String,
+    pub(super) device_id: String,
+    pub(super) platform: String,
     #[serde(skip)]
-    trusted: bool,
+    pub(super) trusted: bool,
 }
 
 fn default_prefix() -> u8 {
@@ -46,7 +46,7 @@ fn default_prefix() -> u8 {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct RecentMetaStore(BTreeMap<String, RecentMeta>);
+pub(super) struct RecentMetaStore(pub(super) BTreeMap<String, RecentMeta>);
 
 fn direct_key(address: &str) -> String {
     super::super::unlock::direct_target_key(address)
@@ -54,7 +54,7 @@ fn direct_key(address: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn known_key(host: &KnownHost) -> String {
+pub(super) fn known_key(host: &KnownHost) -> String {
     if host.address.is_empty() {
         format!("server:{}", host.device_id)
     } else {
@@ -70,7 +70,7 @@ fn target_key(target: &ConnectTarget) -> String {
     }
 }
 
-fn address(key: &str) -> &str {
+pub(super) fn address(key: &str) -> &str {
     key.split_once(':').map_or(key, |(_, address)| address)
 }
 
@@ -83,7 +83,7 @@ impl RecentMetaStore {
             .unwrap_or_default()
     }
 
-    fn save(&self) -> Result<()> {
+    pub(super) fn save(&self) -> Result<()> {
         storage::write(&storage::path(RECENTS)?, self)
     }
 
@@ -113,7 +113,7 @@ impl RecentMetaStore {
         }
     }
 
-    fn sorted(&self) -> Vec<String> {
+    pub(super) fn sorted(&self) -> Vec<String> {
         let mut rows: Vec<_> = self.0.iter().collect();
         rows.sort_by_key(|(_, meta)| {
             std::cmp::Reverse((meta.pinned, meta.favorite, meta.last_connected))
@@ -143,7 +143,8 @@ impl RecentMetaStore {
     }
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct ConnectionRecord {
     pub timestamp: i64,
     pub target_label: String,
@@ -151,6 +152,10 @@ pub(super) struct ConnectionRecord {
     pub mode: String,
     pub auth_mode: String,
     pub outcome: String,
+    pub target_key: String,
+    pub device_id: String,
+    pub platform: String,
+    pub ended_at: i64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -208,7 +213,8 @@ impl MacGuiApp {
             ConnectTarget::Direct { .. } => ("direct", "key"),
         };
         let timestamp = chrono::Utc::now().timestamp();
-        let meta = self.recents.entry(target_key(target));
+        let key = target_key(target);
+        let meta = self.recents.entry(key.clone());
         meta.last_connected = timestamp;
         if let ConnectTarget::Server { device_query } = target {
             let shared = lock_shared(&self.shared);
@@ -223,13 +229,20 @@ impl MacGuiApp {
                 meta.platform = dev.platform_label();
             }
         }
+        let host_name = meta.host_name.clone();
+        let device_id = meta.device_id.clone();
+        let platform = meta.platform.clone();
         self.records.push(ConnectionRecord {
             timestamp,
             target_label: target.display_label(),
-            host_name: meta.host_name.clone(),
+            host_name,
             mode: mode.into(),
             auth_mode: auth.into(),
             outcome: "launched".into(),
+            target_key: key,
+            device_id,
+            platform,
+            ended_at: 0,
         });
         self.report_save(self.recents.save());
         self.report_save(self.records.save());
@@ -238,37 +251,65 @@ impl MacGuiApp {
 
     // Only one embedded viewer can be active. Its launch is the newest row.
     pub(super) fn update_record(&mut self, ending: bool) {
-        let Some(record) = self.records.0.first_mut() else {
-            return;
-        };
-        if record.outcome != "launched" {
-            return;
-        }
-        if let Some(viewer) = &self.viewer
-            && let Some((outcome, name, id, platform)) = viewer.connection_result()
-        {
-            record.outcome = outcome.into();
-            if !name.is_empty() {
-                record.host_name.clone_from(&name);
-                let key = target_key(viewer.target());
-                let meta = self.recents.entry(key);
-                meta.host_name = name;
-                meta.device_id = id;
-                meta.platform = platform;
-                self.report_save(self.recents.save());
-                self.sync_tray();
+        let mut changed = false;
+        let mut recents_updated = false;
+        let viewer_info = self
+            .viewer
+            .as_ref()
+            .and_then(|v| v.connection_result().map(|res| (target_key(v.target()), res)));
+        let has_viewer = self.viewer.is_some();
+
+        if let Some(record) = self.records.0.first_mut() {
+            if record.outcome != "launched" && record.outcome != "connected" {
+                return;
             }
-        } else if ending {
-            record.outcome = if self.viewer.is_some() {
-                "cancelled"
-            } else {
-                "failed"
+            if let Some((key, (outcome, name, id, platform))) = viewer_info {
+                if record.outcome == "launched" {
+                    record.outcome = outcome.into();
+                    changed = true;
+                }
+                if !name.is_empty() && record.host_name != name {
+                    record.host_name.clone_from(&name);
+                    changed = true;
+                }
+                if !id.is_empty() && record.device_id != id {
+                    record.device_id.clone_from(&id);
+                    changed = true;
+                }
+                if !platform.is_empty() && record.platform != platform {
+                    record.platform.clone_from(&platform);
+                    changed = true;
+                }
+                if !name.is_empty() {
+                    let meta = self.recents.entry(key);
+                    if meta.host_name != name || meta.device_id != id || meta.platform != platform {
+                        meta.host_name = name;
+                        meta.device_id = id;
+                        meta.platform = platform;
+                        recents_updated = true;
+                    }
+                }
             }
-            .into();
-        } else {
-            return;
+            if ending {
+                let now = chrono::Utc::now().timestamp();
+                if record.outcome == "connected" {
+                    record.outcome = "ended".into();
+                    record.ended_at = now.max(record.timestamp);
+                    changed = true;
+                } else if record.outcome == "launched" {
+                    record.outcome = if has_viewer { "cancelled" } else { "failed" }.into();
+                    record.ended_at = now.max(record.timestamp);
+                    changed = true;
+                }
+            }
         }
-        self.report_save(self.records.save());
+        if recents_updated {
+            self.report_save(self.recents.save());
+            self.sync_tray();
+        }
+        if changed {
+            self.report_save(self.records.save());
+        }
     }
 
     pub(super) fn connect_recent(&mut self, key: &str) {
@@ -517,7 +558,7 @@ impl MacGuiApp {
         }
     }
 
-    fn connect_input(&mut self, address: &str, ask: bool, expected: Option<String>) {
+    pub(super) fn connect_input(&mut self, address: &str, ask: bool, expected: Option<String>) {
         let code = if ask { "" } else { self.access_code.trim() };
         let target = if let Ok(id) = normalize_target(address) {
             let state = lock_shared(&self.shared);
@@ -943,7 +984,7 @@ impl MacGuiApp {
         }
     }
 
-    fn wake_device(&self, mac: String, ip: String, prefix: u8) {
+    pub(super) fn wake_device(&self, mac: String, ip: String, prefix: u8) {
         let shared = self.shared.clone();
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
@@ -1023,7 +1064,7 @@ impl MacGuiApp {
         });
     }
 
-    fn power_device(&self, device: DeviceInfo, action: PowerAction) {
+    pub(super) fn power_device(&self, device: DeviceInfo, action: PowerAction) {
         let shared = self.shared.clone();
         lock_shared(&shared).power_busy = true;
         let proxy = self.proxy.clone();
@@ -1089,6 +1130,7 @@ mod tests {
                 mode: "direct".into(),
                 auth_mode: "key".into(),
                 outcome: "connected".into(),
+                ..Default::default()
             });
         }
         let json = serde_json::to_vec(&records).unwrap();

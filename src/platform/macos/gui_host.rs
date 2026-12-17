@@ -99,7 +99,7 @@ struct CardAction {
 
 /// An invitation to connect to this device, with what the other side needs;
 /// `server`: the origin of the server this device is reached through.
-fn share_text(device_id: &str, short: &str, settings: &Settings, server: Option<&str>) -> String {
+pub(super) fn share_text(device_id: &str, short: &str, settings: &Settings, server: Option<&str>) -> String {
     let words = &t().center;
     let mut lines = vec![
         words.share_intro.to_owned(),
