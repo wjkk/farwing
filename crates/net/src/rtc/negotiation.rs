@@ -1,5 +1,5 @@
 //! SDP, codec and extension registration.
-use crate::fct::FCT_VERSION;
+use crate::fct::{FCT_MIN_VERSION, FCT_VERSION};
 use anyhow::{Context, Result, ensure};
 use farwing_protocol::realtime::Candidate;
 use std::time::Duration;
@@ -226,8 +226,11 @@ pub fn negotiated_mixed_kcp_version(sdp: &str) -> Result<Option<u8>> {
     if version == 0 {
         return Ok(None);
     }
-    ensure!(version >= FCT_VERSION, "unsupported FCT version {version}");
-    Ok(Some(FCT_VERSION))
+    ensure!(
+        version >= FCT_MIN_VERSION,
+        "unsupported FCT version {version}"
+    );
+    Ok(Some(version.min(FCT_VERSION)))
 }
 
 pub fn register_codecs(media_engine: &mut MediaEngine) -> Result<()> {
@@ -292,6 +295,14 @@ mod tests {
         assert!(sdp.contains("a=sctp-port:5000\r\na=max-message-size:524288\r\nm=audio"));
         assert_eq!(sdp.matches("a=sendrecv").count(), 1);
         assert!(sdp.ends_with("a=sendrecv\r\n"));
+        let v1 = sdp.replace("a=sctp-port:5000", "a=sctp-port:5000\r\na=x-farwing-fct:1");
+        assert_eq!(negotiated_mixed_kcp_version(&v1)?, Some(1));
+        let v2 = sdp.replace("a=sctp-port:5000", "a=sctp-port:5000\r\na=x-farwing-fct:2");
+        assert_eq!(negotiated_mixed_kcp_version(&v2)?, Some(2));
+        let future = sdp.replace("a=sctp-port:5000", "a=sctp-port:5000\r\na=x-farwing-fct:9");
+        assert_eq!(negotiated_mixed_kcp_version(&future)?, Some(FCT_VERSION));
+        let zero = sdp.replace("a=sctp-port:5000", "a=sctp-port:5000\r\na=x-farwing-fct:0");
+        assert_eq!(negotiated_mixed_kcp_version(&zero)?, None);
         Ok(())
     }
 

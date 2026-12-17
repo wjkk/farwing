@@ -1,9 +1,13 @@
-//! Farwing Control Transport (FCT) v1: KCP multiplexed with SCTP.
+//! Farwing Control Transport (FCT) v1/v2: KCP multiplexed with SCTP.
 //!
 //! The transport is multiplexed on decrypted DTLS application data. Ordinary
-//! data channels stay on SCTP; frames of the control channel use this KCP
-//! instance after both SDP descriptions negotiate `a=x-farwing-fct:1`.
-//! Records start with `"FCT"` and the transport version; KCP segments carry a
+//! data channels stay on SCTP; frames of the control channel use KCP after
+//! both SDP descriptions negotiate `a=x-farwing-fct:<version>`.
+//! - v1: single KCP conversation (`FWCT`) carrying both control RPCs and input.
+//! - v2: isolated control RPC KCP (`FWCT`), dedicated reliable ordered input
+//!   KCP (`FWIN`), plus unreliable monotonic fast-motion datagrams (`CMD 89`)
+//!   with strict input-over-control scheduling priority.
+//! Records start with `"FCT"` and the negotiated version; KCP segments carry a
 //! Reed–Solomon (CM256) repair layer whose redundancy follows
 //! `crate::fec_policy`.
 
@@ -24,14 +28,17 @@ use webrtc::util::Conn;
 
 use crate::rsfec::{cm256_decode_originals, cm256_encode_repairs};
 
-/// KCP conversation ID (`'FWCT'`).
+/// KCP conversation ID for general CONTROL RPCs (`'FWCT'`), and sole lane in FCT v1.
 const KCP_CONVERSATION: u32 = 0x4657_4354;
+/// KCP conversation ID for dedicated reliable ordered input (`'FWIN'`) in FCT v2.
+const KCP_INPUT_CONVERSATION: u32 = 0x4657_494E;
 const KCP_WIRE_MTU: usize = 1_191;
 const KCP_STANDARD_MTU: usize = KCP_WIRE_MTU - 4;
 const KCP_HEADER: usize = 24;
 const FCT_KCP_HEADER: usize = 28;
 const FEC_HEADER: usize = 32;
 const RECOVERY_INFO_SIZE: usize = 37;
+const UNRELIABLE_INPUT_HEADER: usize = 19;
 const MAX_CONTROL_MESSAGE: usize = 0x40080;
 mod streams;
 const MAX_FEC_ORIGINALS: usize = 20;
@@ -44,10 +51,10 @@ const CONTROL_SEND_WINDOW: u16 = 256;
 const CONTROL_RECEIVE_WINDOW: u16 = 256;
 
 // Input must remain replaceable locally instead of filling a reliable stream.
-// One CONTROL MTU of application payload bounds committed input independently
-// of the protocol's 256-segment window. A final event may cross this watermark;
-// finite release obligations bypass it. Both carriers use the same byte budget.
-const INPUT_SEND_BUDGET_BYTES: usize = KCP_STANDARD_MTU - KCP_HEADER - 4;
+// Keep a modest 4-MTU budget (~4.6 KiB) so high-rate trackpad motion and small
+// control RPCs over cross-region TCP relays do not starve input capacity, while
+// remaining tiny compared to the 256-segment KCP window.
+const INPUT_SEND_BUDGET_BYTES: usize = 4 * (KCP_STANDARD_MTU - KCP_HEADER - 4);
 
 struct InputWindow {
     active: AtomicBool,
@@ -73,6 +80,7 @@ const CMD_RESEND_PUSH: u8 = 85;
 const CMD_FEC: u8 = 86;
 const CMD_RECOVERY_INFO: u8 = 87;
 const CMD_FEC_DUPLICATE: u8 = 88;
+const CMD_UNRELIABLE_INPUT: u8 = 89;
 
 #[derive(Clone, Default)]
 pub struct FctControl {
@@ -96,7 +104,8 @@ enum Progress {
 struct ControlState {
     version: u8,
     generation: u64,
-    sender: Option<mpsc::UnboundedSender<WorkerCommand>>,
+    control_sender: Option<mpsc::UnboundedSender<ControlCommand>>,
+    input_sender: Option<mpsc::UnboundedSender<InputCommand>>,
     cancel: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     input_window: Option<Arc<InputWindow>>,
@@ -105,15 +114,27 @@ struct ControlState {
 type SendGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type ControlReceiver = Arc<dyn Fn(u16, &[u8]) -> Result<()> + Send + Sync>;
 
-enum WorkerCommand {
+struct ControlCommand {
+    stream_id: u16,
+    payload: Vec<u8>,
+    result: oneshot::Sender<std::result::Result<usize, String>>,
+}
+
+enum InputCommand {
     Drain {
         result: oneshot::Sender<()>,
     },
-    Send {
+    SendReliable {
         stream_id: u16,
         payload: Vec<u8>,
-        guard: Option<SendGuard>,
+        guard: SendGuard,
         release: bool,
+        result: oneshot::Sender<std::result::Result<usize, String>>,
+    },
+    SendUnreliable {
+        stream_id: u16,
+        payload: Vec<u8>,
+        guard: SendGuard,
         result: oneshot::Sender<std::result::Result<usize, String>>,
     },
 }
@@ -153,6 +174,14 @@ impl FctControl {
         lock(&self.state).version != 0
     }
 
+    pub fn version(&self) -> u8 {
+        lock(&self.state).version
+    }
+
+    pub fn supports_unreliable_input(&self) -> bool {
+        lock(&self.state).version >= 2
+    }
+
     pub fn set_control_stream(&self, stream_id: u16, open: bool) {
         lock(&self.control_streams).set_open(stream_id, open);
     }
@@ -167,7 +196,10 @@ impl FctControl {
         version: u8,
         stream_control: ControlReceiver,
     ) -> Result<()> {
-        ensure!(version == FCT_VERSION, "unsupported FCT version {version}");
+        ensure!(
+            (FCT_MIN_VERSION..=FCT_VERSION).contains(&version),
+            "unsupported FCT version {version}"
+        );
         let mut state = lock(&self.state);
         if state.version != 0 {
             ensure!(
@@ -176,7 +208,8 @@ impl FctControl {
             );
             return Ok(());
         }
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (control_sender, control_receiver) = mpsc::unbounded_channel();
+        let (input_sender, input_receiver) = mpsc::unbounded_channel();
         let (cancel, mut canceled) = oneshot::channel();
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
@@ -208,7 +241,8 @@ impl FctControl {
                     let mut state = lock(&shared_state);
                     let current = state.generation == generation && state.version == version;
                     if current {
-                        state.sender = Some(sender);
+                        state.control_sender = Some(control_sender);
+                        state.input_sender = Some(input_sender);
                         state.input_window = Some(input_window.clone());
                     }
                     current
@@ -217,7 +251,17 @@ impl FctControl {
                     tokio::select! {
                         biased;
                         _ = &mut canceled => Ok(()),
-                        result = run_worker(Arc::clone(&endpoint), version, receiver, stream_control, control_streams, send_failure, progress.clone(), input_window.clone()) => result,
+                        result = run_worker(
+                            Arc::clone(&endpoint),
+                            version,
+                            control_receiver,
+                            input_receiver,
+                            stream_control,
+                            control_streams,
+                            send_failure,
+                            progress.clone(),
+                            input_window.clone(),
+                        ) => result,
                     }
                 } else {
                     Ok(())
@@ -232,7 +276,8 @@ impl FctControl {
             let mut state = lock(&shared_state);
             if state.generation == generation {
                 // Worker failure does not renegotiate the wire protocol.
-                state.sender = None;
+                state.control_sender = None;
+                state.input_sender = None;
                 state.input_window = None;
                 progress.store(Progress::Inactive as u8, Ordering::Relaxed);
             }
@@ -250,7 +295,26 @@ impl FctControl {
     }
 
     async fn send(&self, stream_id: u16, payload: Vec<u8>) -> Result<usize> {
-        self.send_inner(stream_id, payload, None, false).await
+        ensure!(
+            payload.len() <= MAX_CONTROL_MESSAGE,
+            "control-channel message exceeds the FCT limit"
+        );
+        let sender = lock(&self.state)
+            .control_sender
+            .clone()
+            .context("FCT is not active")?;
+        let (result_tx, result_rx) = oneshot::channel();
+        sender
+            .send(ControlCommand {
+                stream_id,
+                payload,
+                result: result_tx,
+            })
+            .map_err(|_| anyhow!("FCT worker is closed"))?;
+        result_rx
+            .await
+            .map_err(|_| anyhow!("FCT worker stopped before sending"))?
+            .map_err(anyhow::Error::msg)
     }
 
     pub async fn wait_input_capacity(&self) -> Result<()> {
@@ -272,16 +336,16 @@ impl FctControl {
             changed.await;
         }
     }
-    /// Enqueued after the recovery release/probe pass. Completion means all
-    /// earlier reliable segments were acknowledged, not just written to DTLS.
+    /// Completion means all earlier reliable input segments were acknowledged,
+    /// not just written to DTLS.
     pub async fn drain(&self) -> Result<()> {
         let sender = lock(&self.state)
-            .sender
+            .input_sender
             .clone()
             .context("FCT is not active")?;
         let (result, received) = oneshot::channel();
         sender
-            .send(WorkerCommand::Drain { result })
+            .send(InputCommand::Drain { result })
             .map_err(|_| anyhow!("FCT worker is closed"))?;
         received
             .await
@@ -294,31 +358,52 @@ impl FctControl {
         guard: SendGuard,
         release: bool,
     ) -> Result<usize> {
-        self.send_inner(stream_id, payload, Some(guard), release)
+        ensure!(
+            payload.len() <= MAX_CONTROL_MESSAGE,
+            "control-channel message exceeds the FCT limit"
+        );
+        let sender = lock(&self.state)
+            .input_sender
+            .clone()
+            .context("FCT is not active")?;
+        let (result_tx, result_rx) = oneshot::channel();
+        sender
+            .send(InputCommand::SendReliable {
+                stream_id,
+                payload,
+                guard,
+                release,
+                result: result_tx,
+            })
+            .map_err(|_| anyhow!("FCT worker is closed"))?;
+        result_rx
             .await
+            .map_err(|_| anyhow!("FCT worker stopped before sending"))?
+            .map_err(anyhow::Error::msg)
     }
-    async fn send_inner(
+    /// Send a stateless input frame (e.g. absolute hover motion) over the
+    /// unreliable FCT v2 fast-motion lane with monotonic sequence ordering.
+    /// Automatically falls back to the reliable lane on FCT v1 peers.
+    pub async fn send_input_unreliable(
         &self,
         stream_id: u16,
         payload: Vec<u8>,
-        guard: Option<SendGuard>,
-        release: bool,
+        guard: SendGuard,
     ) -> Result<usize> {
         ensure!(
             payload.len() <= MAX_CONTROL_MESSAGE,
             "control-channel message exceeds the FCT limit"
         );
         let sender = lock(&self.state)
-            .sender
+            .input_sender
             .clone()
             .context("FCT is not active")?;
         let (result_tx, result_rx) = oneshot::channel();
         sender
-            .send(WorkerCommand::Send {
+            .send(InputCommand::SendUnreliable {
                 stream_id,
                 payload,
                 guard,
-                release,
                 result: result_tx,
             })
             .map_err(|_| anyhow!("FCT worker is closed"))?;
@@ -333,7 +418,8 @@ impl FctControl {
             let mut state = lock(&self.state);
             state.generation = state.generation.wrapping_add(1);
             state.version = 0;
-            state.sender.take();
+            state.control_sender.take();
+            state.input_sender.take();
             if let Some(window) = state.input_window.take() {
                 window.close();
             }
@@ -353,7 +439,8 @@ impl FctControl {
         let mut state = lock(&self.state);
         state.generation = state.generation.wrapping_add(1);
         state.version = 0;
-        state.sender.take();
+        state.control_sender.take();
+        state.input_sender.take();
         if let Some(window) = state.input_window.take() {
             window.close();
         }
@@ -386,12 +473,11 @@ impl Write for KcpOutput {
     }
 }
 
-struct Worker {
+struct KcpLane {
     version: u8,
-    epoch: Instant,
+    conversation: u32,
     kcp: Kcp<KcpOutput>,
     output_packets: Arc<StdMutex<VecDeque<Vec<u8>>>>,
-    wire_packets: VecDeque<WirePacket>,
     sent_sequences: HashSet<u32>,
     sent_order: VecDeque<u32>,
     fec_generator: FecGenerator,
@@ -400,191 +486,47 @@ struct Worker {
     last_recovery_info: Instant,
     last_fec_network_update: Instant,
     last_remote_header: Option<RemoteHeader>,
-    control_streams: Arc<StdMutex<streams::Streams>>,
-    send_failure: Arc<StdMutex<Option<(Instant, String)>>>,
-    last_send_warning: Option<Instant>,
-    progress: Arc<AtomicU8>,
-    last_peer_input: Option<Instant>,
     input_credits: VecDeque<(u32, usize)>,
     input_pending_bytes: usize,
 }
 
-struct WirePacket {
-    data: Vec<u8>,
-    fec_original_sequence: Option<u32>,
-}
-
-#[derive(Clone, Copy)]
-struct RemoteHeader {
-    window: u16,
-    timestamp: u32,
-    una: u32,
-}
-
-async fn run_worker(
-    endpoint: Arc<Endpoint>,
-    version: u8,
-    mut commands: mpsc::UnboundedReceiver<WorkerCommand>,
-    stream_control: ControlReceiver,
-    control_streams: Arc<StdMutex<streams::Streams>>,
-    send_failure: Arc<StdMutex<Option<(Instant, String)>>>,
-    progress: Arc<AtomicU8>,
-    input_window: Arc<InputWindow>,
-) -> Result<()> {
-    let output_packets = Arc::new(StdMutex::new(VecDeque::new()));
-    let mut kcp = Kcp::new(
-        KCP_CONVERSATION,
-        KcpOutput {
-            packets: Arc::clone(&output_packets),
-        },
-    );
-    kcp.set_mtu(KCP_STANDARD_MTU).context("configure FCT MTU")?;
-    kcp.set_wndsize(CONTROL_SEND_WINDOW, CONTROL_RECEIVE_WINDOW);
-    // configures nodelay(1, 5, 2, 1). The local KCP fork preserves its
-    // two-millisecond lower clamp instead of upstream KCP's ten milliseconds.
-    kcp.set_nodelay(true, 5, 2, true);
-    kcp.set_rx_minrto(10);
-    // DcKcpTransport overwrites the nodelay helper's fast-resend value with 1
-    // after construction and does not apply an xmit fast-limit.
-    kcp.set_fast_resend(1);
-    kcp.set_fast_resend_limit(0);
-
-    let now = Instant::now();
-    let mut worker = Worker {
-        version,
-        epoch: now,
-        kcp,
-        output_packets,
-        wire_packets: VecDeque::new(),
-        sent_sequences: HashSet::new(),
-        sent_order: VecDeque::new(),
-        fec_generator: FecGenerator::new(now),
-        fec_receiver: FecReceiver::default(),
-        recovery: RecoveryState::default(),
-        last_recovery_info: now,
-        last_fec_network_update: now,
-        last_remote_header: None,
-        control_streams,
-        send_failure,
-        last_send_warning: None,
-        progress,
-        last_peer_input: None,
-        input_credits: VecDeque::new(),
-        input_pending_bytes: 0,
-    };
-    worker
-        .kcp
-        .update(worker.now_ms())
-        .context("start FCT clock")?;
-
-    tracing::info!(
-        version,
-        conversation = KCP_CONVERSATION,
-        wire_mtu = KCP_WIRE_MTU,
-        send_window = CONTROL_SEND_WINDOW,
-        receive_window = CONTROL_RECEIVE_WINDOW,
-        "FCT control transport started"
-    );
-
-    let mut tick = tokio::time::interval(Duration::from_millis(10));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut receive_buffer = vec![0_u8; 65_536];
-    let mut pending = None;
-    let mut pending_since = Instant::now();
-    let mut wait_reported = false;
-    let mut drains: Vec<oneshot::Sender<()>> = Vec::new();
-    loop {
-        input_window.publish(worker.pending_input_bytes());
-        drains.retain(|waiter| !waiter.is_closed());
-        if worker.kcp.wait_snd() == 0 {
-            for waiter in drains.drain(..) {
-                let _ = waiter.send(());
-            }
-        }
-        worker
-            .progress
-            .store(Progress::Idle as u8, Ordering::Relaxed);
-        if let Some(WorkerCommand::Send {
-            stream_id,
-            payload,
-            guard,
-            release,
-            result,
-        }) = pending.take()
-        {
-            // Check cancellation before assigning reliable sequence numbers.
-            // The input-only byte watermark applies before assigning reliable
-            // sequence numbers. General CONTROL RPC and finite releases retain
-            // their existing semantics; the negotiated window stays unchanged.
-            if result.is_closed() || guard.as_ref().is_some_and(|valid: &SendGuard| !valid()) {
-                let _ = result.send(Err("control request cancelled before transmission".into()));
-            } else if guard.is_some()
-                && !release
-                && worker.input_pending_bytes >= INPUT_SEND_BUDGET_BYTES
-            {
-                worker
-                    .progress
-                    .store(Progress::Window as u8, Ordering::Relaxed);
-                if !wait_reported && pending_since.elapsed() >= Duration::from_millis(250) {
-                    tracing::warn!(
-                        stream_id, waiting_ms = pending_since.elapsed().as_millis() as u64,
-                        outstanding = worker.kcp.wait_snd(), remote_window = worker.kcp.rmt_wnd(),
-                        pending_bytes = worker.input_pending_bytes, input_budget = INPUT_SEND_BUDGET_BYTES,
-                        kcp_srtt_ms = worker.kcp.rx_srtt(),
-                        last_peer_input_ms = ?worker.last_peer_input.map(|at| at.elapsed().as_millis() as u64),
-                        "input blocked waiting for FCT send window"
-                    );
-                    wait_reported = true;
-                }
-                pending = Some(WorkerCommand::Send {
-                    stream_id,
-                    payload,
-                    guard,
-                    release,
-                    result,
-                });
-            } else {
-                worker
-                    .progress
-                    .store(Progress::Processing as u8, Ordering::Relaxed);
-                let outcome = match worker.send_message(stream_id, &payload) {
-                    Ok(bytes) => worker.flush_output(&endpoint).await.map(|()| bytes),
-                    Err(error) => Err(error),
-                };
-                input_window.publish(worker.pending_input_bytes());
-                let _ = result.send(outcome.map_err(|error| error.to_string()));
-            }
-        }
-        tokio::select! {
-            command = commands.recv(), if pending.is_none() => {
-                let Some(command) = command else { break; };
-                match command {
-                    WorkerCommand::Drain { result } => drains.push(result),
-                    command => pending = Some(command),
-                }
-                pending_since = Instant::now();
-                wait_reported = false;
-            }
-            received = endpoint.recv(&mut receive_buffer) => {
-                let size = received.context("receive FCT datagram")?;
-                worker.progress.store(Progress::Processing as u8, Ordering::Relaxed);
-                if let Err(error) = worker.receive_datagram(&receive_buffer[..size], &stream_control) {
-                    tracing::warn!(%error, bytes = size, "discarding invalid FCT datagram");
-                }
-                worker.flush_output(&endpoint).await?;
-            }
-            _ = tick.tick() => {
-                worker.progress.store(Progress::Processing as u8, Ordering::Relaxed);
-                worker.on_tick()?;
-                worker.deliver_messages(&stream_control);
-                worker.flush_output(&endpoint).await?;
-            }
-        }
+impl KcpLane {
+    fn new(version: u8, conversation: u32, now: Instant) -> Result<Self> {
+        let output_packets = Arc::new(StdMutex::new(VecDeque::new()));
+        let mut kcp = Kcp::new(
+            conversation,
+            KcpOutput {
+                packets: Arc::clone(&output_packets),
+            },
+        );
+        kcp.set_mtu(KCP_STANDARD_MTU).context("configure FCT MTU")?;
+        kcp.set_wndsize(CONTROL_SEND_WINDOW, CONTROL_RECEIVE_WINDOW);
+        // configures nodelay(1, 5, 2, 1). The local KCP fork preserves its
+        // two-millisecond lower clamp instead of upstream KCP's ten milliseconds.
+        kcp.set_nodelay(true, 5, 2, true);
+        kcp.set_rx_minrto(10);
+        // DcKcpTransport overwrites the nodelay helper's fast-resend value with 1
+        // after construction and does not apply an xmit fast-limit.
+        kcp.set_fast_resend(1);
+        kcp.set_fast_resend_limit(0);
+        Ok(Self {
+            version,
+            conversation,
+            kcp,
+            output_packets,
+            sent_sequences: HashSet::new(),
+            sent_order: VecDeque::new(),
+            fec_generator: FecGenerator::new(version, conversation, now),
+            fec_receiver: FecReceiver::new(version, conversation),
+            recovery: RecoveryState::default(),
+            last_recovery_info: now,
+            last_fec_network_update: now,
+            last_remote_header: None,
+            input_credits: VecDeque::new(),
+            input_pending_bytes: 0,
+        })
     }
-    Ok(())
-}
 
-impl Worker {
     fn pending_input_bytes(&mut self) -> usize {
         let prefix = self.kcp.send_unacknowledged();
         while self
@@ -598,11 +540,13 @@ impl Worker {
         self.input_pending_bytes
     }
 
-    fn now_ms(&self) -> u32 {
-        self.epoch.elapsed().as_millis() as u32
-    }
-
-    fn send_message(&mut self, stream_id: u16, payload: &[u8]) -> Result<usize> {
+    fn send_message(
+        &mut self,
+        stream_id: u16,
+        payload: &[u8],
+        now_ms: u32,
+        track_input_budget: bool,
+    ) -> Result<usize> {
         let mut message = Vec::with_capacity(payload.len() + 4);
         message.extend_from_slice(payload);
         message.extend_from_slice(&stream_id.to_le_bytes());
@@ -611,25 +555,29 @@ impl Worker {
             .kcp
             .send(&message)
             .context("queue control-channel message in FCT")?;
-        // Retain credit until the ordered ACK prefix crosses the message, not
-        // just until a later segment is selectively acknowledged out of order.
-        self.input_credits
-            .push_back((self.kcp.send_sequence_end(), bytes));
-        self.input_pending_bytes += bytes;
-        let now = self.now_ms();
-        self.kcp.update(now).context("update FCT")?;
+        if track_input_budget {
+            // Retain credit only for input messages until the ordered ACK prefix
+            // crosses the message. Control RPCs never consume input budget.
+            self.input_credits
+                .push_back((self.kcp.send_sequence_end(), bytes));
+            self.input_pending_bytes += bytes;
+        }
+        self.kcp.update(now_ms).context("update FCT")?;
         self.kcp.flush().context("flush FCT message")?;
         Ok(bytes.saturating_sub(4))
     }
 
-    fn on_tick(&mut self) -> Result<()> {
-        let now_ms = self.now_ms();
+    fn on_tick(&mut self, now_ms: u32, now: Instant, wire_packets: &mut VecDeque<WirePacket>) -> Result<()> {
         self.kcp.update(now_ms).context("update FCT")?;
-        let now = Instant::now();
         if now.duration_since(self.last_recovery_info) > RECOVERY_INFO_INTERVAL {
             self.last_recovery_info = now;
-            let recovery_info = self.recovery.encode_info(self.version, now_ms);
-            self.queue_wire_packet(recovery_info);
+            let recovery_info = self
+                .recovery
+                .encode_info(self.version, self.conversation, now_ms);
+            wire_packets.push_back(WirePacket {
+                data: recovery_info,
+                fec_original: None,
+            });
         }
         if now.duration_since(self.last_fec_network_update) > FEC_NETWORK_UPDATE_INTERVAL {
             self.last_fec_network_update = now;
@@ -645,55 +593,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn flush_output(&mut self, endpoint: &Endpoint) -> Result<()> {
-        self.transform_kcp_output()?;
-        for packet in self.fec_generator.poll(Instant::now())? {
-            self.queue_wire_packet(packet);
-        }
-        while let Some(packet) = self.wire_packets.pop_front() {
-            tracing::trace!(
-                command = packet.data.get(8).copied().unwrap_or_default(),
-                bytes = packet.data.len(),
-                wire = %hex_prefix(&packet.data, 96),
-                "sending FCT datagram"
-            );
-            self.progress
-                .store(Progress::Writing as u8, Ordering::Relaxed);
-            let sent = endpoint.send(&packet.data).await;
-            self.progress
-                .store(Progress::Processing as u8, Ordering::Relaxed);
-            if let Err(error) = sent {
-                // DcKcpTransport::SendPacket keeps KCP alive across temporary
-                // transport failures; its send buffer owns PUSH retransmission.
-                let now = Instant::now();
-                *lock(&self.send_failure) = Some((now, error.to_string()));
-                if self
-                    .last_send_warning
-                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
-                {
-                    self.last_send_warning = Some(now);
-                    tracing::debug!(%error, "FCT datagram not sent on DTLS transport");
-                }
-                continue;
-            }
-            *lock(&self.send_failure) = None;
-            if let Some(sequence) = packet.fec_original_sequence {
-                // Feed the FEC worker only after the original datagram has
-                // actually been accepted by DTLS.
-                self.fec_generator.push(
-                    canonical_fec_packet(packet.data)?,
-                    sequence,
-                    Instant::now(),
-                );
-                for repair in self.fec_generator.poll(Instant::now())? {
-                    self.queue_wire_packet(repair);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn transform_kcp_output(&mut self) -> Result<()> {
+    fn transform_kcp_output(&mut self, wire_packets: &mut VecDeque<WirePacket>) -> Result<()> {
         let standard_datagrams = {
             let mut packets = lock(&self.output_packets);
             packets.drain(..).collect::<Vec<_>>()
@@ -715,7 +615,7 @@ impl Worker {
                 );
                 let standard = &datagram[cursor..end];
                 ensure!(
-                    read_u32(standard, 0)? == KCP_CONVERSATION,
+                    read_u32(standard, 0)? == self.conversation,
                     "KCP conversation mismatch"
                 );
                 let command = standard[4];
@@ -729,9 +629,9 @@ impl Worker {
                 if command == CMD_PUSH && !first_transmission {
                     wire[8] = CMD_RESEND_PUSH;
                 }
-                self.wire_packets.push_back(WirePacket {
+                wire_packets.push_back(WirePacket {
                     data: wire,
-                    fec_original_sequence: first_transmission.then_some(sequence),
+                    fec_original: first_transmission.then_some((self.conversation, sequence)),
                 });
                 if first_transmission {
                     self.sent_order.push_back(sequence);
@@ -747,10 +647,430 @@ impl Worker {
         Ok(())
     }
 
+    fn input_data_segment(
+        &mut self,
+        wire: &[u8],
+        recovered_by_fec: bool,
+        now_ms: u32,
+        control_streams: &Arc<StdMutex<streams::Streams>>,
+        last_peer_input: &mut Option<Instant>,
+    ) -> Result<()> {
+        ensure!(wire.len() >= FCT_KCP_HEADER, "short FCT data segment");
+        let wire_command = wire[8];
+        ensure!(
+            matches!(
+                wire_command,
+                CMD_PUSH | CMD_ACK | 83 | 84 | CMD_RESEND_PUSH | CMD_FEC_DUPLICATE
+            ),
+            "unsupported FCT command {wire_command}"
+        );
+        let mut standard = wire[4..].to_vec();
+        if matches!(wire_command, CMD_RESEND_PUSH | CMD_FEC_DUPLICATE) {
+            standard[4] = CMD_PUSH;
+        }
+        if recovered_by_fec || wire_command == CMD_FEC_DUPLICATE {
+            let header = self.last_remote_header.unwrap_or(RemoteHeader {
+                window: 256,
+                timestamp: now_ms,
+                una: 0,
+            });
+            standard[6..8].copy_from_slice(&header.window.to_le_bytes());
+            standard[8..12].copy_from_slice(&header.timestamp.to_le_bytes());
+            standard[16..20].copy_from_slice(&header.una.to_le_bytes());
+        }
+        let accepted = self.kcp.accepted_segments();
+        let receive_next = self.kcp.receive_next();
+        self.kcp.input(&standard).context("input FCT segment")?;
+        if !recovered_by_fec
+            && matches!(wire_command, CMD_PUSH | CMD_RESEND_PUSH)
+            && (read_u32(wire, 16)?.wrapping_sub(receive_next) as i32)
+                < i32::from(CONTROL_RECEIVE_WINDOW)
+        {
+            self.last_remote_header = Some(RemoteHeader {
+                window: read_u16(wire, 10)?,
+                timestamp: read_u32(wire, 12)?,
+                una: read_u32(wire, 20)?,
+            });
+        }
+        if !recovered_by_fec {
+            *last_peer_input = Some(Instant::now());
+        }
+        if self.kcp.accepted_segments() != accepted {
+            self.recovery
+                .record_received(read_u32(wire, 16)?, wire_command, recovered_by_fec);
+        }
+        self.kcp.update(now_ms).context("flush FCT ACK")?;
+        self.kcp.flush().context("flush FCT input")?;
+        while let Ok(size) = self.kcp.peeksize() {
+            let mut message = vec![0_u8; size];
+            let received = self
+                .kcp
+                .recv(&mut message)
+                .context("receive reassembled FCT message")?;
+            ensure!(received == size, "FCT returned a partial message");
+            ensure!(message.len() >= 4, "FCT message omitted its stream trailer");
+            let trailer = message.split_off(message.len() - 4);
+            let stream_id = u16::from_le_bytes([trailer[0], trailer[1]]);
+            let message_type = u16::from_le_bytes([trailer[2], trailer[3]]);
+            if !lock(control_streams)
+                .push(stream_id, message)
+                .map_err(|error| anyhow!(error))?
+            {
+                tracing::debug!(stream_id, message_type, "ignoring non-CONTROL FCT stream");
+                continue;
+            }
+        }
+        self.fec_receiver.receive_next = self.kcp.receive_next();
+        self.fec_receiver.prune(Instant::now());
+        Ok(())
+    }
+}
+
+struct Worker {
+    version: u8,
+    epoch: Instant,
+    control_lane: KcpLane,
+    input_lane: Option<KcpLane>,
+    unreliable_input_tx_seq: u32,
+    unreliable_input_rx_seq: Option<u32>,
+    wire_packets: VecDeque<WirePacket>,
+    control_streams: Arc<StdMutex<streams::Streams>>,
+    send_failure: Arc<StdMutex<Option<(Instant, String)>>>,
+    last_send_warning: Option<Instant>,
+    progress: Arc<AtomicU8>,
+    last_peer_input: Option<Instant>,
+}
+
+struct WirePacket {
+    data: Vec<u8>,
+    fec_original: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+struct RemoteHeader {
+    window: u16,
+    timestamp: u32,
+    una: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker(
+    endpoint: Arc<Endpoint>,
+    version: u8,
+    mut control_commands: mpsc::UnboundedReceiver<ControlCommand>,
+    mut input_commands: mpsc::UnboundedReceiver<InputCommand>,
+    stream_control: ControlReceiver,
+    control_streams: Arc<StdMutex<streams::Streams>>,
+    send_failure: Arc<StdMutex<Option<(Instant, String)>>>,
+    progress: Arc<AtomicU8>,
+    input_window: Arc<InputWindow>,
+) -> Result<()> {
+    let now = Instant::now();
+    let mut control_lane = KcpLane::new(version, KCP_CONVERSATION, now)?;
+    let mut input_lane = if version >= 2 {
+        Some(KcpLane::new(version, KCP_INPUT_CONVERSATION, now)?)
+    } else {
+        None
+    };
+    control_lane.kcp.update(0).context("start FCT clock")?;
+    if let Some(lane) = &mut input_lane {
+        lane.kcp.update(0).context("start FCT input clock")?;
+    }
+
+    let mut worker = Worker {
+        version,
+        epoch: now,
+        control_lane,
+        input_lane,
+        unreliable_input_tx_seq: 1,
+        unreliable_input_rx_seq: None,
+        wire_packets: VecDeque::new(),
+        control_streams,
+        send_failure,
+        last_send_warning: None,
+        progress,
+        last_peer_input: None,
+    };
+
+    tracing::info!(
+        version,
+        dual_lane = worker.input_lane.is_some(),
+        conversation = KCP_CONVERSATION,
+        wire_mtu = KCP_WIRE_MTU,
+        send_window = CONTROL_SEND_WINDOW,
+        receive_window = CONTROL_RECEIVE_WINDOW,
+        "FCT control transport started"
+    );
+
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut receive_buffer = vec![0_u8; 65_536];
+    let mut pending_input: Option<InputCommand> = None;
+    let mut pending_since = Instant::now();
+    let mut wait_reported = false;
+    let mut drains: Vec<oneshot::Sender<()>> = Vec::new();
+    let mut control_open = true;
+    let mut input_open = true;
+    loop {
+        input_window.publish(worker.pending_input_bytes());
+        drains.retain(|waiter| !waiter.is_closed());
+        if worker.active_input_lane().kcp.wait_snd() == 0 {
+            for waiter in drains.drain(..) {
+                let _ = waiter.send(());
+            }
+        }
+        worker
+            .progress
+            .store(Progress::Idle as u8, Ordering::Relaxed);
+        if let Some(cmd) = pending_input.take() {
+            match cmd {
+                InputCommand::SendReliable {
+                    stream_id,
+                    payload,
+                    guard,
+                    release,
+                    result,
+                } => {
+                    if result.is_closed() || !guard() {
+                        let _ = result
+                            .send(Err("control request cancelled before transmission".into()));
+                    } else if !release && worker.pending_input_bytes() >= INPUT_SEND_BUDGET_BYTES {
+                        worker
+                            .progress
+                            .store(Progress::Window as u8, Ordering::Relaxed);
+                        if !wait_reported && pending_since.elapsed() >= Duration::from_millis(250) {
+                            let lane = worker.active_input_lane();
+                            tracing::warn!(
+                                stream_id,
+                                waiting_ms = pending_since.elapsed().as_millis() as u64,
+                                outstanding = lane.kcp.wait_snd(),
+                                remote_window = lane.kcp.rmt_wnd(),
+                                pending_bytes = lane.input_pending_bytes,
+                                input_budget = INPUT_SEND_BUDGET_BYTES,
+                                kcp_srtt_ms = lane.kcp.rx_srtt(),
+                                last_peer_input_ms = ?worker.last_peer_input.map(|at| at.elapsed().as_millis() as u64),
+                                "input blocked waiting for FCT send window"
+                            );
+                            wait_reported = true;
+                        }
+                        pending_input = Some(InputCommand::SendReliable {
+                            stream_id,
+                            payload,
+                            guard,
+                            release,
+                            result,
+                        });
+                    } else {
+                        worker
+                            .progress
+                            .store(Progress::Processing as u8, Ordering::Relaxed);
+                        let outcome = match worker.send_input_reliable(stream_id, &payload) {
+                            Ok(bytes) => worker.flush_output(&endpoint).await.map(|()| bytes),
+                            Err(error) => Err(error),
+                        };
+                        input_window.publish(worker.pending_input_bytes());
+                        let _ = result.send(outcome.map_err(|error| error.to_string()));
+                    }
+                }
+                InputCommand::SendUnreliable {
+                    stream_id,
+                    payload,
+                    guard,
+                    result,
+                } => {
+                    if result.is_closed() || !guard() {
+                        let _ = result
+                            .send(Err("control request cancelled before transmission".into()));
+                    } else {
+                        worker
+                            .progress
+                            .store(Progress::Processing as u8, Ordering::Relaxed);
+                        let outcome = match worker.send_input_unreliable(stream_id, &payload) {
+                            Ok(bytes) => worker.flush_output(&endpoint).await.map(|()| bytes),
+                            Err(error) => Err(error),
+                        };
+                        input_window.publish(worker.pending_input_bytes());
+                        let _ = result.send(outcome.map_err(|error| error.to_string()));
+                    }
+                }
+                InputCommand::Drain { result } => drains.push(result),
+            }
+        }
+        if !control_open && !input_open {
+            break;
+        }
+        tokio::select! {
+            biased;
+            received = endpoint.recv(&mut receive_buffer) => {
+                let size = received.context("receive FCT datagram")?;
+                worker.progress.store(Progress::Processing as u8, Ordering::Relaxed);
+                if let Err(error) = worker.receive_datagram(&receive_buffer[..size], &stream_control) {
+                    tracing::warn!(%error, bytes = size, "discarding invalid FCT datagram");
+                }
+                worker.flush_output(&endpoint).await?;
+            }
+            command = input_commands.recv(), if input_open && pending_input.is_none() => {
+                match command {
+                    Some(InputCommand::Drain { result }) => drains.push(result),
+                    Some(command) => {
+                        pending_input = Some(command);
+                        pending_since = Instant::now();
+                        wait_reported = false;
+                    }
+                    None => input_open = false,
+                }
+            }
+            command = control_commands.recv(), if control_open => {
+                match command {
+                    Some(ControlCommand { stream_id, payload, result }) => {
+                        if result.is_closed() {
+                            continue;
+                        }
+                        worker.progress.store(Progress::Processing as u8, Ordering::Relaxed);
+                        let outcome = match worker.send_control_message(stream_id, &payload) {
+                            Ok(bytes) => worker.flush_output(&endpoint).await.map(|()| bytes),
+                            Err(error) => Err(error),
+                        };
+                        let _ = result.send(outcome.map_err(|error| error.to_string()));
+                    }
+                    None => control_open = false,
+                }
+            }
+            _ = tick.tick() => {
+                worker.progress.store(Progress::Processing as u8, Ordering::Relaxed);
+                worker.on_tick()?;
+                worker.deliver_messages(&stream_control);
+                worker.flush_output(&endpoint).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Worker {
+    fn active_input_lane(&self) -> &KcpLane {
+        self.input_lane.as_ref().unwrap_or(&self.control_lane)
+    }
+
+    fn active_input_lane_mut(&mut self) -> &mut KcpLane {
+        self.input_lane.as_mut().unwrap_or(&mut self.control_lane)
+    }
+
+    fn pending_input_bytes(&mut self) -> usize {
+        self.active_input_lane_mut().pending_input_bytes()
+    }
+
+    fn now_ms(&self) -> u32 {
+        self.epoch.elapsed().as_millis() as u32
+    }
+
+    fn send_control_message(&mut self, stream_id: u16, payload: &[u8]) -> Result<usize> {
+        let now_ms = self.now_ms();
+        self.control_lane
+            .send_message(stream_id, payload, now_ms, false)
+    }
+
+    fn send_input_reliable(&mut self, stream_id: u16, payload: &[u8]) -> Result<usize> {
+        let now_ms = self.now_ms();
+        self.active_input_lane_mut()
+            .send_message(stream_id, payload, now_ms, true)
+    }
+
+    fn send_input_unreliable(&mut self, stream_id: u16, payload: &[u8]) -> Result<usize> {
+        let max_unreliable = KCP_WIRE_MTU.saturating_sub(UNRELIABLE_INPUT_HEADER);
+        if self.version < 2 || payload.len() > max_unreliable {
+            return self.send_input_reliable(stream_id, payload);
+        }
+        let seq = self.unreliable_input_tx_seq;
+        self.unreliable_input_tx_seq = seq.wrapping_add(1);
+        let mut packet = Vec::with_capacity(UNRELIABLE_INPUT_HEADER + payload.len());
+        packet.extend_from_slice(&magic(self.version));
+        packet.extend_from_slice(&KCP_INPUT_CONVERSATION.to_le_bytes());
+        packet.push(CMD_UNRELIABLE_INPUT);
+        packet.extend_from_slice(&stream_id.to_le_bytes());
+        packet.extend_from_slice(&seq.to_le_bytes());
+        packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        packet.extend_from_slice(payload);
+        // Push to front so fast motion preempts queued bulk control RPC fragments.
+        self.wire_packets.push_front(WirePacket {
+            data: packet,
+            fec_original: None,
+        });
+        Ok(payload.len())
+    }
+
+    fn on_tick(&mut self) -> Result<()> {
+        let now_ms = self.now_ms();
+        let now = Instant::now();
+        if let Some(lane) = &mut self.input_lane {
+            lane.on_tick(now_ms, now, &mut self.wire_packets)?;
+        }
+        self.control_lane
+            .on_tick(now_ms, now, &mut self.wire_packets)?;
+        Ok(())
+    }
+
+    async fn flush_output(&mut self, endpoint: &Endpoint) -> Result<()> {
+        // Prioritize input KCP segments and ACKs before bulk control RPC segments.
+        if let Some(lane) = &mut self.input_lane {
+            lane.transform_kcp_output(&mut self.wire_packets)?;
+            for packet in lane.fec_generator.poll(Instant::now())? {
+                self.queue_wire_packet(packet);
+            }
+        }
+        self.control_lane
+            .transform_kcp_output(&mut self.wire_packets)?;
+        for packet in self.control_lane.fec_generator.poll(Instant::now())? {
+            self.queue_wire_packet(packet);
+        }
+        while let Some(packet) = self.wire_packets.pop_front() {
+            tracing::trace!(
+                command = packet.data.get(8).copied().unwrap_or_default(),
+                bytes = packet.data.len(),
+                wire = %hex_prefix(&packet.data, 96),
+                "sending FCT datagram"
+            );
+            self.progress
+                .store(Progress::Writing as u8, Ordering::Relaxed);
+            let sent = endpoint.send(&packet.data).await;
+            self.progress
+                .store(Progress::Processing as u8, Ordering::Relaxed);
+            if let Err(error) = sent {
+                let now = Instant::now();
+                *lock(&self.send_failure) = Some((now, error.to_string()));
+                if self
+                    .last_send_warning
+                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
+                {
+                    self.last_send_warning = Some(now);
+                    tracing::debug!(%error, "FCT datagram not sent on DTLS transport");
+                }
+                continue;
+            }
+            *lock(&self.send_failure) = None;
+            if let Some((conversation, sequence)) = packet.fec_original {
+                let canonical = canonical_fec_packet(packet.data)?;
+                let now = Instant::now();
+                let lane = if conversation == KCP_INPUT_CONVERSATION {
+                    self.input_lane.as_mut()
+                } else {
+                    Some(&mut self.control_lane)
+                };
+                if let Some(lane) = lane {
+                    lane.fec_generator.push(canonical, sequence, now);
+                    for repair in lane.fec_generator.poll(now)? {
+                        self.queue_wire_packet(repair);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn queue_wire_packet(&mut self, packet: Vec<u8>) {
         self.wire_packets.push_back(WirePacket {
             data: packet,
-            fec_original_sequence: None,
+            fec_original: None,
         });
     }
 
@@ -772,11 +1092,44 @@ impl Worker {
                 datagram[cursor..cursor + 4] == magic(self.version),
                 "FCT magic/version mismatch"
             );
-            ensure!(
-                read_u32(datagram, cursor + 4)? == KCP_CONVERSATION,
-                "FCT conversation mismatch"
-            );
+            let conversation = read_u32(datagram, cursor + 4)?;
             let command = datagram[cursor + 8];
+            if self.version >= 2
+                && conversation == KCP_INPUT_CONVERSATION
+                && command == CMD_UNRELIABLE_INPUT
+            {
+                ensure!(
+                    datagram.len() - cursor >= UNRELIABLE_INPUT_HEADER,
+                    "short FCT unreliable input header"
+                );
+                let stream_id = read_u16(datagram, cursor + 9)?;
+                let seq = read_u32(datagram, cursor + 11)?;
+                let payload_len = read_u32(datagram, cursor + 15)? as usize;
+                ensure!(
+                    payload_len <= MAX_CONTROL_MESSAGE,
+                    "FCT unreliable input exceeds limit"
+                );
+                let end = cursor
+                    .checked_add(UNRELIABLE_INPUT_HEADER + payload_len)
+                    .context("FCT unreliable input length overflow")?;
+                ensure!(end <= datagram.len(), "truncated FCT unreliable input");
+                self.last_peer_input = Some(Instant::now());
+                let fresh = self
+                    .unreliable_input_rx_seq
+                    .is_none_or(|last| (seq.wrapping_sub(last) as i32) > 0);
+                if fresh {
+                    self.unreliable_input_rx_seq = Some(seq);
+                    let payload = datagram[cursor + UNRELIABLE_INPUT_HEADER..end].to_vec();
+                    if lock(&self.control_streams)
+                        .push(stream_id, payload)
+                        .map_err(|error| anyhow!(error))?
+                    {
+                        self.deliver_messages(stream_control);
+                    }
+                }
+                cursor = end;
+                continue;
+            }
             let segment_size = match command {
                 CMD_FEC => {
                     ensure!(
@@ -799,124 +1152,62 @@ impl Worker {
                 .context("FCT segment length overflow")?;
             ensure!(end <= datagram.len(), "truncated FCT segment");
             let segment = &datagram[cursor..end];
+            let now_ms = self.now_ms();
+            let control_streams = Arc::clone(&self.control_streams);
+            let last_peer_input = &mut self.last_peer_input;
+            let lane = if conversation == KCP_CONVERSATION {
+                &mut self.control_lane
+            } else if conversation == KCP_INPUT_CONVERSATION && self.input_lane.is_some() {
+                self.input_lane.as_mut().unwrap()
+            } else {
+                anyhow::bail!("FCT conversation mismatch");
+            };
             match command {
                 CMD_FEC => {
-                    let recovered = self.fec_receiver.receive_repair(segment, Instant::now())?;
+                    let recovered = lane.fec_receiver.receive_repair(segment, Instant::now())?;
                     for packet in recovered {
-                        self.input_data_segment(&packet, true, stream_control)?;
+                        lane.input_data_segment(
+                            &packet,
+                            true,
+                            now_ms,
+                            &control_streams,
+                            last_peer_input,
+                        )?;
                     }
                 }
                 CMD_RECOVERY_INFO => {
-                    self.recovery.receive_info(segment)?;
+                    lane.recovery.receive_info(segment)?;
                 }
                 _ => {
-                    self.input_data_segment(segment, false, stream_control)?;
+                    lane.input_data_segment(
+                        segment,
+                        false,
+                        now_ms,
+                        &control_streams,
+                        last_peer_input,
+                    )?;
                     if matches!(command, CMD_PUSH | CMD_RESEND_PUSH) {
                         let sequence = read_u32(segment, 16)?;
-                        let recovered = self.fec_receiver.remember_original(
+                        let recovered = lane.fec_receiver.remember_original(
                             sequence,
                             canonical_fec_packet(segment.to_vec())?,
                             Instant::now(),
                         )?;
                         for packet in recovered {
-                            self.input_data_segment(&packet, true, stream_control)?;
+                            lane.input_data_segment(
+                                &packet,
+                                true,
+                                now_ms,
+                                &control_streams,
+                                last_peer_input,
+                            )?;
                         }
                     }
                 }
             }
+            self.deliver_messages(stream_control);
             cursor = end;
         }
-        Ok(())
-    }
-
-    fn input_data_segment(
-        &mut self,
-        wire: &[u8],
-        recovered_by_fec: bool,
-        stream_control: &ControlReceiver,
-    ) -> Result<()> {
-        ensure!(wire.len() >= FCT_KCP_HEADER, "short FCT data segment");
-        let wire_command = wire[8];
-        ensure!(
-            matches!(
-                wire_command,
-                CMD_PUSH | CMD_ACK | 83 | 84 | CMD_RESEND_PUSH | CMD_FEC_DUPLICATE
-            ),
-            "unsupported FCT command {wire_command}"
-        );
-        let mut standard = wire[4..].to_vec();
-        if matches!(wire_command, CMD_RESEND_PUSH | CMD_FEC_DUPLICATE) {
-            standard[4] = CMD_PUSH;
-        }
-        if recovered_by_fec || wire_command == CMD_FEC_DUPLICATE {
-            // Repairs contain normalized (zeroed) flow-control metadata. Restore
-            // from the real peer header BEFORE input; CMD88 must never overwrite
-            // that cache with its own zeros and close an otherwise open window.
-            let header = self.last_remote_header.unwrap_or(RemoteHeader {
-                window: 256,
-                timestamp: self.now_ms(),
-                una: 0,
-            });
-            standard[6..8].copy_from_slice(&header.window.to_le_bytes());
-            standard[8..12].copy_from_slice(&header.timestamp.to_le_bytes());
-            standard[16..20].copy_from_slice(&header.una.to_le_bytes());
-        }
-        let accepted = self.kcp.accepted_segments();
-        let receive_next = self.kcp.receive_next();
-        self.kcp.input(&standard).context("input FCT segment")?;
-        // Input remembers headers only for eligible PUSH/retransmits.
-        // A rejected/out-of-window packet or a synthesized repair is not a new
-        // peer advertisement, even if its payload is a duplicate.
-        if !recovered_by_fec
-            && matches!(wire_command, CMD_PUSH | CMD_RESEND_PUSH)
-            && (read_u32(wire, 16)?.wrapping_sub(receive_next) as i32)
-                < i32::from(CONTROL_RECEIVE_WINDOW)
-        {
-            self.last_remote_header = Some(RemoteHeader {
-                window: read_u16(wire, 10)?,
-                timestamp: read_u32(wire, 12)?,
-                una: read_u32(wire, 20)?,
-            });
-        }
-        if !recovered_by_fec {
-            self.last_peer_input = Some(Instant::now());
-        }
-        if self.kcp.accepted_segments() != accepted {
-            self.recovery
-                .record_received(read_u32(wire, 16)?, wire_command, recovered_by_fec);
-        }
-        let now = self.now_ms();
-        self.kcp.update(now).context("flush FCT ACK")?;
-        self.kcp.flush().context("flush FCT input")?;
-        let result = self.drain_messages(stream_control);
-        self.fec_receiver.receive_next = self.kcp.receive_next();
-        self.fec_receiver.prune(Instant::now());
-        result
-    }
-
-    fn drain_messages(&mut self, stream_control: &ControlReceiver) -> Result<()> {
-        self.deliver_messages(stream_control);
-        while let Ok(size) = self.kcp.peeksize() {
-            let mut message = vec![0_u8; size];
-            let received = self
-                .kcp
-                .recv(&mut message)
-                .context("receive reassembled FCT message")?;
-            ensure!(received == size, "FCT returned a partial message");
-            ensure!(message.len() >= 4, "FCT message omitted its stream trailer");
-            let trailer = message.split_off(message.len() - 4);
-            let stream_id = u16::from_le_bytes([trailer[0], trailer[1]]);
-            let message_type = u16::from_le_bytes([trailer[2], trailer[3]]);
-            if !lock(&self.control_streams)
-                .push(stream_id, message)
-                .map_err(|error| anyhow!(error))?
-            {
-                tracing::debug!(stream_id, message_type, "ignoring non-CONTROL FCT stream");
-                continue;
-            }
-            self.deliver_messages(stream_control);
-        }
-        self.deliver_messages(stream_control);
         Ok(())
     }
 
@@ -941,8 +1232,10 @@ impl Worker {
     }
 }
 
-/// FCT record version negotiated by `a=x-farwing-fct`.
-pub(crate) const FCT_VERSION: u8 = 1;
+/// Minimum supported FCT version (v1 legacy single-KCP peer compatibility).
+pub(crate) const FCT_MIN_VERSION: u8 = 1;
+/// Latest FCT record version negotiated by `a=x-farwing-fct` (v2 dual-lane + fast motion).
+pub(crate) const FCT_VERSION: u8 = 2;
 
 fn magic(version: u8) -> [u8; 4] {
     [b'F', b'C', b'T', version]
@@ -994,6 +1287,8 @@ struct FecSource {
 }
 
 struct FecGenerator {
+    version: u8,
+    conversation: u32,
     queue: VecDeque<FecSource>,
     state: u8,
     high_rtt: bool,
@@ -1008,8 +1303,10 @@ struct FecGenerator {
 }
 
 impl FecGenerator {
-    fn new(now: Instant) -> Self {
+    fn new(version: u8, conversation: u32, now: Instant) -> Self {
         Self {
+            version,
+            conversation,
             queue: VecDeque::new(),
             state: 0,
             high_rtt: false,
@@ -1180,8 +1477,8 @@ impl FecGenerator {
         let mut packets = Vec::with_capacity(repairs.len());
         for (index, repair) in repairs.into_iter().enumerate() {
             let mut packet = Vec::with_capacity(FEC_HEADER + repair.len());
-            packet.extend_from_slice(&magic(FCT_VERSION));
-            packet.extend_from_slice(&KCP_CONVERSATION.to_le_bytes());
+            packet.extend_from_slice(&magic(self.version));
+            packet.extend_from_slice(&self.conversation.to_le_bytes());
             packet.push(CMD_FEC);
             packet.extend_from_slice(&group_id.to_le_bytes());
             packet.extend_from_slice(&base_sequence.to_le_bytes());
@@ -1205,8 +1502,9 @@ fn fec_repair_count(original_count: usize, loss_ratio: f64) -> usize {
     crate::fec_policy::repair_count(k, loss_ratio, crate::fec_policy::CONTROL_TARGET, 1, k)
 }
 
-#[derive(Default)]
 struct FecReceiver {
+    version: u8,
+    conversation: u32,
     receive_next: u32,
     originals: HashMap<u32, RecentOriginal>,
     original_order: VecDeque<u32>,
@@ -1214,6 +1512,22 @@ struct FecReceiver {
     group_order: VecDeque<u32>,
     completed: HashSet<u32>,
     completed_order: VecDeque<u32>,
+}
+
+impl FecReceiver {
+    fn new(version: u8, conversation: u32) -> Self {
+        Self {
+            version,
+            conversation,
+            receive_next: 0,
+            originals: HashMap::new(),
+            original_order: VecDeque::new(),
+            groups: HashMap::new(),
+            group_order: VecDeque::new(),
+            completed: HashSet::new(),
+            completed_order: VecDeque::new(),
+        }
+    }
 }
 
 struct RecentOriginal {
@@ -1267,11 +1581,11 @@ impl FecReceiver {
     fn receive_repair(&mut self, packet: &[u8], now: Instant) -> Result<Vec<Vec<u8>>> {
         ensure!(packet.len() >= FEC_HEADER, "short FCT FEC packet");
         ensure!(
-            packet[..4] == magic(FCT_VERSION),
+            packet[..4] == magic(self.version),
             "FCT FEC version mismatch"
         );
         ensure!(
-            read_u32(packet, 4)? == KCP_CONVERSATION,
+            read_u32(packet, 4)? == self.conversation,
             "FCT FEC conversation mismatch"
         );
         ensure!(packet[8] == CMD_FEC, "FCT FEC command mismatch");
@@ -1398,11 +1712,11 @@ impl FecReceiver {
                 "recovered FCT shard is short"
             );
             ensure!(
-                packet[..4] == magic(FCT_VERSION),
+                packet[..4] == magic(self.version),
                 "recovered FCT magic mismatch"
             );
             ensure!(
-                read_u32(&packet, 4)? == KCP_CONVERSATION,
+                read_u32(&packet, 4)? == self.conversation,
                 "recovered KCP conversation mismatch"
             );
             ensure!(packet[8] == CMD_PUSH, "recovered FCT command is not PUSH");
@@ -1524,7 +1838,7 @@ impl RecoveryState {
         }
     }
 
-    fn encode_info(&mut self, version: u8, now_ms: u32) -> Vec<u8> {
+    fn encode_info(&mut self, version: u8, conversation: u32, now_ms: u32) -> Vec<u8> {
         let highest_delta = self
             .highest_normal_sequence
             .wrapping_sub(self.last_sent_highest);
@@ -1535,7 +1849,7 @@ impl RecoveryState {
         self.last_sent_missing = self.missing_normal_sequences;
         let mut packet = Vec::with_capacity(RECOVERY_INFO_SIZE);
         packet.extend_from_slice(&magic(version));
-        packet.extend_from_slice(&KCP_CONVERSATION.to_le_bytes());
+        packet.extend_from_slice(&conversation.to_le_bytes());
         packet.push(CMD_RECOVERY_INFO);
         for value in [
             now_ms,
@@ -1587,5 +1901,142 @@ impl RecoveryState {
         self.remote_fec = fec;
         self.remote_fec_duplicate = fec_duplicate;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_worker(version: u8) -> (Worker, Arc<StdMutex<Vec<(u16, Vec<u8>)>>>, ControlReceiver) {
+        let now = Instant::now();
+        let mut control_lane = KcpLane::new(version, KCP_CONVERSATION, now).unwrap();
+        let mut input_lane = (version >= 2)
+            .then(|| KcpLane::new(version, KCP_INPUT_CONVERSATION, now).unwrap());
+        control_lane.kcp.update(0).unwrap();
+        if let Some(lane) = &mut input_lane {
+            lane.kcp.update(0).unwrap();
+        }
+        let streams = Arc::new(StdMutex::new(streams::Streams::default()));
+        lock(&streams).bind(1, true);
+        lock(&streams).set_open(1, true);
+        let received = Arc::new(StdMutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        let callback: ControlReceiver = Arc::new(move |stream_id, data| {
+            lock(&sink).push((stream_id, data.to_vec()));
+            Ok(())
+        });
+        let worker = Worker {
+            version,
+            epoch: now,
+            control_lane,
+            input_lane,
+            unreliable_input_tx_seq: 1,
+            unreliable_input_rx_seq: None,
+            wire_packets: VecDeque::new(),
+            control_streams: streams,
+            send_failure: Arc::new(StdMutex::new(None)),
+            last_send_warning: None,
+            progress: Arc::new(AtomicU8::new(0)),
+            last_peer_input: None,
+        };
+        (worker, received, callback)
+    }
+
+    fn drain_wire(worker: &mut Worker) -> Vec<Vec<u8>> {
+        if let Some(lane) = &mut worker.input_lane {
+            lane.transform_kcp_output(&mut worker.wire_packets).unwrap();
+        }
+        worker
+            .control_lane
+            .transform_kcp_output(&mut worker.wire_packets)
+            .unwrap();
+        worker
+            .wire_packets
+            .drain(..)
+            .map(|packet| packet.data)
+            .collect()
+    }
+
+    #[test]
+    fn fct_v2_isolates_input_lane_from_bulk_control_rpc() {
+        let (mut tx, _, _) = test_worker(2);
+        let (mut rx, received, cb) = test_worker(2);
+
+        // Bulk 32 KiB control RPC must never consume input budget or stall FWIN.
+        let bulk = vec![0xAB; 32 * 1024];
+        tx.send_control_message(1, &bulk).unwrap();
+        assert_eq!(tx.pending_input_bytes(), 0);
+
+        // Send an input message on the dedicated FWIN lane.
+        let input_payload = b"key-down-a".to_vec();
+        tx.send_input_reliable(1, &input_payload).unwrap();
+        assert!(tx.pending_input_bytes() > 0);
+        assert!(tx.pending_input_bytes() < INPUT_SEND_BUDGET_BYTES);
+
+        // Deliver ONLY the FWIN datagrams (simulating bulk FWCT segments delayed/lost).
+        let wire = drain_wire(&mut tx);
+        let input_wire: Vec<_> = wire
+            .iter()
+            .filter(|pkt| read_u32(pkt, 4).unwrap() == KCP_INPUT_CONVERSATION)
+            .collect();
+        let control_wire: Vec<_> = wire
+            .iter()
+            .filter(|pkt| read_u32(pkt, 4).unwrap() == KCP_CONVERSATION)
+            .collect();
+        assert!(!input_wire.is_empty());
+        assert!(!control_wire.is_empty());
+
+        for pkt in input_wire {
+            rx.receive_datagram(pkt, &cb).unwrap();
+        }
+        // Input arrived immediately even though zero bulk control segments arrived!
+        assert_eq!(*lock(&received), vec![(1, input_payload)]);
+
+        // Now deliver control segments and verify bulk payload reassembles intact.
+        for pkt in control_wire {
+            rx.receive_datagram(pkt, &cb).unwrap();
+        }
+        assert_eq!(lock(&received).len(), 2);
+        assert_eq!(lock(&received)[1], (1, bulk));
+    }
+
+    #[test]
+    fn fct_v2_unreliable_input_drops_stale_out_of_order_packets() {
+        let (mut tx, _, _) = test_worker(2);
+        let (mut rx, received, cb) = test_worker(2);
+
+        tx.send_input_unreliable(1, b"move-1").unwrap();
+        let p1 = drain_wire(&mut tx);
+        tx.send_input_unreliable(1, b"move-2").unwrap();
+        let p2 = drain_wire(&mut tx);
+        tx.send_input_unreliable(1, b"move-3").unwrap();
+        let p3 = drain_wire(&mut tx);
+
+        assert_eq!(tx.pending_input_bytes(), 0);
+        assert_eq!(p1[0][8], CMD_UNRELIABLE_INPUT);
+
+        // Deliver seq 2 first, then stale seq 1 (must drop), then fresh seq 3.
+        rx.receive_datagram(&p2[0], &cb).unwrap();
+        rx.receive_datagram(&p1[0], &cb).unwrap();
+        rx.receive_datagram(&p3[0], &cb).unwrap();
+
+        assert_eq!(
+            *lock(&received),
+            vec![(1, b"move-2".to_vec()), (1, b"move-3".to_vec())]
+        );
+    }
+
+    #[test]
+    fn fct_v1_control_rpc_does_not_pollute_input_budget() {
+        let (mut tx, _, _) = test_worker(1);
+        assert!(tx.input_lane.is_none());
+
+        tx.send_control_message(1, &vec![0xCD; 8192]).unwrap();
+        assert_eq!(tx.pending_input_bytes(), 0);
+
+        tx.send_input_reliable(1, b"click").unwrap();
+        assert!(tx.pending_input_bytes() > 0);
+        assert!(tx.pending_input_bytes() < INPUT_SEND_BUDGET_BYTES);
     }
 }

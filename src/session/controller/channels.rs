@@ -511,15 +511,34 @@ async fn send_remote_input(
             _ = mouse.epoch_cancelled(epoch) => Err(anyhow::anyhow!("{}", crate::i18n::t().session.mouse_channel_replaced)),
             result = tokio::time::timeout(event.event.send_timeout(),
                 async {
-                    let release=event.event.releases();
+                    let release = event.event.releases();
+                    let unreliable =
+                        event.event.unreliable_eligible() && kcp.supports_unreliable_input();
                     anyhow::ensure!(kcp.is_negotiated(), "control transport not negotiated");
-                    if !release {
+                    if !release && !unreliable {
                         kcp.wait_input_capacity().await?;
                     }
                     anyhow::ensure!(mouse.refresh_pending(&mut event), "input no longer current before submission");
                     let state = mouse.clone();
                     let guarded = event.clone();
-                    kcp.send_input(channel.id(), event.event.encode(), Arc::new(move || state.is_current(&guarded)), release).await
+                    let unreliable =
+                        event.event.unreliable_eligible() && kcp.supports_unreliable_input();
+                    if unreliable {
+                        kcp.send_input_unreliable(
+                            channel.id(),
+                            event.event.encode(),
+                            Arc::new(move || state.is_current(&guarded)),
+                        )
+                        .await
+                    } else {
+                        kcp.send_input(
+                            channel.id(),
+                            event.event.encode(),
+                            Arc::new(move || state.is_current(&guarded)),
+                            release,
+                        )
+                        .await
+                    }
                 }) => result
                 .map_err(|_| { timed_out = true; match kcp.send_failure_reason() {
                     Some(reason) => anyhow::anyhow!("{}", (crate::i18n::t().session.input_send_timeout_reason)(&reason.to_string())),
@@ -527,6 +546,13 @@ async fn send_remote_input(
                 } })
                 .and_then(|result| result.map(|_| ())),
         };
+        if timed_out && mouse.drop_transient_timeout(&event) {
+            tracing::debug!(
+                worker_stage = kcp.worker_stage(),
+                "dropped stale remote motion/wheel input after timeout; keeping control active"
+            );
+            continue;
+        }
         if let Err(error) = &result
             && let Some(recovery) = mouse.pause_transport(&event)
         {
@@ -551,7 +577,7 @@ async fn send_remote_input(
                 | InputEvent::Absolute { .. }
                 | InputEvent::Correction { .. } => "movement",
                 InputEvent::Wheel { .. } => "wheel",
-                InputEvent::Heartbeat => "keyboard_heartbeat",
+                InputEvent::Heartbeat(_) => "keyboard_heartbeat",
                 InputEvent::Pointer { .. } => "touch_pen",
             };
             tracing::warn!(target: "farwing::transport::rtc::input", %error, input_kind=kind,
@@ -583,10 +609,16 @@ async fn recover_remote_input(
     use crate::features::remote_input::InputEvent;
     let epoch = recovery.epoch;
     let recover = async {
-        // One release pass followed by a harmless, reliably acknowledged probe.
-        // Never resubmit the failed press/motion or switch carriers on failure.
+        // Send explicit releases followed by an authoritative held-state
+        // Heartbeat snapshot on the reliable ordered input lane. KCP ordering
+        // guarantees the host reconciles stale holds strictly before any
+        // subsequent input — no blocking `kcp.drain()` stall needed.
         anyhow::ensure!(kcp.is_negotiated(), "control transport not negotiated");
-        for event in recovery.releases.into_iter().chain([InputEvent::Heartbeat]) {
+        for event in recovery
+            .releases
+            .into_iter()
+            .chain([InputEvent::Heartbeat(Some(recovery.snapshot))])
+        {
             anyhow::ensure!(mouse.recovery_current(epoch), "input recovery cancelled");
             let state = mouse.clone();
             kcp.send_input(
@@ -597,7 +629,6 @@ async fn recover_remote_input(
             )
             .await?;
         }
-        kcp.drain().await?;
         Ok(())
     };
     tokio::select! {
