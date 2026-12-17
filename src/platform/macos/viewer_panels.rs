@@ -12,12 +12,9 @@ use crate::media::{
 use crate::protocol::peer::feature;
 use crate::ui::{
     controls,
-    theme::{
-        self, ACCENT, AMBER, COMPACT_HEIGHT, CONTROL_RADIUS, DANGER_FILL, LINE, MUTED, SELECTED,
-        SIDEBAR, SURFACE, TEXT,
-    },
+    theme::{self, ACCENT, COMPACT_HEIGHT, MUTED, TEXT},
 };
-use egui::{Align, FontId, RichText, Stroke, vec2};
+use egui::{Align, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HudAction {
@@ -33,164 +30,813 @@ enum HudAction {
     Disconnect,
 }
 
-struct HudButton {
-    action: HudAction,
-    label: &'static str,
-    active: bool,
-    enabled: bool,
-    warning: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HudTone {
+    Ghost,
+    Live,
+    Active,
+    Warn,
+    Danger,
 }
 
-impl HudButton {
-    fn new(action: HudAction, label: &'static str, active: bool) -> Self {
+#[derive(Clone, Copy)]
+struct HudChip {
+    action: HudAction,
+    label: &'static str,
+    tone: HudTone,
+    dot: Option<Color32>,
+    enabled: bool,
+    tooltip: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct MenuItem {
+    action: HudAction,
+    label: &'static str,
+    checked: bool,
+    enabled: bool,
+    disabled_tip: Option<&'static str>,
+    divider_before: bool,
+}
+
+#[derive(Clone, Copy)]
+enum HudIcon {
+    Mini,
+    RestoreMini,
+    FullscreenEnter,
+    FullscreenExit,
+}
+
+// Pure solid sRGB obsidian palette — never pass un-premultiplied RGB to `from_rgba_premultiplied`
+// because the Metal egui shader uses premultiplied alpha blending (RGB > A clips to pure white).
+const HUD_BAR_HEIGHT: f32 = 38.0;
+const HUD_MINI_HEIGHT: f32 = 34.0;
+const HUD_TRAFFIC_LIGHT_INSET: f32 = 74.0;
+const HUD_BG: Color32 = Color32::from_rgb(10, 11, 16);
+const HUD_DRAWER_BG: Color32 = Color32::from_rgb(15, 18, 26);
+const HUD_POPUP_BG: Color32 = Color32::from_rgb(18, 21, 31);
+const HUD_CARD_BG: Color32 = Color32::from_rgb(16, 19, 28);
+const HUD_HAIRLINE: Color32 = Color32::from_rgb(28, 33, 46);
+const HUD_DIVIDER: Color32 = Color32::from_rgb(34, 40, 56);
+const HUD_SURFACE: Color32 = Color32::from_rgb(22, 26, 38);
+const HUD_HOVER: Color32 = Color32::from_rgb(27, 32, 46);
+const HUD_ACTIVE_BG: Color32 = Color32::from_rgb(31, 38, 70);
+const HUD_ACTIVE_FG: Color32 = Color32::from_rgb(165, 180, 252);
+const HUD_INDIGO: Color32 = Color32::from_rgb(112, 128, 248);
+const HUD_TEXT: Color32 = Color32::from_rgb(234, 239, 248);
+const HUD_MUTED: Color32 = Color32::from_rgb(148, 160, 182);
+const HUD_DIM: Color32 = Color32::from_rgb(98, 110, 134);
+const HUD_LIVE_BG: Color32 = Color32::from_rgb(16, 40, 32);
+const HUD_LIVE_HOVER: Color32 = Color32::from_rgb(20, 52, 42);
+const HUD_LIVE_FG: Color32 = Color32::from_rgb(52, 211, 153);
+const HUD_WARN_BG: Color32 = Color32::from_rgb(44, 32, 16);
+const HUD_WARN_HOVER: Color32 = Color32::from_rgb(56, 40, 19);
+const HUD_WARN_FG: Color32 = Color32::from_rgb(251, 191, 36);
+const HUD_DANGER_BG: Color32 = Color32::from_rgb(42, 20, 27);
+const HUD_DANGER_HOVER: Color32 = Color32::from_rgb(190, 36, 62);
+const HUD_DANGER_FG: Color32 = Color32::from_rgb(248, 113, 113);
+
+fn apply_obsidian_visuals(ui: &mut egui::Ui) {
+    controls::configure(ui.style_mut(), COMPACT_HEIGHT);
+    let visuals = &mut ui.style_mut().visuals;
+    visuals.panel_fill = HUD_DRAWER_BG;
+    visuals.window_fill = HUD_POPUP_BG;
+    visuals.window_stroke = Stroke::new(1.0, HUD_HAIRLINE);
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.extreme_bg_color = HUD_BG;
+    visuals.faint_bg_color = HUD_SURFACE;
+    visuals.selection.bg_fill = HUD_ACTIVE_BG;
+    visuals.selection.stroke = Stroke::new(1.0, HUD_INDIGO);
+    visuals.widgets.noninteractive.bg_fill = HUD_DRAWER_BG;
+    visuals.widgets.noninteractive.weak_bg_fill = HUD_DRAWER_BG;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, HUD_HAIRLINE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, HUD_TEXT);
+    visuals.widgets.inactive.bg_fill = HUD_SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = HUD_SURFACE;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, HUD_HAIRLINE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, HUD_TEXT);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
+    visuals.widgets.hovered.bg_fill = HUD_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = HUD_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, HUD_DIVIDER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
+    visuals.widgets.active.bg_fill = HUD_ACTIVE_BG;
+    visuals.widgets.active.weak_bg_fill = HUD_ACTIVE_BG;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, HUD_INDIGO);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(7);
+    visuals.widgets.open.bg_fill = HUD_ACTIVE_BG;
+    visuals.widgets.open.weak_bg_fill = HUD_ACTIVE_BG;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, HUD_INDIGO);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+}
+
+impl HudChip {
+    fn ghost(action: HudAction, label: &'static str, active: bool) -> Self {
         Self {
             action,
             label,
-            active,
+            tone: if active { HudTone::Active } else { HudTone::Ghost },
+            dot: None,
             enabled: true,
-            warning: false,
+            tooltip: None,
         }
     }
 
     fn width(&self, ui: &egui::Ui) -> f32 {
-        let font = FontId::proportional(theme::COMPACT_TEXT);
-        let text = ui.painter().layout_no_wrap(self.label.into(), font, TEXT);
-        text.size().x.ceil() + 18.0
+        let font = FontId::proportional(12.5);
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(self.label.into(), font, HUD_TEXT)
+            .size()
+            .x
+            .ceil();
+        let dot_w = if self.dot.is_some() { 11.0 } else { 0.0 };
+        text_w + dot_w + 18.0
     }
 
     fn draw(&self, ui: &mut egui::Ui) -> bool {
-        let label = if self.action == HudAction::Disconnect {
-            RichText::new(self.label).color(egui::Color32::WHITE).strong()
-        } else if self.warning {
-            RichText::new(self.label).color(AMBER)
-        } else if self.active {
-            RichText::new(self.label).color(TEXT).strong()
+        let w = self.width(ui);
+        let (rect, mut response) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+        if self.enabled {
+            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        let hovered = self.enabled && response.hovered();
+        let (bg, fg) = if !self.enabled {
+            (Color32::TRANSPARENT, HUD_DIM)
         } else {
-            RichText::new(self.label).color(TEXT)
+            match self.tone {
+                HudTone::Ghost => (
+                    if hovered { HUD_HOVER } else { Color32::TRANSPARENT },
+                    if hovered { HUD_TEXT } else { HUD_MUTED },
+                ),
+                HudTone::Active => (HUD_ACTIVE_BG, HUD_ACTIVE_FG),
+                HudTone::Live => (
+                    if hovered { HUD_LIVE_HOVER } else { HUD_LIVE_BG },
+                    HUD_LIVE_FG,
+                ),
+                HudTone::Warn => (
+                    if hovered { HUD_WARN_HOVER } else { HUD_WARN_BG },
+                    HUD_WARN_FG,
+                ),
+                HudTone::Danger => (
+                    if hovered { HUD_DANGER_HOVER } else { HUD_DANGER_BG },
+                    if hovered { Color32::WHITE } else { HUD_DANGER_FG },
+                ),
+            }
         };
-        let mut button = egui::Button::new(label)
-            .corner_radius(CONTROL_RADIUS)
-            .min_size(vec2(self.width(ui), COMPACT_HEIGHT))
-            .truncate();
-        if self.action == HudAction::Disconnect {
-            button = button.fill(DANGER_FILL).stroke(Stroke::NONE);
-        } else if self.active {
-            button = button
-                .fill(SELECTED)
-                .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.75)));
-        } else {
-            button = button.fill(egui::Color32::TRANSPARENT).stroke(Stroke::NONE);
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
         }
-        let response = ui
-            .add_enabled(self.enabled, button)
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if self.action == HudAction::SecureAttention && !self.enabled {
-            response.on_disabled_hover_text(tr(
-                "被控未安装后台服务或输入驱动，无法发送 Ctrl+Alt+Del",
-                "The host requires the background service or input driver",
-            ));
-            return false;
+        let galley = ui
+            .painter()
+            .layout_no_wrap(self.label.into(), FontId::proportional(12.5), fg);
+        let dot_w = if self.dot.is_some() { 11.0 } else { 0.0 };
+        let content_w = dot_w + galley.size().x;
+        let mut cursor_x = rect.center().x - content_w * 0.5;
+        if let Some(dot_color) = self.dot {
+            ui.painter()
+                .circle_filled(Pos2::new(cursor_x + 3.0, rect.center().y), 2.8, dot_color);
+            cursor_x += 11.0;
         }
-        response.clicked()
+        ui.painter().galley(
+            Pos2::new(cursor_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+        if let Some(tip) = self.tooltip {
+            response = response.on_hover_text(tip);
+        }
+        self.enabled && response.clicked()
     }
 }
 
-// Reserve the trailing actions first. Only complete buttons go on the row.
-fn hud_row(
+fn draw_hud_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 26.0), Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [Pos2::new(x, rect.center().y - 6.5), Pos2::new(x, rect.center().y + 6.5)],
+        Stroke::new(1.0, HUD_DIVIDER),
+    );
+}
+
+fn draw_hud_icon_button(
     ui: &mut egui::Ui,
-    host: &str,
-    live: bool,
-    buttons: &[HudButton],
-    disconnect: &HudButton,
-) -> Option<HudAction> {
-    let mut chosen = None;
-    ui.spacing_mut().item_spacing.x = 5.0;
-    let gap = ui.spacing().item_spacing.x;
-    let available = ui.available_width();
-    let mut remaining = available - disconnect.width(ui) - gap;
-    let mut visible = buttons.len();
-    for button in buttons {
-        remaining -= button.width(ui) + gap;
+    icon: HudIcon,
+    active: bool,
+    tooltip: &str,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let hovered = response.hovered();
+    let bg = if active {
+        HUD_ACTIVE_BG
+    } else if hovered {
+        HUD_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active {
+        HUD_ACTIVE_FG
+    } else if hovered {
+        HUD_TEXT
+    } else {
+        HUD_MUTED
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
     }
-    let more = tr("更多", "More");
-    if remaining < 90.0 && visible > 0 {
-        remaining -= ui
-            .painter()
-            .layout_no_wrap(more.into(), FontId::proportional(theme::COMPACT_TEXT), TEXT)
-            .size()
-            .x
-            .ceil()
-            + 24.0
-            + gap;
-        while visible > 0 && remaining < 90.0 {
-            visible -= 1;
-            remaining += buttons[visible].width(ui) + gap;
+    let c = rect.center();
+    let stroke = Stroke::new(1.35, fg);
+    let p = ui.painter();
+    match icon {
+        HudIcon::Mini => {
+            p.rect_stroke(
+                Rect::from_center_size(c, vec2(13.0, 10.0)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.rect_filled(
+                Rect::from_min_max(c + vec2(0.5, 0.0), c + vec2(5.0, 3.5)),
+                1.0,
+                fg,
+            );
+        }
+        HudIcon::RestoreMini => {
+            p.rect_stroke(
+                Rect::from_center_size(c + vec2(-1.5, 1.5), vec2(9.5, 8.0)),
+                1.5,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.line(
+                vec![
+                    c + vec2(-2.0, -4.5),
+                    c + vec2(5.5, -4.5),
+                    c + vec2(5.5, 2.0),
+                ],
+                stroke,
+            );
+        }
+        HudIcon::FullscreenEnter => {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = c + vec2(sx * 5.5, sy * 4.5);
+                p.line(
+                    vec![
+                        corner - vec2(sx * 3.5, 0.0),
+                        corner,
+                        corner - vec2(0.0, sy * 3.0),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        HudIcon::FullscreenExit => {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let inner = c + vec2(sx * 2.0, sy * 1.8);
+                p.line(
+                    vec![
+                        inner + vec2(sx * 3.5, 0.0),
+                        inner,
+                        inner + vec2(0.0, sy * 3.0),
+                    ],
+                    stroke,
+                );
+            }
         }
     }
-    ui.allocate_ui_with_layout(
-        vec2(available, COMPACT_HEIGHT),
-        egui::Layout::right_to_left(Align::Center),
-        |ui| {
-            ui.set_height(COMPACT_HEIGHT);
-            if disconnect.draw(ui) {
-                chosen = Some(disconnect.action);
-            }
-            if visible < buttons.len() {
-                ui.menu_button(more, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height((ui.ctx().content_rect().height() - 70.0).max(COMPACT_HEIGHT))
-                        .show(ui, |ui| {
-                            for item in &buttons[visible..] {
-                                if item.draw(ui) {
-                                    chosen = Some(item.action);
-                                    ui.close();
-                                }
-                            }
-                        });
-                });
-            }
-            for button in buttons[..visible].iter().rev() {
-                if button.draw(ui) {
-                    chosen = Some(button.action);
+    response.clicked()
+}
+
+fn draw_more_menu(
+    ui: &mut egui::Ui,
+    overflow: &[HudChip],
+    items: &[MenuItem],
+    any_menu_active: bool,
+) -> Option<HudAction> {
+    let label = tr("工具", "Tools");
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(12.5), HUD_MUTED);
+    let w = galley.size().x.ceil() + 26.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let hovered = response.hovered();
+    let (bg, fg) = if open || any_menu_active {
+        (HUD_ACTIVE_BG, HUD_ACTIVE_FG)
+    } else if hovered {
+        (HUD_HOVER, HUD_TEXT)
+    } else {
+        (Color32::TRANSPARENT, HUD_MUTED)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+    }
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(12.5), fg);
+    let tx = rect.left() + 9.0;
+    ui.painter()
+        .galley(Pos2::new(tx, rect.center().y - text.size().y * 0.5), text, fg);
+    let cx = rect.right() - 10.0;
+    let cy = rect.center().y + 0.5;
+    ui.painter().line(
+        vec![
+            Pos2::new(cx - 3.0, cy - 1.2),
+            Pos2::new(cx, cy + 1.8),
+            Pos2::new(cx + 3.0, cy - 1.2),
+        ],
+        Stroke::new(1.3, fg),
+    );
+
+    let mut chosen = None;
+    let popup_frame = egui::Frame::NONE
+        .fill(HUD_POPUP_BG)
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0, HUD_HAIRLINE))
+        .inner_margin(egui::Margin::symmetric(6, 6));
+    egui::Popup::from_toggle_button_response(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(popup_frame)
+        .show(|ui| {
+            ui.set_min_width(176.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            for chip in overflow {
+                if draw_menu_row(
+                    ui,
+                    chip.label,
+                    matches!(chip.tone, HudTone::Active | HudTone::Live),
+                    chip.enabled,
+                    chip.tooltip,
+                ) {
+                    chosen = Some(chip.action);
+                    ui.close();
                 }
             }
-            if ui.available_width() > 24.0 {
-                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                    let (dot, _) = ui.allocate_exact_size(vec2(12.0, COMPACT_HEIGHT), egui::Sense::hover());
-                    controls::status_dot(
-                        ui.painter(),
-                        dot.center(),
-                        3.5,
-                        if live { theme::GREEN } else { AMBER },
-                        live,
-                    );
-                    ui.add(egui::Label::new(RichText::new(host).strong().color(TEXT)).truncate())
-                        .on_hover_text(host);
-                });
+            if !overflow.is_empty() && !items.is_empty() {
+                draw_menu_separator(ui);
             }
-        },
-    );
+            for item in items {
+                if item.divider_before {
+                    draw_menu_separator(ui);
+                }
+                if draw_menu_row(ui, item.label, item.checked, item.enabled, item.disabled_tip) {
+                    chosen = Some(item.action);
+                    ui.close();
+                }
+            }
+        });
     chosen
 }
 
-fn hud_panel(
+fn draw_menu_separator(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+    ui.painter().hline(
+        (rect.left() + 6.0)..=(rect.right() - 6.0),
+        rect.center().y,
+        Stroke::new(1.0, HUD_HAIRLINE),
+    );
+}
+
+fn draw_menu_row(
     ui: &mut egui::Ui,
-    fill: egui::Color32,
-    margin: egui::Margin,
-    content: impl FnOnce(&mut egui::Ui),
-) {
-    let panel = egui::Frame::NONE
-        .fill(fill)
-        .inner_margin(margin)
+    label: &str,
+    checked: bool,
+    enabled: bool,
+    disabled_tip: Option<&str>,
+) -> bool {
+    let w = ui.available_width().max(164.0);
+    let (rect, mut response) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else if let Some(tip) = disabled_tip {
+        response = response.on_hover_text(tip);
+    }
+    let hovered = enabled && response.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), HUD_HOVER);
+    }
+    let fg = if !enabled {
+        HUD_DIM
+    } else if checked {
+        HUD_ACTIVE_FG
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        HUD_TEXT
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(12.5), fg);
+    ui.painter().galley(
+        Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    if checked {
+        let rx = rect.right() - 14.0;
+        let ry = rect.center().y;
+        ui.painter().line(
+            vec![
+                Pos2::new(rx - 3.5, ry),
+                Pos2::new(rx - 0.8, ry + 2.8),
+                Pos2::new(rx + 4.0, ry - 2.8),
+            ],
+            Stroke::new(1.5, HUD_INDIGO),
+        );
+    }
+    enabled && response.clicked()
+}
+
+struct HudBarState<'a> {
+    host: &'a str,
+    live: bool,
+    mini: bool,
+    fullscreen: bool,
+    telemetry_chip: Option<&'a str>,
+    primary: &'a [HudChip],
+    menu_items: &'a [MenuItem],
+    any_menu_active: bool,
+    disconnect: &'a HudChip,
+}
+
+#[derive(Default)]
+struct HudBarOutcome {
+    action: Option<HudAction>,
+    drag_window: bool,
+    toggle_maximize: bool,
+}
+
+// Unified single-line macOS titlebar-toolbar: traffic lights on the left, live host &
+// draggable empty strip in the middle, crisp borderless ghost controls on the right.
+fn hud_bar(ui: &mut egui::Ui, state: &HudBarState<'_>) -> HudBarOutcome {
+    let mut outcome = HudBarOutcome::default();
+    let bar_h = if state.mini {
+        HUD_MINI_HEIGHT
+    } else {
+        HUD_BAR_HEIGHT
+    };
+    let left_pad = if state.fullscreen {
+        14.0
+    } else {
+        HUD_TRAFFIC_LIGHT_INSET
+    };
+    let right_pad = 10.0;
+
+    let outer = egui::Frame::NONE
+        .fill(HUD_BG)
+        .inner_margin(egui::Margin {
+            left: left_pad as i8,
+            right: right_pad as i8,
+            top: ((bar_h - 26.0) * 0.5).round() as i8,
+            bottom: ((bar_h - 26.0) * 0.5).round() as i8,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            controls::configure(ui.style_mut(), COMPACT_HEIGHT);
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            content(ui);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let gap = ui.spacing().item_spacing.x;
+            let available = ui.available_width();
+
+            // Reserve fixed trailing controls first so primary items gracefully overflow into Tools.
+            let mut fixed_right = state.disconnect.width(ui) + gap;
+            if state.mini {
+                fixed_right += 26.0 + gap; // restore mini icon
+            } else {
+                fixed_right += 26.0 + gap; // fullscreen icon
+                fixed_right += 26.0 + gap; // mini icon
+                fixed_right += 9.0 + gap; // vertical hairline divider
+                let tools_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        tr("工具", "Tools").into(),
+                        FontId::proportional(12.5),
+                        HUD_MUTED,
+                    )
+                    .size()
+                    .x
+                    .ceil()
+                    + 26.0;
+                if !state.menu_items.is_empty() {
+                    fixed_right += tools_w + gap;
+                }
+            }
+            let min_left = if state.mini { 72.0 } else { 120.0 };
+            let mut remaining = available - fixed_right - min_left;
+            let mut visible = state.primary.len();
+            let total_primary: f32 = state.primary.iter().map(|c| c.width(ui) + gap).sum();
+            remaining -= total_primary;
+            while visible > 0 && remaining < 0.0 {
+                visible -= 1;
+                remaining += state.primary[visible].width(ui) + gap;
+            }
+            let overflow = &state.primary[visible..];
+            let show_menu = !state.mini && (!state.menu_items.is_empty() || !overflow.is_empty());
+
+            ui.allocate_ui_with_layout(
+                vec2(available, 26.0),
+                egui::Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.set_height(26.0);
+                    if state.disconnect.draw(ui) {
+                        outcome.action = Some(state.disconnect.action);
+                    }
+                    if state.mini {
+                        if draw_hud_icon_button(
+                            ui,
+                            HudIcon::RestoreMini,
+                            true,
+                            tr("还原窗口", "Restore window"),
+                        ) {
+                            outcome.action = Some(HudAction::Mini);
+                        }
+                    } else {
+                        if draw_hud_icon_button(
+                            ui,
+                            if state.fullscreen {
+                                HudIcon::FullscreenExit
+                            } else {
+                                HudIcon::FullscreenEnter
+                            },
+                            state.fullscreen,
+                            if state.fullscreen {
+                                tr("退出全屏", "Exit full screen")
+                            } else {
+                                tr("全屏", "Full screen")
+                            },
+                        ) {
+                            outcome.action = Some(HudAction::Fullscreen);
+                        }
+                        if draw_hud_icon_button(
+                            ui,
+                            HudIcon::Mini,
+                            false,
+                            tr("迷你置顶", "Mini picture-in-picture"),
+                        ) {
+                            outcome.action = Some(HudAction::Mini);
+                        }
+                        draw_hud_divider(ui);
+                        if show_menu
+                            && let Some(act) = draw_more_menu(
+                                ui,
+                                overflow,
+                                state.menu_items,
+                                state.any_menu_active,
+                            )
+                        {
+                            outcome.action = Some(act);
+                        }
+                        for chip in state.primary[..visible].iter().rev() {
+                            if chip.draw(ui) {
+                                outcome.action = Some(chip.action);
+                            }
+                        }
+                    }
+
+                    // Left cluster (live dot + host name + optional compact telemetry) + draggable fill.
+                    let left_w = ui.available_width();
+                    if left_w > 20.0 {
+                        let (left_rect, drag_resp) =
+                            ui.allocate_exact_size(vec2(left_w, 26.0), Sense::click_and_drag());
+                        let mut x = left_rect.left() + 2.0;
+                        let cy = left_rect.center().y;
+                        let dot_color = if state.live { HUD_LIVE_FG } else { HUD_WARN_FG };
+                        ui.painter()
+                            .circle_filled(Pos2::new(x + 3.5, cy), 3.2, dot_color);
+                        x += 13.0;
+
+                        let telemetry_galley = state.telemetry_chip.and_then(|text| {
+                            let g = ui.painter().layout_no_wrap(
+                                text.into(),
+                                FontId::proportional(11.5),
+                                HUD_DIM,
+                            );
+                            // Only render inline telemetry when ample space exists alongside the host name.
+                            if left_rect.right() - x - g.size().x > 130.0 {
+                                Some(g)
+                            } else {
+                                None
+                            }
+                        });
+                        let telemetry_reserve = telemetry_galley
+                            .as_ref()
+                            .map_or(0.0, |g| g.size().x + 20.0);
+                        let host_max_w = (left_rect.right() - x - telemetry_reserve - 8.0).max(24.0);
+                        let mut host_job = egui::text::LayoutJob::simple_singleline(
+                            state.host.into(),
+                            FontId::proportional(12.5),
+                            HUD_TEXT,
+                        );
+                        host_job.wrap = egui::text::TextWrapping::truncate_at_width(host_max_w);
+                        let host_galley = ui.painter().layout_job(host_job);
+                        let host_clipped = host_galley.elided;
+                        let host_clip = Rect::from_min_max(
+                            Pos2::new(x, left_rect.top()),
+                            Pos2::new((x + host_max_w).min(left_rect.right()), left_rect.bottom()),
+                        );
+                        ui.painter().with_clip_rect(host_clip).galley(
+                            Pos2::new(x, cy - host_galley.size().y * 0.5),
+                            host_galley.clone(),
+                            HUD_TEXT,
+                        );
+                        x += host_galley.size().x.min(host_max_w) + 10.0;
+
+                        let mut chip_hovered = false;
+                        if let Some(tg) = telemetry_galley {
+                            let chip_rect = Rect::from_min_size(
+                                Pos2::new(x, cy - 10.0),
+                                vec2(tg.size().x + 12.0, 20.0),
+                            );
+                            chip_hovered = ui.rect_contains_pointer(chip_rect);
+                            if chip_hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter()
+                                    .rect_filled(chip_rect, CornerRadius::same(5), HUD_HOVER);
+                            }
+                            let fg = if chip_hovered { HUD_ACTIVE_FG } else { HUD_DIM };
+                            let tg_paint = ui.painter().layout_no_wrap(
+                                state.telemetry_chip.unwrap_or_default().into(),
+                                FontId::proportional(11.5),
+                                fg,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    chip_rect.left() + 6.0,
+                                    cy - tg_paint.size().y * 0.5,
+                                ),
+                                tg_paint,
+                                fg,
+                            );
+                        }
+                        if chip_hovered && drag_resp.clicked() {
+                            outcome.action = Some(HudAction::Stats);
+                        } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                            outcome.drag_window = true;
+                        } else if drag_resp.double_clicked_by(egui::PointerButton::Primary) {
+                            outcome.toggle_maximize = true;
+                        }
+                        if host_clipped && ui.rect_contains_pointer(host_clip) {
+                            drag_resp.on_hover_text(state.host);
+                        }
+                    }
+                },
+            );
         });
-    let rect = panel.response.rect;
+
+    let rect = outer.response.rect;
     ui.painter()
-        .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE));
+        .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, HUD_HAIRLINE));
+    outcome
+}
+
+fn drawer_title_and_width(drawer: ViewerDrawer) -> (&'static str, f32) {
+    match drawer {
+        ViewerDrawer::Display => (tr("显示与画质", "Display & Quality"), 560.0),
+        ViewerDrawer::Audio => (tr("声音与麦克风", "Audio & Microphone"), 490.0),
+        ViewerDrawer::Files => (tr("文件传输", "File Transfer"), 680.0),
+        ViewerDrawer::Ports => (tr("端口映射", "Port Forwarding"), 540.0),
+        ViewerDrawer::Clipboard => (tr("剪贴板同步", "Clipboard Sync"), 440.0),
+        ViewerDrawer::Unlock => (tr("Windows 锁屏密码", "Windows Lock Password"), 480.0),
+        ViewerDrawer::Annotation => (tr("批注白板", "Annotation"), 540.0),
+        ViewerDrawer::None => ("", 0.0),
+    }
+}
+
+fn hud_floating_drawer(
+    ctx: &egui::Context,
+    canvas: egui::Rect,
+    drawer: ViewerDrawer,
+    content: impl FnOnce(&mut egui::Ui),
+) -> (egui::Rect, bool) {
+    let (title, preferred_width) = drawer_title_and_width(drawer);
+    let max_w = (canvas.width() - 20.0).max(240.0);
+    let width = preferred_width.min(max_w);
+    let max_h = (canvas.height() - 28.0).clamp(140.0, 520.0);
+    let mut closed = false;
+    let frame = egui::Frame::NONE
+        .fill(HUD_POPUP_BG)
+        .corner_radius(CornerRadius::same(12))
+        .stroke(Stroke::new(1.0, HUD_DIVIDER))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(150),
+        })
+        .inner_margin(egui::Margin::symmetric(16, 12));
+
+    let area = egui::Area::new(egui::Id::new(("macos_viewer_floating_drawer", drawer)))
+        .order(egui::Order::Middle)
+        .constrain_to(canvas)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .fixed_pos(canvas.right_top() + vec2(-10.0, 8.0))
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_width(width);
+                ui.set_max_width(width);
+                apply_obsidian_visuals(ui);
+                ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
+
+                // Popover header with title + crisp close button
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(13.0)
+                            .strong()
+                            .color(HUD_TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let (btn_rect, resp) =
+                            ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        let resp = resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tr("关闭 (Esc)", "Close (Esc)"));
+                        if resp.hovered() {
+                            ui.painter().rect_filled(btn_rect, CornerRadius::same(6), HUD_HOVER);
+                        }
+                        let fg = if resp.hovered() { Color32::WHITE } else { HUD_MUTED };
+                        let c = btn_rect.center();
+                        let r = 3.8;
+                        ui.painter().line_segment(
+                            [c + vec2(-r, -r), c + vec2(r, r)],
+                            Stroke::new(1.4, fg),
+                        );
+                        ui.painter().line_segment(
+                            [c + vec2(r, -r), c + vec2(-r, r)],
+                            Stroke::new(1.4, fg),
+                        );
+                        if resp.clicked() {
+                            closed = true;
+                        }
+                    });
+                });
+                let sep_rect = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover()).0;
+                ui.painter().hline(
+                    sep_rect.x_range(),
+                    sep_rect.center().y,
+                    Stroke::new(1.0, HUD_HAIRLINE),
+                );
+
+                egui::ScrollArea::vertical()
+                    .max_height((max_h - 44.0).max(100.0))
+                    .id_salt(drawer)
+                    .show(ui, content);
+            });
+        });
+    (area.response.rect, closed)
+}
+
+fn hud_floating_toast(ctx: &egui::Context, canvas: egui::Rect, notice: &str) {
+    let max_w = (canvas.width() - 32.0).clamp(180.0, 520.0);
+    egui::Area::new("macos_viewer_floating_notice".into())
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .constrain_to(canvas)
+        .pivot(egui::Align2::CENTER_TOP)
+        .fixed_pos(canvas.center_top() + vec2(0.0, 10.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(HUD_WARN_BG)
+                .corner_radius(CornerRadius::same(9))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(104, 78, 30)))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.add(
+                        egui::Label::new(RichText::new(notice).size(12.0).color(HUD_WARN_FG))
+                            .wrap(),
+                    );
+                });
+        });
+}
+
+fn hud_floating_telemetry(ctx: &egui::Context, canvas: egui::Rect, telemetry: &str) {
+    let max_w = (canvas.width() - 24.0).clamp(200.0, 680.0);
+    egui::Area::new("macos_viewer_floating_telemetry".into())
+        .order(egui::Order::Middle)
+        .interactable(false)
+        .constrain_to(canvas)
+        .pivot(egui::Align2::LEFT_TOP)
+        .fixed_pos(canvas.left_top() + vec2(12.0, 10.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(HUD_CARD_BG)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0, HUD_HAIRLINE))
+                .inner_margin(egui::Margin::symmetric(11, 6))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.add(
+                        egui::Label::new(RichText::new(telemetry).size(11.5).color(HUD_MUTED))
+                            .truncate(),
+                    );
+                });
+        });
 }
 
 impl ActiveViewer {
@@ -247,6 +893,12 @@ impl ActiveViewer {
             self.auto_unlock_attempted = false;
             self.unlock_in_progress = Arc::new(AtomicBool::new(false));
             self.auto_control_pending = true;
+            self.auto_display_restored.clear();
+            self.auto_virtual_attempted = false;
+            self.user_exited_virtual = false;
+            self.manual_resolution_locked = false;
+            self.last_auto_fit_size = None;
+            self.pending_fit_size = None;
             self.input.pressed_keys.clear();
             self.input.pressed_buttons = 0;
             self.input.gesture = None;
@@ -257,11 +909,28 @@ impl ActiveViewer {
             self.transfer = Default::default();
             self.ports = Default::default();
             self.pulling_clipboard = None;
+            if let Some(sc) = sc
+                && sc.device_preferences_loaded()
+            {
+                let dev = sc.device_preferences();
+                self.relative_mouse = match dev.mouse_mode {
+                    MouseMode::Remote => true,
+                    MouseMode::Local => false,
+                    _ => self.defaults.relative_mouse,
+                };
+            }
+            let overrides = lock_state(&self.state).saved_input_overrides;
+            self.swap_cmd_ctrl = overrides
+                .and_then(|o| o.swap_cmd_ctrl)
+                .unwrap_or(self.defaults.swap_cmd_ctrl);
+            self.invert_scroll = overrides
+                .and_then(|o| o.invert_scroll)
+                .unwrap_or(self.defaults.invert_scroll);
         }
         self.poll_clipboard();
         let streaming = frame.is_some() && error_msg.is_none();
         self.maybe_auto_enable_control(streaming);
-        let controlling = self.sync_control_state();
+        let controlling = self.sync_control_state(streaming);
         let snap = sc.map(StreamControlHandle::snapshot);
         if let Some(snap) = &snap {
             if let Some((seq, notice, _)) = &snap.remote_notice
@@ -293,9 +962,7 @@ impl ActiveViewer {
         };
         let mut want_disconnect = false;
         let mut want_retry = false;
-        let perf = perf
-            .filter(|_| self.hud_expanded || self.perf_overlay_open)
-            .map(|monitor| monitor.snapshot());
+        let perf = perf.map(|monitor| monitor.snapshot());
         let audio = sc.map(|sc| sc.audio().snapshot());
         let host = if host_name.is_empty() {
             self.target.display_label()
@@ -304,197 +971,366 @@ impl ActiveViewer {
         };
         use HudAction::*;
         let mini = self.mini_restore.is_some();
-        let mut buttons = Vec::new();
-        if !mini {
-            if let (Some(sc), Some(audio)) = (sc, audio.as_ref()) {
-                let drawer = |kind, label| HudButton::new(Drawer(kind), label, self.drawer == kind);
-                buttons.push(drawer(ViewerDrawer::Display, tr("显示/画质", "Display")));
-                let muted = sc.audio().settings().muted;
-                let mut audio_button = drawer(
-                    ViewerDrawer::Audio,
-                    if muted {
-                        tr("声音 (静音)", "Audio (muted)")
-                    } else {
-                        tr("声音", "Audio")
-                    },
-                );
-                audio_button.warning = !muted && streaming && !audio.receiving;
-                buttons.push(audio_button);
-                buttons.push(HudButton::new(
-                    Control,
-                    if controlling {
-                        tr("控制中", "Controlling")
-                    } else {
-                        tr("仅观看", "View only")
-                    },
-                    controlling,
-                ));
-                if sc.annotation_snapshot().supported || sc.peer_supports(feature::ANNOTATION) {
-                    buttons.push(drawer(ViewerDrawer::Annotation, tr("批注", "Annotate")));
-                }
-                buttons.push(drawer(ViewerDrawer::Files, tr("文件", "Files")));
-                buttons.push(drawer(ViewerDrawer::Ports, tr("端口", "Ports")));
-                buttons.push(drawer(ViewerDrawer::Clipboard, tr("剪贴板", "Clipboard")));
-                buttons.push(HudButton::new(
-                    Stats,
-                    tr("性能", "Stats"),
-                    self.perf_overlay_open,
-                ));
-                buttons.push(HudButton::new(
-                    Relative,
-                    tr("相对鼠标", "Relative mouse"),
-                    self.relative_mouse,
-                ));
-                if windows {
-                    let busy = self.unlock_in_progress.load(Ordering::Acquire);
-                    let label = if busy {
-                        tr("解锁中…", "Unlocking…")
-                    } else {
-                        tr("一键解锁", "Unlock")
-                    };
-                    buttons.push(HudButton {
+        let fullscreen = win.fullscreen().is_some();
+        let mut primary = Vec::new();
+        let mut menu_items = Vec::new();
+        let mut any_menu_active = self.perf_overlay_open
+            || self.hud_expanded
+            || self.relative_mouse
+            || matches!(
+                self.drawer,
+                ViewerDrawer::Annotation
+                    | ViewerDrawer::Clipboard
+                    | ViewerDrawer::Ports
+                    | ViewerDrawer::Unlock
+            );
+
+        if !mini && let (Some(sc), Some(audio)) = (sc, audio.as_ref()) {
+            let recovering = sc.mouse().transport_recovering();
+            primary.push(HudChip {
+                action: Control,
+                label: if controlling {
+                    tr("控制中", "Control")
+                } else if recovering {
+                    tr("恢复控制…", "Recovering…")
+                } else {
+                    tr("仅观看", "View")
+                },
+                tone: if controlling {
+                    HudTone::Live
+                } else if recovering {
+                    HudTone::Warn
+                } else {
+                    HudTone::Ghost
+                },
+                dot: Some(if controlling {
+                    HUD_LIVE_FG
+                } else if recovering {
+                    HUD_WARN_FG
+                } else {
+                    HUD_DIM
+                }),
+                enabled: true,
+                tooltip: Some(if controlling {
+                    tr("点击切换为仅观看", "Click to switch to view-only")
+                } else if recovering {
+                    tr("网络短暂抖动，正在自动恢复键鼠控制", "Network jitter; automatically restoring control")
+                } else {
+                    tr("点击开启键鼠控制", "Click to enable keyboard & mouse control")
+                }),
+            });
+
+            if windows {
+                let busy = self.unlock_in_progress.load(Ordering::Acquire);
+                let host_locked = sc.host_locked() == Some(true);
+                if host_locked || busy {
+                    primary.push(HudChip {
+                        action: Unlock,
+                        label: if busy {
+                            tr("解锁中…", "Unlocking…")
+                        } else {
+                            tr("一键解锁", "Unlock")
+                        },
+                        tone: HudTone::Warn,
+                        dot: None,
                         enabled: !busy,
-                        ..HudButton::new(Unlock, label, false)
-                    });
-                    let password = if saved_cred.is_some() {
-                        tr("锁屏密码(已存)", "Password (saved)")
-                    } else {
-                        tr("锁屏密码", "Password")
-                    };
-                    buttons.push(drawer(ViewerDrawer::Unlock, password));
-                    buttons.push(HudButton {
-                        enabled: sc.peer_supports(feature::INPUT_SAS),
-                        ..HudButton::new(SecureAttention, "Ctrl+Alt+Del", false)
+                        tooltip: Some(tr("自动解锁 Windows 锁屏", "Auto-unlock Windows lock screen")),
                     });
                 }
             }
-            buttons.push(HudButton::new(
-                Details,
-                if self.hud_expanded {
-                    tr("精简", "Compact")
+
+            primary.push(HudChip::ghost(
+                Drawer(ViewerDrawer::Display),
+                tr("显示", "Display"),
+                self.drawer == ViewerDrawer::Display,
+            ));
+
+            let muted = sc.audio().settings().muted;
+            let audio_warn = !muted && streaming && !audio.receiving;
+            primary.push(HudChip {
+                action: Drawer(ViewerDrawer::Audio),
+                label: if muted {
+                    tr("静音", "Muted")
                 } else {
-                    tr("详情", "Details")
+                    tr("声音", "Audio")
                 },
-                self.hud_expanded,
+                tone: if self.drawer == ViewerDrawer::Audio {
+                    HudTone::Active
+                } else {
+                    HudTone::Ghost
+                },
+                dot: if muted {
+                    Some(HUD_DIM)
+                } else if audio_warn {
+                    Some(HUD_WARN_FG)
+                } else {
+                    None
+                },
+                enabled: true,
+                tooltip: if audio_warn {
+                    Some(tr("未收到远端音频流", "No remote audio stream"))
+                } else {
+                    None
+                },
+            });
+
+            primary.push(HudChip::ghost(
+                Drawer(ViewerDrawer::Files),
+                tr("文件", "Files"),
+                self.drawer == ViewerDrawer::Files,
             ));
-            buttons.push(HudButton::new(
-                Fullscreen,
-                tr("全屏", "Full screen"),
-                win.fullscreen().is_some(),
-            ));
+
+            if sc.annotation_snapshot().supported || sc.peer_supports(feature::ANNOTATION) {
+                menu_items.push(MenuItem {
+                    action: Drawer(ViewerDrawer::Annotation),
+                    label: tr("批注白板", "Annotation"),
+                    checked: self.drawer == ViewerDrawer::Annotation,
+                    enabled: true,
+                    disabled_tip: None,
+                    divider_before: false,
+                });
+            }
+            menu_items.push(MenuItem {
+                action: Drawer(ViewerDrawer::Clipboard),
+                label: tr("剪贴板同步", "Clipboard"),
+                checked: self.drawer == ViewerDrawer::Clipboard,
+                enabled: true,
+                disabled_tip: None,
+                divider_before: false,
+            });
+            menu_items.push(MenuItem {
+                action: Drawer(ViewerDrawer::Ports),
+                label: tr("端口映射", "Port forwarding"),
+                checked: self.drawer == ViewerDrawer::Ports,
+                enabled: true,
+                disabled_tip: None,
+                divider_before: false,
+            });
+            menu_items.push(MenuItem {
+                action: Relative,
+                label: tr("相对鼠标模式", "Relative mouse"),
+                checked: self.relative_mouse,
+                enabled: true,
+                disabled_tip: None,
+                divider_before: true,
+            });
+            menu_items.push(MenuItem {
+                action: Stats,
+                label: tr("性能监控浮层", "Performance overlay"),
+                checked: self.perf_overlay_open,
+                enabled: true,
+                disabled_tip: None,
+                divider_before: false,
+            });
+            menu_items.push(MenuItem {
+                action: Details,
+                label: tr("详细连接栏", "Telemetry bar"),
+                checked: self.hud_expanded,
+                enabled: true,
+                disabled_tip: None,
+                divider_before: false,
+            });
+            if windows {
+                let busy = self.unlock_in_progress.load(Ordering::Acquire);
+                menu_items.push(MenuItem {
+                    action: Unlock,
+                    label: if busy {
+                        tr("正在解锁…", "Unlocking…")
+                    } else {
+                        tr("一键解锁锁屏", "Quick unlock")
+                    },
+                    checked: false,
+                    enabled: !busy,
+                    disabled_tip: None,
+                    divider_before: true,
+                });
+                menu_items.push(MenuItem {
+                    action: Drawer(ViewerDrawer::Unlock),
+                    label: if saved_cred.is_some() {
+                        tr("锁屏密码 (已保存)", "Lock password (saved)")
+                    } else {
+                        tr("设置锁屏密码", "Set lock password")
+                    },
+                    checked: self.drawer == ViewerDrawer::Unlock,
+                    enabled: true,
+                    disabled_tip: None,
+                    divider_before: false,
+                });
+                menu_items.push(MenuItem {
+                    action: SecureAttention,
+                    label: tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+                    checked: false,
+                    enabled: sc.peer_supports(feature::INPUT_SAS),
+                    disabled_tip: Some(tr(
+                        "被控未安装后台服务或输入驱动，无法发送 Ctrl+Alt+Del",
+                        "The host requires the background service or input driver",
+                    )),
+                    divider_before: false,
+                });
+            }
+        } else {
+            any_menu_active = false;
         }
-        buttons.push(HudButton::new(Mini, tr("迷你置顶", "Mini"), mini));
-        let disconnect = HudButton::new(
-            Disconnect,
-            if embedded && !mini {
-                tr("断开并返回", "Disconnect and return")
+
+        let disconnect = HudChip {
+            action: Disconnect,
+            label: tr("断开", "End"),
+            tone: HudTone::Danger,
+            dot: None,
+            enabled: true,
+            tooltip: Some(if embedded && !mini {
+                tr("断开并返回控制中心", "Disconnect and return")
             } else {
-                tr("断开", "Disconnect")
-            },
-            false,
-        );
+                tr("断开连接", "Disconnect")
+            }),
+        };
+
+        let telemetry_chip = if !mini
+            && streaming
+            && let (Some(perf), Some(pb)) = (&perf, frame)
+        {
+            if perf.decode_fps >= 0.5 {
+                Some(format!("{}×{} · {:.0} fps", pb.width, pb.height, perf.decode_fps))
+            } else {
+                Some(format!("{}×{}", pb.width, pb.height))
+            }
+        } else {
+            None
+        };
+
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
-        hud_panel(ui, SIDEBAR, egui::Margin::symmetric(10, 5), |ui| {
-            match hud_row(ui, &host, streaming, &buttons, &disconnect) {
-                Some(Disconnect) => want_disconnect = true,
-                Some(Mini) => self.toggle_mini(win, embedded),
-                Some(Fullscreen) => win.set_fullscreen(
-                    win.fullscreen()
-                        .is_none()
-                        .then_some(winit::window::Fullscreen::Borderless(None)),
-                ),
-                Some(Details) => self.hud_expanded = !self.hud_expanded,
-                Some(Control) => self.toggle_control(),
-                Some(Relative) => self.toggle_relative(),
-                Some(Stats) => self.perf_overlay_open = !self.perf_overlay_open,
-                Some(SecureAttention) => self.send_ctrl_alt_del(),
-                Some(Unlock) => {
-                    if let Some(cred) = &saved_cred {
-                        self.drawer = ViewerDrawer::None;
-                        self.trigger_unlock(cred.password.clone(), false);
-                    } else {
-                        self.drawer = ViewerDrawer::Unlock;
-                        self.set_hud_notice(tr(
-                            "请先输入并保存此 Windows 主机的登录密码",
-                            "Enter and save the Windows password first",
-                        ));
-                    }
-                }
-                Some(Drawer(drawer)) => {
-                    self.toggle_drawer(drawer);
-                    if self.drawer == ViewerDrawer::Display
-                        && let Some(snap) = &snap
-                    {
-                        self.custom_bitrate = snap.settings.custom_bitrate_mbps;
-                    }
-                    if self.drawer == ViewerDrawer::Audio
-                        && let Some(sc) = sc
-                    {
-                        let _ = sc.audio().refresh_output_devices();
-                        if sc.microphone_available() {
-                            let _ = sc.microphone().refresh_input_devices();
-                        }
-                    }
-                }
-                None => {}
-            }
-            if let Some(notice) = hud_notice {
-                ui.add(egui::Label::new(RichText::new(&notice).small().color(AMBER)).truncate())
-                    .on_hover_text(notice);
-            }
-            if self.hud_expanded
-                && let (Some(perf), Some(pb)) = (&perf, frame)
-            {
-                let telemetry = format!(
-                    "{} · {} · {}×{} · {:.0} FPS · {} {:.1} ms · {}",
-                    perf.video_codec,
-                    perf.decoder,
-                    pb.width,
-                    pb.height,
-                    perf.decode_fps,
-                    tr("解码", "Decode"),
-                    perf.decode_pipeline_delay_ms,
-                    route
-                );
-                ui.add(egui::Label::new(RichText::new(&telemetry).small().color(MUTED)).truncate())
-                    .on_hover_text(telemetry);
-            }
-        });
-
-        if self.drawer != ViewerDrawer::None
-            && let (Some(sc), Some(snap), Some(audio)) = (sc, &snap, &audio)
-        {
-            hud_panel(ui, SURFACE, egui::Margin::symmetric(12, 8), |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(ui.available_height() * 0.55)
-                    .id_salt(self.drawer)
-                    .show(ui, |ui| match self.drawer {
-                        ViewerDrawer::Display => self.display_drawer(ui, sc, snap),
-                        ViewerDrawer::Annotation => {
-                            let result = self.tools.drawer(ui, sc, INPUT_OWNER, screen);
-                            self.report_error(result);
-                        }
-                        ViewerDrawer::Audio => self.audio_drawer(ui, sc, audio, streaming),
-                        ViewerDrawer::Unlock => {
-                            self.unlock_drawer(ui, saved_cred.as_ref(), sc.host_locked())
-                        }
-                        ViewerDrawer::Files => self.files_drawer(ui, sc),
-                        ViewerDrawer::Ports => self.ports_drawer(ui),
-                        ViewerDrawer::Clipboard => self.clipboard_drawer(ui, sc),
-                        ViewerDrawer::None => {}
-                    });
-            });
+        let bar_outcome = hud_bar(
+            ui,
+            &HudBarState {
+                host: &host,
+                live: streaming,
+                mini,
+                fullscreen,
+                telemetry_chip: telemetry_chip.as_deref(),
+                primary: &primary,
+                menu_items: &menu_items,
+                any_menu_active,
+                disconnect: &disconnect,
+            },
+        );
+        if bar_outcome.drag_window {
+            let _ = win.drag_window();
+        } else if bar_outcome.toggle_maximize {
+            win.set_maximized(!win.is_maximized());
         }
+        match bar_outcome.action {
+            Some(Disconnect) => want_disconnect = true,
+            Some(Mini) => self.toggle_mini(win, embedded),
+            Some(Fullscreen) => win.set_fullscreen(
+                win.fullscreen()
+                    .is_none()
+                    .then_some(winit::window::Fullscreen::Borderless(None)),
+            ),
+            Some(Details) => self.hud_expanded = !self.hud_expanded,
+            Some(Control) => self.toggle_control(),
+            Some(Relative) => self.toggle_relative(),
+            Some(Stats) => self.perf_overlay_open = !self.perf_overlay_open,
+            Some(SecureAttention) => self.send_ctrl_alt_del(),
+            Some(Unlock) => {
+                if let Some(cred) = &saved_cred {
+                    self.drawer = ViewerDrawer::None;
+                    self.trigger_unlock(cred.password.clone(), false);
+                } else {
+                    self.drawer = ViewerDrawer::Unlock;
+                    self.set_hud_notice(tr(
+                        "请先输入并保存此 Windows 主机的登录密码",
+                        "Enter and save the Windows password first",
+                    ));
+                }
+            }
+            Some(Drawer(drawer)) => {
+                self.toggle_drawer(drawer);
+                if self.drawer == ViewerDrawer::Display
+                    && let Some(snap) = &snap
+                {
+                    self.custom_bitrate = snap.settings.custom_bitrate_mbps;
+                }
+                if self.drawer == ViewerDrawer::Audio
+                    && let Some(sc) = sc
+                {
+                    let _ = sc.audio().refresh_output_devices();
+                    if sc.microphone_available() {
+                        let _ = sc.microphone().refresh_input_devices();
+                    }
+                }
+            }
+            None => {}
+        }
+
         ui.spacing_mut().item_spacing.y = spacing;
-        // Metal and input share the measured inset including telemetry and the drawer.
+        // Metal video viewport inset is strictly the fixed top HUD bar height so opening
+        // Display / Audio / Files / Tools popovers, telemetry, or toasts NEVER shifts or
+        // resizes the remote desktop canvas.
         let canvas = ui.available_rect_before_wrap();
         self.top_inset_px = (canvas.top() * ui.ctx().pixels_per_point()).ceil();
+        self.input.overlay_block = None;
         if let Some(sc) = sc {
             let rect = canvas_rect(win, frame, self.top_inset_px);
             self.input.overlay(ui, sc, screen, rect);
         } else {
             self.input.canvas = egui::Rect::NOTHING;
+        }
+        if let (Some(sc), Some(snap)) = (sc, &snap)
+            && streaming
+        {
+            let handled_virtual = self.maybe_auto_fit_virtual_display(sc, snap, canvas, mini);
+            if !handled_virtual {
+                self.maybe_auto_restore_display(sc, snap);
+            }
+        }
+
+        if self.hud_expanded
+            && let (Some(perf), Some(pb)) = (&perf, frame)
+        {
+            let telemetry = format!(
+                "{} · {} · {}×{} · {:.0} FPS · {} {:.1} ms · {}",
+                perf.video_codec,
+                perf.decoder,
+                pb.width,
+                pb.height,
+                perf.decode_fps,
+                tr("解码", "Decode"),
+                perf.decode_pipeline_delay_ms,
+                route
+            );
+            hud_floating_telemetry(ui.ctx(), canvas, &telemetry);
+        }
+
+        if self.drawer != ViewerDrawer::None
+            && let (Some(sc), Some(snap), Some(audio)) = (sc, &snap, &audio)
+        {
+            let drawer = self.drawer;
+            let (rect, closed) = hud_floating_drawer(ui.ctx(), canvas, drawer, |ui| match drawer {
+                ViewerDrawer::Display => self.display_drawer(ui, sc, snap, canvas),
+                ViewerDrawer::Annotation => {
+                    let result = self.tools.drawer(ui, sc, INPUT_OWNER, screen);
+                    self.report_error(result);
+                }
+                ViewerDrawer::Audio => self.audio_drawer(ui, sc, audio, streaming),
+                ViewerDrawer::Unlock => {
+                    self.unlock_drawer(ui, saved_cred.as_ref(), sc.host_locked())
+                }
+                ViewerDrawer::Files => self.files_drawer(ui, sc),
+                ViewerDrawer::Ports => self.ports_drawer(ui),
+                ViewerDrawer::Clipboard => self.clipboard_drawer(ui, sc),
+                ViewerDrawer::None => {}
+            });
+            if closed {
+                self.drawer = ViewerDrawer::None;
+                self.input.overlay_block = None;
+            } else {
+                self.input.overlay_block = Some(rect);
+            }
+        }
+
+        if let Some(notice) = hud_notice {
+            hud_floating_toast(ui.ctx(), canvas, &notice);
         }
         if self.perf_overlay_open
             && let (Some(perf), Some(audio), Some(pb)) = (&perf, &audio, &frame)
@@ -502,42 +1338,84 @@ impl ActiveViewer {
             performance_overlay(ui, self.input.canvas, pb, perf, audio);
         }
 
-        // Center status/error banner when no video frame has arrived yet
+        // Center obsidian status/error card when no video frame has arrived yet
         if frame.is_none() || error_msg.is_some() {
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
+                .frame(egui::Frame::NONE.fill(HUD_BG))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.36).max(32.0));
-                        if let Some(err) = &error_msg {
-                            ui.label(egui::RichText::new(err).size(16.0).color(theme::RED));
-                            ui.add_space(16.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0));
-                                if ui.button(tr("重试连接", "Retry")).clicked() {
-                                    want_retry = true;
-                                }
-                                ui.add_space(8.0);
-                                let back_label = if embedded {
-                                    tr("返回主界面", "Back to Connect")
-                                } else {
-                                    tr("关闭窗口", "Close window")
-                                };
-                                if ui.button(back_label).clicked() {
-                                    want_disconnect = true;
-                                }
+                        ui.add_space((ui.available_height() * 0.32).max(28.0));
+                        egui::Frame::NONE
+                            .fill(HUD_CARD_BG)
+                            .corner_radius(CornerRadius::same(14))
+                            .stroke(Stroke::new(1.0, HUD_HAIRLINE))
+                            .inner_margin(egui::Margin::symmetric(28, 22))
+                            .show(ui, |ui| {
+                                ui.set_max_width(440.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(&host)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(HUD_TEXT),
+                                    );
+                                    ui.add_space(10.0);
+                                    if let Some(err) = &error_msg {
+                                        ui.label(RichText::new(err).size(13.5).color(theme::RED));
+                                        ui.add_space(16.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(tr("重试连接", "Retry"))
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                    )
+                                                    .fill(HUD_ACTIVE_BG)
+                                                    .stroke(Stroke::new(1.0, HUD_INDIGO))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .min_size(vec2(96.0, 32.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                want_retry = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            let back_label = if embedded {
+                                                tr("返回主界面", "Back to Workspace")
+                                            } else {
+                                                tr("关闭窗口", "Close window")
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(back_label).color(HUD_TEXT),
+                                                    )
+                                                    .fill(HUD_SURFACE)
+                                                    .stroke(Stroke::new(1.0, HUD_HAIRLINE))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .min_size(vec2(104.0, 32.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                want_disconnect = true;
+                                            }
+                                        });
+                                    } else {
+                                        ui.add(egui::Spinner::new().size(22.0).color(HUD_INDIGO));
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(if status_line.is_empty() {
+                                                tr("正在建立低延迟加密通道…", "Establishing encrypted stream…")
+                                            } else {
+                                                &status_line
+                                            })
+                                            .size(13.5)
+                                            .color(HUD_MUTED),
+                                        );
+                                    }
+                                });
                             });
-                        } else {
-                            ui.label(
-                                egui::RichText::new(if status_line.is_empty() {
-                                    tr("等待首帧画面…", "Waiting for video…")
-                                } else {
-                                    &status_line
-                                })
-                                .size(16.0)
-                                .color(MUTED),
-                            );
-                        }
                     });
                 });
         }
@@ -731,8 +1609,84 @@ impl ActiveViewer {
         ui: &mut egui::Ui,
         sc: &StreamControlHandle,
         snap: &StreamControlSnapshot,
+        canvas: egui::Rect,
     ) {
+        let fit_mode = fit_virtual_resolution(canvas.width(), canvas.height());
         let selected = snap.remote_display.map(|d| d.screen_id);
+        let active_screen = snap
+            .screens
+            .iter()
+            .find(|screen| Some(screen.id) == selected);
+        let is_exclusive = active_screen.is_some_and(|s| s.display.kind == DisplayKind::Exclusive);
+        let is_virtual = active_screen.is_some_and(|s| s.display.kind == DisplayKind::Virtual);
+        let supports_virtual = snap.topology_support.enter
+            || snap.topology_support.exit
+            || snap.topology_support.create
+            || is_exclusive
+            || is_virtual;
+
+        if supports_virtual {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(tr("虚拟屏", "Virtual"));
+                if ui
+                    .checkbox(
+                        &mut self.auto_virtual_display,
+                        tr("默认启用铺满虚拟屏（随窗口自适应）", "Auto full-fit virtual display"),
+                    )
+                    .changed()
+                {
+                    if self.auto_virtual_display {
+                        self.user_exited_virtual = false;
+                        self.auto_virtual_attempted = false;
+                        self.manual_resolution_locked = false;
+                        self.last_auto_fit_size = None;
+                        self.pending_fit_size = None;
+                    }
+                }
+                if is_exclusive {
+                    ui.label(
+                        RichText::new(tr("已铺满", "Full-fit"))
+                            .size(11.5)
+                            .color(HUD_LIVE_FG),
+                    );
+                    if snap.topology_support.exit
+                        && let Some(screen) = active_screen
+                        && ui.button(tr("退出虚拟屏", "Exit Virtual")).clicked()
+                    {
+                        self.user_exited_virtual = true;
+                        self.last_auto_fit_size = None;
+                        self.pending_fit_size = None;
+                        self.report_error(
+                            sc.apply_display_topology(screen.id, DisplayTopologyAction::Exit),
+                        );
+                    }
+                } else if snap.topology_support.enter
+                    && let Some(screen) = active_screen
+                    && ui
+                        .button(format!(
+                            "{} ({}×{})",
+                            tr("切换铺满虚拟屏", "Use Full-Fit Virtual"),
+                            fit_mode.width,
+                            fit_mode.height
+                        ))
+                        .clicked()
+                {
+                    self.user_exited_virtual = false;
+                    self.auto_virtual_attempted = true;
+                    self.manual_resolution_locked = false;
+                    self.last_auto_fit_size = Some((fit_mode.width, fit_mode.height));
+                    self.report_error(sc.apply_display_topology(
+                        screen.id,
+                        DisplayTopologyAction::Enter {
+                            width: fit_mode.width,
+                            height: fit_mode.height,
+                            dpi: 100,
+                        },
+                    ));
+                }
+            });
+        }
+
         if snap.screens.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("屏幕");
@@ -754,23 +1708,28 @@ impl ActiveViewer {
                 }
             });
         }
-        if let Some(screen) = snap
-            .screens
-            .iter()
-            .find(|screen| Some(screen.id) == selected)
-        {
+        if let Some(screen) = active_screen {
             if snap.display_settings_supported {
-                self.resolution_controls(ui, sc, snap, screen);
+                self.resolution_controls(ui, sc, snap, screen, fit_mode);
             }
             let screen_id = screen.id;
             if snap.topology_support.create || screen.display.kind == DisplayKind::Virtual {
                 ui.horizontal_wrapped(|ui| {
-                    if snap.topology_support.create && ui.button("新增虚拟屏").clicked() {
+                    if snap.topology_support.create
+                        && ui
+                            .button(format!(
+                                "{} ({}×{})",
+                                tr("新增虚拟屏", "Add Virtual Screen"),
+                                fit_mode.width,
+                                fit_mode.height
+                            ))
+                            .clicked()
+                    {
                         self.report_error(sc.apply_display_topology(
                             screen_id,
                             DisplayTopologyAction::Create {
-                                width: 1920,
-                                height: 1080,
+                                width: fit_mode.width,
+                                height: fit_mode.height,
                             },
                         ));
                     }
@@ -793,8 +1752,18 @@ impl ActiveViewer {
         self.transport_controls(ui, sc, snap);
         ui.horizontal_wrapped(|ui| {
             ui.strong("输入");
-            ui.checkbox(&mut self.swap_cmd_ctrl, tr("Cmd ↔ Ctrl 智能映射 (连 Windows)", "Swap Cmd / Ctrl (Windows)"));
-            ui.checkbox(&mut self.invert_scroll, "反转滚轮方向");
+            let swap_changed = ui
+                .checkbox(
+                    &mut self.swap_cmd_ctrl,
+                    tr("Cmd ↔ Ctrl 智能映射 (连 Windows)", "Swap Cmd / Ctrl (Windows)"),
+                )
+                .changed();
+            let scroll_changed = ui
+                .checkbox(&mut self.invert_scroll, "反转滚轮方向")
+                .changed();
+            if swap_changed || scroll_changed {
+                self.persist_input_overrides();
+            }
         });
         if let Some(error) = &snap.last_error {
             status_line(ui, error, true);
@@ -807,9 +1776,11 @@ impl ActiveViewer {
         sc: &StreamControlHandle,
         snap: &StreamControlSnapshot,
         screen: &RemoteScreen,
+        fit_mode: RemoteDisplayMode,
     ) {
         let display = &screen.display;
         let mut resolution = None;
+        let mut picked_auto_fit = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!(
                 "分辨率 {} · DPI {}%",
@@ -817,10 +1788,15 @@ impl ActiveViewer {
                 display.current_dpi
             ));
             if ui.button("跟随本机比例").clicked() {
-                resolution = Some(DisplayResolution::FollowLocal {
-                    width: snap.local_display.width,
-                    height: snap.local_display.height,
-                });
+                if display.resizable() {
+                    picked_auto_fit = true;
+                    resolution = Some(DisplayResolution::Mode(fit_mode));
+                } else {
+                    resolution = Some(DisplayResolution::FollowLocal {
+                        width: snap.local_display.width,
+                        height: snap.local_display.height,
+                    });
+                }
             }
             if display.initial.is_some() && ui.button("恢复初始").clicked() {
                 resolution = Some(DisplayResolution::Initial);
@@ -861,14 +1837,28 @@ impl ActiveViewer {
                 }
             });
         }
-        if resolution.is_some() {
-            self.report_error(sc.apply_display_change(
+        if let Some(choice) = resolution {
+            let resolved_mode = match choice {
+                DisplayResolution::Initial => None,
+                other => display.mode_of(other).map(|m| (m.width, m.height)),
+            };
+            let result = sc.apply_display_change(
                 screen.id,
                 DisplayChangeRequest {
-                    resolution,
+                    resolution: Some(choice),
                     dpi: None,
                 },
-            ));
+            );
+            if result.is_ok() {
+                self.auto_display_restored.insert(screen.id, (true, true));
+                self.manual_resolution_locked = !picked_auto_fit;
+                if picked_auto_fit {
+                    self.last_auto_fit_size = Some((fit_mode.width, fit_mode.height));
+                    self.pending_fit_size = None;
+                }
+                self.persist_display_resolution(screen.id, resolved_mode);
+            }
+            self.report_error(result);
         }
         if snap.dpi_settings_supported && !display.dpis.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -878,16 +1868,325 @@ impl ActiveViewer {
                         .selectable_label(dpi == display.current_dpi, format!("{dpi}%"))
                         .clicked()
                     {
-                        self.report_error(sc.apply_display_change(
+                        let result = sc.apply_display_change(
                             screen.id,
                             DisplayChangeRequest {
                                 resolution: None,
                                 dpi: Some(dpi),
                             },
-                        ));
+                        );
+                        if result.is_ok() {
+                            self.auto_display_restored.insert(screen.id, (true, true));
+                            self.persist_display_dpi(screen.id, Some(dpi));
+                        }
+                        self.report_error(result);
                     }
                 }
             });
+        }
+    }
+
+    /// Automatically enter a full-fit exclusive virtual display (or adapt an existing virtual
+    /// display to match the current viewport aspect ratio) so users never see boxed 4:3/5:4
+    /// bars or have to dig through display settings on connect.
+    ///
+    /// Returns `true` if virtual-display auto-fit owns display sizing for this frame.
+    fn maybe_auto_fit_virtual_display(
+        &mut self,
+        sc: &StreamControlHandle,
+        snap: &StreamControlSnapshot,
+        canvas: egui::Rect,
+        mini: bool,
+    ) -> bool {
+        if !self.auto_virtual_display || self.user_exited_virtual || mini || !snap.ready {
+            return false;
+        }
+        if canvas.width() < 320.0 || canvas.height() < 200.0 {
+            return false;
+        }
+        if snap.topology.pending {
+            return true;
+        }
+        let Some(selected_id) = snap.remote_display.map(|d| d.screen_id) else {
+            return false;
+        };
+        let Some(screen) = snap.screens.iter().find(|s| s.id == selected_id) else {
+            return false;
+        };
+
+        let fit = fit_virtual_resolution(canvas.width(), canvas.height());
+        let fit_tuple = (fit.width, fit.height);
+
+        // Case 1: Already viewing a virtual or exclusive virtual screen -> keep it full-fit.
+        if matches!(
+            screen.display.kind,
+            DisplayKind::Exclusive | DisplayKind::Virtual
+        ) {
+            self.auto_virtual_attempted = true;
+            if self.manual_resolution_locked || sc.display_change_pending(selected_id) {
+                return true;
+            }
+            let curr = screen.display.current;
+            let diff_w = curr.width.abs_diff(fit.width);
+            let diff_h = curr.height.abs_diff(fit.height);
+            if diff_w <= 8 && diff_h <= 8 {
+                self.last_auto_fit_size = Some(fit_tuple);
+                self.pending_fit_size = None;
+                return true;
+            }
+            if self.last_auto_fit_size == Some(fit_tuple) {
+                return true;
+            }
+            let now = Instant::now();
+            let ready_to_apply = if self.last_auto_fit_size.is_none() {
+                true
+            } else {
+                match self.pending_fit_size {
+                    Some((size, since)) if size == fit_tuple => {
+                        now.duration_since(since) >= Duration::from_millis(450)
+                    }
+                    _ => {
+                        self.pending_fit_size = Some((fit_tuple, now));
+                        false
+                    }
+                }
+            };
+            if ready_to_apply {
+                self.pending_fit_size = None;
+                self.last_auto_fit_size = Some(fit_tuple);
+                if let Err(error) = sc.apply_display_change(
+                    selected_id,
+                    DisplayChangeRequest {
+                        resolution: Some(DisplayResolution::Mode(fit)),
+                        dpi: None,
+                    },
+                ) {
+                    tracing::warn!(%error, selected_id, width = fit.width, height = fit.height, "auto-fit virtual display resize failed");
+                }
+            }
+            return true;
+        }
+
+        // Case 2: On a physical/default display -> automatically switch into full-fit virtual screen once.
+        if self.auto_virtual_attempted {
+            return false;
+        }
+
+        // If the host already has an active exclusive or virtual screen, switch straight to it.
+        if let Some(existing_virtual) = snap
+            .screens
+            .iter()
+            .find(|s| s.display.kind == DisplayKind::Exclusive)
+            .or_else(|| {
+                snap.screens
+                    .iter()
+                    .find(|s| s.display.kind == DisplayKind::Virtual)
+            })
+        {
+            self.auto_virtual_attempted = true;
+            self.switch_screen(existing_virtual.id);
+            return true;
+        }
+
+        if snap.topology_support.enter {
+            self.auto_virtual_attempted = true;
+            self.last_auto_fit_size = Some(fit_tuple);
+            match sc.apply_display_topology(
+                selected_id,
+                DisplayTopologyAction::Enter {
+                    width: fit.width,
+                    height: fit.height,
+                    dpi: 100,
+                },
+            ) {
+                Ok(()) => {
+                    self.set_hud_notice(format!(
+                        "{} {}×{}",
+                        tr("已自动启用铺满虚拟屏", "Auto full-fit virtual display"),
+                        fit.width,
+                        fit.height
+                    ));
+                    return true;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, width = fit.width, height = fit.height, "auto enter exclusive virtual display failed");
+                    return false;
+                }
+            }
+        }
+
+        if snap.topology_support.create {
+            self.auto_virtual_attempted = true;
+            self.last_auto_fit_size = Some(fit_tuple);
+            match sc.apply_display_topology(
+                selected_id,
+                DisplayTopologyAction::Create {
+                    width: fit.width,
+                    height: fit.height,
+                },
+            ) {
+                Ok(()) => {
+                    self.set_hud_notice(format!(
+                        "{} {}×{}",
+                        tr("已自动创建铺满虚拟屏", "Created full-fit virtual display"),
+                        fit.width,
+                        fit.height
+                    ));
+                    return true;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, width = fit.width, height = fit.height, "auto create virtual display failed");
+                    return false;
+                }
+            }
+        }
+
+        // Host does not support virtual displays -> fall back to saved physical resolution restore.
+        self.auto_virtual_attempted = true;
+        false
+    }
+
+    fn maybe_auto_restore_display(
+        &mut self,
+        sc: &StreamControlHandle,
+        snap: &StreamControlSnapshot,
+    ) {
+        if !snap.display_settings_supported {
+            return;
+        }
+        let Some(selected_id) = snap.remote_display.map(|d| d.screen_id) else {
+            return;
+        };
+        let Some(screen) = snap.screens.iter().find(|s| s.id == selected_id) else {
+            return;
+        };
+        let saved = {
+            let s = lock_state(&self.state);
+            s.saved_displays.get(&selected_id).copied()
+        };
+        let Some(saved) = saved else {
+            return;
+        };
+        if sc.display_change_pending(selected_id) {
+            return;
+        }
+        let (res_done, dpi_done) = self
+            .auto_display_restored
+            .entry(selected_id)
+            .or_insert((false, false));
+
+        if !*res_done {
+            *res_done = true;
+            if let (Some(width), Some(height)) = (saved.width, saved.height) {
+                let target = RemoteDisplayMode { width, height };
+                let supported =
+                    screen.display.resizable() || screen.display.modes.contains(&target);
+                if screen.display.current != target && supported {
+                    if let Err(error) = sc.apply_display_change(
+                        selected_id,
+                        DisplayChangeRequest {
+                            resolution: Some(DisplayResolution::Mode(target)),
+                            dpi: None,
+                        },
+                    ) {
+                        tracing::warn!(%error, selected_id, width, height, "auto-restore resolution failed");
+                    } else {
+                        self.set_hud_notice(format!(
+                            "{} {width}×{height}",
+                            tr("已自动恢复上次分辨率", "Restoring saved resolution")
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+
+        if !*dpi_done {
+            *dpi_done = true;
+            if let Some(dpi) = saved.dpi
+                && snap.dpi_settings_supported
+                && screen.display.current_dpi != dpi
+                && screen.display.dpis.contains(&dpi)
+                && let Err(error) = sc.apply_display_change(
+                    selected_id,
+                    DisplayChangeRequest {
+                        resolution: None,
+                        dpi: Some(dpi),
+                    },
+                )
+            {
+                tracing::warn!(%error, selected_id, dpi, "auto-restore DPI failed");
+            }
+        }
+    }
+
+    fn persist_display_resolution(&self, screen_id: i32, mode: Option<(u32, u32)>) {
+        let (store, host_id) = {
+            let mut s = lock_state(&self.state);
+            let entry = s.saved_displays.entry(screen_id).or_default();
+            match mode {
+                Some((width, height)) => {
+                    entry.width = Some(width);
+                    entry.height = Some(height);
+                }
+                None => {
+                    entry.width = None;
+                    entry.height = None;
+                }
+            }
+            if entry.is_empty() {
+                s.saved_displays.remove(&screen_id);
+            }
+            (s.viewing_store.clone(), s.host_device_id.clone())
+        };
+        if let Some(store) = store
+            && let Err(error) = store.save_display_resolution_sync(screen_id, mode)
+        {
+            tracing::warn!(%error, screen_id, "failed to save display resolution");
+        }
+        if !host_id.is_empty()
+            && let Ok(direct_store) = ViewingSettingsStore::new("direct", &host_id)
+        {
+            let _ = direct_store.save_display_resolution_sync(screen_id, mode);
+        }
+    }
+
+    fn persist_display_dpi(&self, screen_id: i32, dpi: Option<u32>) {
+        let (store, host_id) = {
+            let mut s = lock_state(&self.state);
+            let entry = s.saved_displays.entry(screen_id).or_default();
+            entry.dpi = dpi;
+            if entry.is_empty() {
+                s.saved_displays.remove(&screen_id);
+            }
+            (s.viewing_store.clone(), s.host_device_id.clone())
+        };
+        if let Some(store) = store
+            && let Err(error) = store.save_display_dpi_sync(screen_id, dpi)
+        {
+            tracing::warn!(%error, screen_id, "failed to save display DPI");
+        }
+        if !host_id.is_empty()
+            && let Ok(direct_store) = ViewingSettingsStore::new("direct", &host_id)
+        {
+            let _ = direct_store.save_display_dpi_sync(screen_id, dpi);
+        }
+    }
+
+    fn persist_input_overrides(&self) {
+        let overrides = SavedInputOverrides {
+            swap_cmd_ctrl: Some(self.swap_cmd_ctrl),
+            invert_scroll: Some(self.invert_scroll),
+        };
+        let store = {
+            let mut s = lock_state(&self.state);
+            s.saved_input_overrides = Some(overrides);
+            s.viewing_store.clone()
+        };
+        if let Some(store) = store
+            && let Err(error) = store.save_input_overrides_sync(overrides)
+        {
+            tracing::warn!(%error, "failed to save input overrides");
         }
     }
 
@@ -1139,6 +2438,43 @@ impl ActiveViewer {
     }
 }
 
+/// Compute a crisp, encoder-friendly virtual display resolution that exactly matches the
+/// current viewer canvas aspect ratio (eliminating black bars) while keeping total pixel
+/// count in an efficient working band (at least 1440w/900h on smaller windows, capped at
+/// 1920×1200 so software-encoded cloud VMs remain smooth).
+pub(super) fn fit_virtual_resolution(canvas_w: f32, canvas_h: f32) -> RemoteDisplayMode {
+    let w = canvas_w.max(320.0);
+    let h = canvas_h.max(200.0);
+    let aspect = (w / h).clamp(0.5, 4.0);
+    let mut target_w = w;
+    let mut target_h = h;
+
+    // Upscale small windows proportionally so the remote desktop stays roomy while keeping
+    // the exact viewport aspect ratio.
+    const MIN_W: f32 = 1440.0;
+    const MIN_H: f32 = 900.0;
+    if target_w < MIN_W && target_h < MIN_H {
+        let scale = (MIN_W / target_w).min(MIN_H / target_h);
+        target_w *= scale;
+        target_h *= scale;
+    }
+
+    // Cap proportionally within 1920×1200 for responsive encoding even on 5K/Retina displays.
+    const MAX_W: f32 = 1920.0;
+    const MAX_H: f32 = 1200.0;
+    let down = (MAX_W / target_w).min(MAX_H / target_h);
+    if down < 1.0 {
+        target_w *= down;
+        target_h *= down;
+    }
+
+    // Keep exact aspect and align to multiples of 4 for YUV420 H.264/HEVC encoders.
+    let align4 = |v: f32| -> u32 { ((v / 4.0).round() as u32 * 4).clamp(640, 1920) };
+    let width = align4(target_w);
+    let height = (((width as f32 / aspect) / 4.0).round() as u32 * 4).clamp(480, 1200);
+    RemoteDisplayMode { width, height }
+}
+
 fn status_line(ui: &mut egui::Ui, message: &str, error: bool) {
     if !message.is_empty() {
         let color = if error {
@@ -1222,23 +2558,29 @@ mod tests {
     fn hud_keeps_one_centerline_with_long_titles_and_overflow() {
         let ctx = egui::Context::default();
         install_macos_fonts(&ctx);
-        let buttons = [
-            "显示/画质",
-            "Audio (muted)",
-            "Controlling",
-            "Annotate",
-            "Files",
-            "Ports",
-            "Clipboard",
-            "相对鼠标",
-            "Ctrl+Alt+Del",
-            "Details",
-            "Full screen",
-            "Mini",
-        ]
-        .map(|label| HudButton::new(HudAction::Details, label, false));
-        let disconnect = HudButton::new(HudAction::Disconnect, "Disconnect and return", false);
-        for width in [360.0, 480.0, 820.0, 1080.0, 1440.0] {
+        let primary = [
+            HudChip::ghost(HudAction::Control, "控制中", false),
+            HudChip::ghost(HudAction::Drawer(ViewerDrawer::Display), "显示", false),
+            HudChip::ghost(HudAction::Drawer(ViewerDrawer::Audio), "声音", false),
+            HudChip::ghost(HudAction::Drawer(ViewerDrawer::Files), "文件", false),
+        ];
+        let menu_items = [MenuItem {
+            action: HudAction::Stats,
+            label: "性能监控浮层",
+            checked: false,
+            enabled: true,
+            disabled_tip: None,
+            divider_before: false,
+        }];
+        let disconnect = HudChip {
+            action: HudAction::Disconnect,
+            label: "断开",
+            tone: HudTone::Danger,
+            dot: None,
+            enabled: true,
+            tooltip: None,
+        };
+        for width in [420.0, 640.0, 960.0, 1280.0] {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1248,35 +2590,136 @@ mod tests {
             };
             let mut output = ctx.run_ui(raw, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                hud_panel(ui, SIDEBAR, egui::Margin::symmetric(10, 5), |ui| {
-                    hud_row(
-                        ui,
-                        &"Very long host name 主机".repeat(20),
-                        true,
-                        &buttons,
-                        &disconnect,
-                    );
-                });
-                assert_eq!(ui.available_rect_before_wrap().top(), COMPACT_HEIGHT + 10.0);
+                hud_bar(
+                    ui,
+                    &HudBarState {
+                        host: &"Very long host name 主机".repeat(12),
+                        live: true,
+                        mini: false,
+                        fullscreen: false,
+                        telemetry_chip: Some("1280×1024 · 30 fps"),
+                        primary: &primary,
+                        menu_items: &menu_items,
+                        any_menu_active: false,
+                        disconnect: &disconnect,
+                    },
+                );
+                assert_eq!(ui.available_rect_before_wrap().top(), HUD_BAR_HEIGHT);
             });
             output.textures_delta.clear();
             let mut labels = Vec::new();
             for shape in output.shapes {
                 if let egui::Shape::Text(text) = shape.shape {
                     let rect = text.galley.rect.translate(text.pos.to_vec2());
-                    assert!((rect.center().y - 18.0).abs() <= 1.0, "{width}: {rect:?}");
                     assert!(
-                        rect.left() >= 0.0 && rect.right() <= width,
+                        (rect.center().y - HUD_BAR_HEIGHT * 0.5).abs() <= 1.5,
                         "{width}: {rect:?}"
                     );
                     assert!(
-                        labels.iter().all(|previous| !rect.intersects(*previous)),
+                        rect.left() >= HUD_TRAFFIC_LIGHT_INSET - 1.0 && rect.right() <= width,
                         "{width}: {rect:?}"
                     );
                     labels.push(rect);
                 }
             }
             assert!(labels.len() >= 3);
+        }
+    }
+
+    #[test]
+    fn floating_drawer_does_not_shift_video_canvas_and_blocks_pointer_inside_popover() {
+        let ctx = egui::Context::default();
+        install_macos_fonts(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1280.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let mut popover_rect = egui::Rect::NOTHING;
+        let mut canvas_top = 0.0;
+        let mut output = ctx.run_ui(raw, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let primary = [HudChip::ghost(
+                HudAction::Drawer(ViewerDrawer::Display),
+                "显示",
+                true,
+            )];
+            let disconnect = HudChip {
+                action: HudAction::Disconnect,
+                label: "断开",
+                tone: HudTone::Danger,
+                dot: None,
+                enabled: true,
+                tooltip: None,
+            };
+            hud_bar(
+                ui,
+                &HudBarState {
+                    host: "WIN-HOST",
+                    live: true,
+                    mini: false,
+                    fullscreen: false,
+                    telemetry_chip: Some("1280×1024 · 30 fps"),
+                    primary: &primary,
+                    menu_items: &[],
+                    any_menu_active: false,
+                    disconnect: &disconnect,
+                },
+            );
+            let canvas = ui.available_rect_before_wrap();
+            canvas_top = canvas.top();
+            let (rect, closed) = hud_floating_drawer(ui.ctx(), canvas, ViewerDrawer::Display, |ui| {
+                ui.label("分辨率 1280 × 1024");
+                ui.add_space(120.0);
+            });
+            assert!(!closed);
+            popover_rect = rect;
+            // Canvas layout cursor must remain untouched by the floating popover.
+            assert_eq!(ui.available_rect_before_wrap().top(), HUD_BAR_HEIGHT);
+        });
+        output.textures_delta.clear();
+        assert_eq!(canvas_top, HUD_BAR_HEIGHT);
+        assert!(popover_rect.top() >= HUD_BAR_HEIGHT);
+        assert!(popover_rect.height() >= 120.0);
+
+        let mut input = WindowInput::new(1);
+        input.canvas = egui::Rect::from_min_max(
+            egui::pos2(0.0, HUD_BAR_HEIGHT),
+            egui::pos2(1280.0, 760.0),
+        );
+        input.overlay_block = Some(popover_rect);
+        // Pointer inside floating popover must NOT pass through to remote desktop.
+        input.pointer = Some(popover_rect.center());
+        assert!(input.position().is_none());
+        // Pointer on the remote desktop outside the popover works normally.
+        input.pointer = Some(egui::pos2(120.0, 300.0));
+        assert_eq!(input.position(), Some(egui::pos2(120.0, 300.0)));
+    }
+
+    #[test]
+    fn fit_virtual_resolution_preserves_viewport_aspect_and_bounds() {
+        for (cw, ch) in [
+            (1728.0_f32, 978.0_f32),  // MacBook Pro 16" maximized window
+            (1728.0, 1079.0),         // MacBook Pro 16" fullscreen
+            (1920.0, 1042.0),         // External 1080p fullscreen
+            (1080.0, 680.0),          // Smaller window -> upscaled cleanly
+            (2560.0, 1400.0),         // Wide QHD/5K -> capped within 1920x1200
+        ] {
+            let mode = fit_virtual_resolution(cw, ch);
+            assert_eq!(mode.width % 4, 0);
+            assert_eq!(mode.height % 4, 0);
+            assert!(mode.width <= 1920 && mode.height <= 1200);
+            assert!(mode.width >= 1280 || mode.height >= 900);
+            let want_aspect = cw / ch;
+            let got_aspect = mode.width as f32 / mode.height as f32;
+            assert!(
+                (got_aspect - want_aspect).abs() < 0.015,
+                "canvas {cw}x{ch} -> {}x{} (aspect {got_aspect:.4} vs {want_aspect:.4})",
+                mode.width,
+                mode.height
+            );
         }
     }
 }

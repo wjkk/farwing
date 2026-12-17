@@ -8,7 +8,7 @@ use crate::i18n::t;
 
 use crate::features::stream_control::{StreamControlHandle, StreamControlSettings};
 pub(crate) use farwing_client_core::features::viewing_settings::{
-    DevicePreferences, PerformancePanelMode, WeakNetwork,
+    DevicePreferences, PerformancePanelMode, SavedDisplay, SavedInputOverrides, WeakNetwork,
 };
 use farwing_client_core::features::viewing_settings::{Saved, valid_stream};
 
@@ -71,7 +71,7 @@ impl ViewingSettingsStore {
             .transpose()
     }
 
-    async fn save(&self, settings: StreamControlSettings) -> Result<()> {
+    pub(crate) async fn save(&self, settings: StreamControlSettings) -> Result<()> {
         let settings = valid_stream(settings)?;
         self.update(move |saved| saved.stream = Some(settings))
             .await
@@ -121,6 +121,72 @@ impl ViewingSettingsStore {
             };
         })
         .await
+    }
+
+    pub(crate) async fn load_displays(&self) -> Result<std::collections::BTreeMap<i32, SavedDisplay>> {
+        let saved = self.read(t().features.viewing_device_read_failed).await?;
+        Ok(saved
+            .displays
+            .into_iter()
+            .filter_map(|(id, display)| {
+                let id = id.parse().ok()?;
+                (!display.is_empty()).then_some((id, display))
+            })
+            .collect())
+    }
+
+    pub(crate) async fn load_input_overrides(&self) -> Result<Option<SavedInputOverrides>> {
+        Ok(self
+            .read(t().features.viewing_device_read_failed)
+            .await?
+            .input_overrides)
+    }
+
+    pub(crate) fn save_display_resolution_sync(&self, screen_id: i32, mode: Option<(u32, u32)>) -> Result<()> {
+        self.update_sync(move |saved| {
+            let key = screen_id.to_string();
+            let entry = saved.displays.entry(key.clone()).or_default();
+            match mode {
+                Some((width, height)) => {
+                    entry.width = Some(width);
+                    entry.height = Some(height);
+                }
+                None => {
+                    entry.width = None;
+                    entry.height = None;
+                }
+            }
+            if entry.is_empty() {
+                saved.displays.remove(&key);
+            }
+        })
+    }
+
+    pub(crate) fn save_display_dpi_sync(&self, screen_id: i32, dpi: Option<u32>) -> Result<()> {
+        self.update_sync(move |saved| {
+            let key = screen_id.to_string();
+            let entry = saved.displays.entry(key.clone()).or_default();
+            entry.dpi = dpi;
+            if entry.is_empty() {
+                saved.displays.remove(&key);
+            }
+        })
+    }
+
+    pub(crate) fn save_input_overrides_sync(&self, overrides: SavedInputOverrides) -> Result<()> {
+        self.update_sync(move |saved| {
+            saved.input_overrides = Some(overrides);
+        })
+    }
+
+    fn update_sync(&self, change: impl FnOnce(&mut Saved)) -> Result<()> {
+        let _writing = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = crate::storage::read::<Saved>(&self.path)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        change(&mut saved);
+        crate::storage::write(&self.path, &saved)
     }
 
     pub(crate) async fn restore_device(&self, handle: &StreamControlHandle) {

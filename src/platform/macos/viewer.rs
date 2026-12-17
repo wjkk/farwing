@@ -26,6 +26,9 @@ use crate::account::client::AuthenticatedClient;
 use crate::diagnostics::performance::{PerformanceMonitor, RenderedFrameTiming};
 use crate::features::remote_input::{BUTTONS, MouseMode, RemoteInput, SystemCommand};
 use crate::features::stream_control::{self, StreamControlHandle, StreamQuality};
+use crate::features::viewing_settings::{
+    DevicePreferences, PreferenceWriter, SavedDisplay, SavedInputOverrides, ViewingSettingsStore,
+};
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::{CodecPreference, ConnectionMediaOptions, LocalDisplayInfo, VideoCodec};
 use crate::transport::direct::{self, client::Auth};
@@ -155,6 +158,9 @@ pub(crate) struct SharedVideoState {
     route_details: String,
     hud_notice: Option<(String, Instant)>,
     stream_control: Option<StreamControlHandle>,
+    viewing_store: Option<ViewingSettingsStore>,
+    saved_displays: std::collections::BTreeMap<i32, SavedDisplay>,
+    saved_input_overrides: Option<SavedInputOverrides>,
     files: Option<file_transfer::service::Handle>,
     ports: Option<port_mapping::service::Handle>,
     track_index: i32,
@@ -176,6 +182,9 @@ impl Default for SharedVideoState {
             route_details: String::new(),
             hud_notice: None,
             stream_control: None,
+            viewing_store: None,
+            saved_displays: std::collections::BTreeMap::new(),
+            saved_input_overrides: None,
             files: None,
             ports: None,
             track_index: 0,
@@ -214,6 +223,17 @@ pub(crate) fn install_macos_fonts(ctx: &egui::Context) -> bool {
     crate::ui::fonts::has_system_cjk()
 }
 
+struct EstablishedSession {
+    peer: Arc<NativePeer>,
+    forwarder: crate::transport::rtc::RtpForwarder,
+    signal_shutdown: oneshot::Sender<()>,
+    signal_task: tokio::task::JoinHandle<Result<()>>,
+    _account_guard: Option<Arc<AuthenticatedClient>>,
+    _mouse_repaint: Arc<dyn Fn() + Send + Sync>,
+    preference_writer: Option<PreferenceWriter>,
+    local_preference_writer: Option<PreferenceWriter>,
+}
+
 /// Establish a controller WebRTC session (direct or server) and return the active peer + forwarder.
 async fn establish_controller_session(
     target: ConnectTarget,
@@ -221,23 +241,14 @@ async fn establish_controller_session(
     cancel: CancellationToken,
     state: Arc<Mutex<SharedVideoState>>,
     proxy: EventLoopProxy<ViewerEvent>,
-) -> Result<(
-    Arc<NativePeer>,
-    crate::transport::rtc::RtpForwarder,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<()>>,
-    Option<Arc<AuthenticatedClient>>,
-)> {
+) -> Result<EstablishedSession> {
     let display_info =
         super::display::detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
     let options = ConnectionMediaOptions {
         codec: defaults.codec,
         ..Default::default()
     };
-    let profile = options.resolve(display_info)?;
-    let mut settings = stream_control::default_settings(profile);
-    settings.quality = defaults.quality;
-    let preferences = stream_control::saved_preferences(settings);
+    let mut profile = options.resolve(display_info)?;
     let visit = uuid::Uuid::new_v4().to_string();
 
     let (mut signal, local_identity, host_name, host_device_id, host_platform, feature_policy, account_guard) =
@@ -354,8 +365,57 @@ async fn establish_controller_session(
     {
         let mut s = lock_state(&state);
         s.host_name = host_name.clone();
-        s.host_device_id = host_device_id;
+        s.host_device_id = host_device_id.clone();
         s.host_platform = host_platform.map(|os| os.as_str().to_string()).unwrap_or_default();
+    }
+    let viewing_store = match &account_guard {
+        Some(client) => client.viewing_settings_store(&host_device_id).ok(),
+        None => ViewingSettingsStore::new("direct", &host_device_id).ok(),
+    };
+    let saved_device = match &viewing_store {
+        Some(store) => store.load_device().await.ok(),
+        None => None,
+    };
+    if !options.codec.restricted()
+        && let Some(codec) = saved_device.and_then(|d| d.codec)
+    {
+        profile.codec = codec;
+    }
+    let saved_stream = match &viewing_store {
+        Some(store) => store.load().await.ok().flatten(),
+        None => None,
+    };
+    let settings = match saved_stream {
+        Some(saved) => saved,
+        None => {
+            let mut s = stream_control::default_settings(profile);
+            s.quality = defaults.quality;
+            s
+        }
+    };
+    profile.stream_fps = settings.frame_rate.value(display_info);
+    profile.decoder_fps_cap = display_info.refresh_hz.max(profile.stream_fps);
+    let mut preferences = stream_control::saved_preferences(settings);
+    preferences.device = Some(saved_device.unwrap_or_else(DevicePreferences::default));
+    let mut saved_displays = match &viewing_store {
+        Some(store) => store.load_displays().await.unwrap_or_default(),
+        None => std::collections::BTreeMap::new(),
+    };
+    if saved_displays.is_empty()
+        && account_guard.is_some()
+        && let Ok(direct_store) = ViewingSettingsStore::new("direct", &host_device_id)
+    {
+        saved_displays = direct_store.load_displays().await.unwrap_or_default();
+    }
+    let saved_input_overrides = match &viewing_store {
+        Some(store) => store.load_input_overrides().await.ok().flatten(),
+        None => None,
+    };
+    {
+        let mut s = lock_state(&state);
+        s.viewing_store = viewing_store.clone();
+        s.saved_displays = saved_displays;
+        s.saved_input_overrides = saved_input_overrides;
     }
     set_status(&state, &proxy, format!("{} {host_name}…", tr("已认证，正在协商编解码", "Authenticated. Negotiating codecs with")));
 
@@ -380,6 +440,10 @@ async fn establish_controller_session(
     );
 
     let sc = peer.stream_control_handle();
+    let mouse_proxy = proxy.clone();
+    let _mouse_repaint = sc.mouse().subscribe(move || {
+        let _ = mouse_proxy.send_event(ViewerEvent::Wake);
+    });
     sc.set_feature_policy(feature_policy);
     sc.set_offer(&control.offer);
     sc.restore_preferences(preferences)?;
@@ -388,10 +452,25 @@ async fn establish_controller_session(
     if let Some(platform) = host_platform {
         sc.mouse().set_keyboard_platform(platform);
     }
-    sc.audio().set_settings(crate::media::audio::AudioSettings {
+    let audio = match &viewing_store {
+        Some(store) => store.load_audio().await.ok().flatten(),
+        None => None,
+    }
+    .unwrap_or(crate::media::audio::AudioSettings {
         volume: 100,
         muted: false,
     });
+    sc.audio().set_settings(audio);
+    let (preference_writer, local_preference_writer) = if let Some(store) = viewing_store {
+        let stream_writer = store.clone().bind(sc.clone());
+        store.restore_device(&sc).await;
+        if let Ok(quality) = store.load_microphone().await {
+            let _ = sc.microphone().set_quality(quality);
+        }
+        (Some(stream_writer), Some(store.bind_local_preferences(sc.clone())))
+    } else {
+        (None, None)
+    };
     peer.configure_network_control(
         transport,
         control.force_relay,
@@ -461,7 +540,16 @@ async fn establish_controller_session(
         control,
     ));
 
-    Ok((peer, forwarder, signal_shutdown, signal_task, account_guard))
+    Ok(EstablishedSession {
+        peer,
+        forwarder,
+        signal_shutdown,
+        signal_task,
+        _account_guard: account_guard,
+        _mouse_repaint,
+        preference_writer,
+        local_preference_writer,
+    })
 }
 
 // The macOS viewer publishes the decoded surface directly to the Metal presenter.
@@ -635,6 +723,14 @@ pub(crate) struct ActiveViewer {
     relative_mouse: bool,
     swap_cmd_ctrl: bool,
     invert_scroll: bool,
+    defaults: ViewerDefaults,
+    auto_display_restored: HashMap<i32, (bool, bool)>,
+    auto_virtual_display: bool,
+    auto_virtual_attempted: bool,
+    user_exited_virtual: bool,
+    manual_resolution_locked: bool,
+    last_auto_fit_size: Option<(u32, u32)>,
+    pending_fit_size: Option<((u32, u32), Instant)>,
     generation: u64,
     topology_sequence: Option<i64>,
     last_remote_notice_seq: u64,
@@ -717,12 +813,20 @@ impl ActiveViewer {
             popout_request: None,
             mini_restore: None,
             top_inset_px: 0.0,
-            hud_expanded: true,
+            hud_expanded: false,
             controlling: false,
             auto_control_pending: true,
             relative_mouse: defaults.relative_mouse,
             swap_cmd_ctrl: defaults.swap_cmd_ctrl,
             invert_scroll: defaults.invert_scroll,
+            defaults,
+            auto_display_restored: HashMap::new(),
+            auto_virtual_display: true,
+            auto_virtual_attempted: false,
+            user_exited_virtual: false,
+            manual_resolution_locked: false,
+            last_auto_fit_size: None,
+            pending_fit_size: None,
             generation: 0,
             topology_sequence: None,
             last_remote_notice_seq: 0,
@@ -808,6 +912,7 @@ impl ActiveViewer {
 
     pub(crate) fn skip_pointer_repaint(&self, event: &WindowEvent, consumed: bool) -> bool {
         !consumed
+            && self.drawer == ViewerDrawer::None
             && matches!(event, WindowEvent::CursorMoved { position, .. } if position.y > f64::from(self.top_inset_px))
             && self.is_streaming()
     }
@@ -820,8 +925,14 @@ impl ActiveViewer {
         }) {
             return Duration::from_millis(16);
         }
+        if self.current_screen_id().is_some_and(|(sc, _)| {
+            sc.mouse().transport_recovering() || sc.mouse().waiting_for_neutral()
+        }) {
+            return Duration::from_millis(50);
+        }
         if matches!(self.drawer, ViewerDrawer::Audio | ViewerDrawer::Files | ViewerDrawer::Ports)
             || self.pulling_clipboard.is_some()
+            || self.pending_fit_size.is_some()
             || self.perf_overlay_open
             || lock_state(&self.state).hud_notice.is_some()
         {
@@ -1051,8 +1162,16 @@ impl ActiveViewer {
         }
     }
 
-    fn sync_control_state(&mut self) -> bool {
+    fn sync_control_state(&mut self, streaming: bool) -> bool {
         if let Some((sc, _)) = self.current_screen_id() {
+            if streaming
+                && self.input.focused
+                && !self.drawer.accepts_text()
+                && sc.mouse().transport_recovering()
+                && let Err(error) = sc.restore_input_control()
+            {
+                sc.mouse().fail(error.to_string());
+            }
             self.maybe_confirm_neutral(&sc);
             self.controlling = sc.mouse().mode() != MouseMode::View;
         } else {
@@ -1171,6 +1290,31 @@ impl ActiveViewer {
     }
 
     pub(crate) fn handle_window_event(&mut self, win: &Window, event: &WindowEvent, consumed: bool) {
+        // Clicking outside a floating viewer popover (on the remote video area) or pressing Escape
+        // dismisses the popover without leaking the click into the remote desktop.
+        if !matches!(self.drawer, ViewerDrawer::None | ViewerDrawer::Annotation) {
+            let dismiss_click = !consumed
+                && matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                )
+                && self.input.position().is_some();
+            let dismiss_esc = matches!(
+                event,
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.state == ElementState::Pressed
+                        && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape))
+            );
+            if dismiss_click || dismiss_esc {
+                self.drawer = ViewerDrawer::None;
+                self.input.overlay_block = None;
+                win.request_redraw();
+                return;
+            }
+        }
         if let Some((sc, screen)) = self.current_screen_id() {
             let result = self.input.handle(win, event, &sc, screen, InputOptions {
                 consumed,
@@ -1224,6 +1368,7 @@ struct WindowInput {
     owner: u64,
     focused: bool,
     canvas: egui::Rect,
+    overlay_block: Option<egui::Rect>,
     pointer: Option<egui::Pos2>,
     pressed_buttons: u32,
     pressed_keys: HashMap<KeyCode, u32>,
@@ -1236,6 +1381,7 @@ impl WindowInput {
             owner,
             focused: true,
             canvas: egui::Rect::NOTHING,
+            overlay_block: None,
             pointer: None,
             pressed_buttons: 0,
             pressed_keys: HashMap::new(),
@@ -1250,6 +1396,7 @@ impl WindowInput {
                 && p.y > self.canvas.top()
                 && p.y < self.canvas.bottom()
                 && p.x < self.canvas.right()
+                && !self.overlay_block.is_some_and(|rect| rect.contains(*p))
         })
     }
 
@@ -1325,6 +1472,9 @@ impl WindowInput {
         options: InputOptions,
     ) -> Result<()> {
         let input = sc.mouse();
+        if self.focused && !options.block_keys && input.transport_recovering() {
+            let _ = sc.restore_input_control();
+        }
         if self.focused {
             self.confirm_neutral(input);
         }
@@ -1397,6 +1547,9 @@ impl WindowInput {
                     MouseButton::Other(_) => return Ok(()),
                 };
                 if pressed && (options.consumed || self.position().is_none()) {
+                    return Ok(());
+                }
+                if !pressed && self.pressed_buttons & mask == 0 {
                     return Ok(());
                 }
                 if self.focused && sc.share_pointer() && (pressed || self.pressed_buttons & mask != 0) {
@@ -1830,6 +1983,7 @@ impl ApplicationHandler<ViewerEvent> for MacViewerApp {
                 return;
             }
         };
+        unsafe { super::webview_bridge::apply_unified_chrome(ns_view) };
         match unsafe { MetalPresenter::new(ns_view, size.width, size.height, scale) } {
             Ok(presenter) => self.presenter = Some(presenter),
             Err(error) => {
@@ -2052,7 +2206,16 @@ async fn run_viewer_session(
             ) => session,
         };
         let result = match session {
-            Ok((peer, mut forwarder, shutdown, mut signal_task, _account_guard)) => {
+            Ok(EstablishedSession {
+                peer,
+                mut forwarder,
+                signal_shutdown: shutdown,
+                mut signal_task,
+                _account_guard,
+                _mouse_repaint,
+                mut preference_writer,
+                mut local_preference_writer,
+            }) => {
                 ever_connected = true;
                 let session_stop = cancel.child_token();
                 let host = lock_state(&state).host_device_id.clone();
@@ -2084,8 +2247,16 @@ async fn run_viewer_session(
                     let _ = shutdown.send(());
                     let _ = signal_task.await;
                 }
-                // Finish old listeners and partial-file writes before another session starts.
-                let _ = tokio::join!(ports_task, files_task);
+                // Finish old listeners, preference writes and partial-file writes before another session starts.
+                let pref_flush = async {
+                    if let Some(writer) = preference_writer.as_mut() {
+                        writer.finish().await;
+                    }
+                    if let Some(writer) = local_preference_writer.as_mut() {
+                        writer.finish().await;
+                    }
+                };
+                let _ = tokio::join!(ports_task, files_task, pref_flush);
                 result
             }
             Err(error) => Err(error),
@@ -2751,5 +2922,196 @@ mod tests {
             host_wire::input(decoded).unwrap(),
             Some(HostEvent::Relative { x: 12, y: -7 })
         );
+    }
+
+    #[tokio::test]
+    async fn default_device_preferences_enable_clipboard_and_persist_toggles() {
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let new_handle = || {
+            let (handle, _ctrl, _echo) = StreamControlHandle::new(
+                profile,
+                PerformanceMonitor::new("auto"),
+                crate::features::stream_control::ControlEndpoints::native(),
+                crate::protocol::peer::hello(&[
+                    crate::protocol::peer::feature::CLIPBOARD,
+                    crate::protocol::peer::feature::CLIPBOARD_FILES,
+                ]),
+            );
+            handle
+        };
+
+        let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
+        let host_id: String = uuid::Uuid::new_v4()
+            .as_bytes()
+            .iter()
+            .map(|b| alphabet[(b & 0x1f) as usize] as char)
+            .collect();
+        let store = ViewingSettingsStore::new("test-macos-clipboard", &host_id).unwrap();
+
+        // First connection: no saved file -> defaults enable clipboard sync and file clipboard.
+        let mut prefs = stream_control::saved_preferences(stream_control::default_settings(profile));
+        prefs.device = Some(store.load_device().await.unwrap());
+        let first = new_handle();
+        first.restore_preferences(prefs).unwrap();
+        let snap = first.clipboard().snapshot();
+        assert!(snap.enabled, "clipboard sync must default to enabled on macOS");
+        assert!(snap.files, "file clipboard must default to enabled on macOS");
+
+        // User toggles both off -> persisted by local_preference_writer and restored on next session.
+        let mut writer = store.clone().bind_local_preferences(first.clone());
+        first.set_clipboard_enabled(false).unwrap();
+        first.set_clipboard_files(false);
+        writer.finish().await;
+
+        let mut next_prefs =
+            stream_control::saved_preferences(stream_control::default_settings(profile));
+        next_prefs.device = Some(store.load_device().await.unwrap());
+        let second = new_handle();
+        second.restore_preferences(next_prefs).unwrap();
+        let snap2 = second.clipboard().snapshot();
+        assert!(!snap2.enabled, "saved clipboard_sync=false must be restored");
+        assert!(!snap2.files, "saved clipboard_files=false must be restored");
+
+        // Clean up the temporary test preference file.
+        if let Ok(path) = crate::storage::path(format!(
+            "viewing/{:x}/{host_id}.json",
+            <sha2::Sha256 as sha2::Digest>::digest(b"test-macos-clipboard")
+        )) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_stream_display_and_input_preferences_roundtrip() {
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
+        let host_id: String = uuid::Uuid::new_v4()
+            .as_bytes()
+            .iter()
+            .map(|b| alphabet[(b & 0x1f) as usize] as char)
+            .collect();
+        let store = ViewingSettingsStore::new("test-macos-session-prefs", &host_id).unwrap();
+
+        // 1. Resolution + DPI persistence, partial clear ("恢复初始"), full clear.
+        store.save_display_resolution_sync(0, Some((1280, 1024))).unwrap();
+        store.save_display_dpi_sync(0, Some(125)).unwrap();
+        let displays = store.load_displays().await.unwrap();
+        assert_eq!(
+            displays.get(&0).copied(),
+            Some(SavedDisplay {
+                width: Some(1280),
+                height: Some(1024),
+                dpi: Some(125),
+            })
+        );
+        store.save_display_resolution_sync(0, None).unwrap();
+        let displays = store.load_displays().await.unwrap();
+        assert_eq!(
+            displays.get(&0).copied(),
+            Some(SavedDisplay {
+                width: None,
+                height: None,
+                dpi: Some(125),
+            })
+        );
+        store.save_display_dpi_sync(0, None).unwrap();
+        assert!(store.load_displays().await.unwrap().is_empty());
+
+        // 2. Per-host input overrides persistence.
+        let overrides = SavedInputOverrides {
+            swap_cmd_ctrl: Some(false),
+            invert_scroll: Some(true),
+        };
+        store.save_input_overrides_sync(overrides).unwrap();
+        assert_eq!(store.load_input_overrides().await.unwrap(), Some(overrides));
+
+        // 3. Stream settings + display + input overrides coexist without clobbering each other.
+        store.save_display_resolution_sync(0, Some((1280, 1024))).unwrap();
+        let mut custom = stream_control::default_settings(profile);
+        custom.quality = StreamQuality::Custom;
+        custom.custom_bitrate_mbps = 28;
+        custom.frame_rate = crate::media::FrameRateChoice::Fps60;
+        store.save(custom).await.unwrap();
+
+        let reloaded_stream = store.load().await.unwrap().expect("saved stream settings");
+        assert_eq!(reloaded_stream.quality, StreamQuality::Custom);
+        assert_eq!(reloaded_stream.custom_bitrate_mbps, 28);
+        assert_eq!(reloaded_stream.frame_rate, crate::media::FrameRateChoice::Fps60);
+        assert_eq!(
+            store.load_displays().await.unwrap().get(&0).copied(),
+            Some(SavedDisplay {
+                width: Some(1280),
+                height: Some(1024),
+                dpi: None,
+            })
+        );
+        assert_eq!(store.load_input_overrides().await.unwrap(), Some(overrides));
+
+        // Clean up the temporary test preference file.
+        if let Ok(path) = crate::storage::path(format!(
+            "viewing/{:x}/{host_id}.json",
+            <sha2::Sha256 as sha2::Digest>::digest(b"test-macos-session-prefs")
+        )) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_recovery_restores_control_and_accepts_clicks_when_focused() {
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let (sc, _ctrl, _echo) = StreamControlHandle::new(
+            profile,
+            PerformanceMonitor::new("auto"),
+            crate::features::stream_control::ControlEndpoints::native(),
+            crate::protocol::peer::hello(&[]),
+        );
+        sc.set_viewing_enabled(true);
+        sc.mouse().set_ready(true);
+        sc.mouse().set_host_input_allowed(true);
+
+        // Simulate active mouse control before a relay send timeout interrupts transport.
+        sc.mouse().enable(MouseMode::Local, false).unwrap();
+        let mut win_input = WindowInput::new(INPUT_OWNER);
+        win_input.focused = true;
+        win_input.confirm_neutral(sc.mouse());
+        assert_eq!(sc.mouse().mode(), MouseMode::Local);
+        assert!(!sc.mouse().waiting_for_neutral());
+
+        // Trigger transport recovery: control mode MUST stay Local (never dropped
+        // to View-only) and never require manual reactivation or neutral lock.
+        sc.mouse().pause_for_recovery("simulated relay timeout");
+        assert_eq!(sc.mouse().mode(), MouseMode::Local);
+        assert!(sc.mouse().transport_recovering());
+        assert!(!sc.mouse().waiting_for_neutral());
+
+        // Drain the recovery pass -> emits releases + empty authoritative snapshot.
+        let work = sc.mouse().next().await;
+        let epoch = match work {
+            crate::features::remote_input::InputWork::Recovery(rec) => {
+                assert!(rec.snapshot.keys.is_empty());
+                assert_eq!(rec.snapshot.buttons, 0);
+                rec.epoch
+            }
+            _ => panic!("expected InputWork::Recovery after pause_for_recovery"),
+        };
+        sc.mouse().finish_transport_recovery(epoch, Ok(()));
+        assert_eq!(sc.mouse().mode(), MouseMode::Local);
+        assert!(!sc.mouse().transport_recovering());
+        assert!(!sc.mouse().waiting_for_neutral());
+
+        // Mouse clicks must be accepted immediately without any View->Local toggle.
+        sc.mouse().button(INPUT_OWNER, BUTTONS[0], true);
+        let click = sc.mouse().next().await;
+        assert!(matches!(
+            click,
+            crate::features::remote_input::InputWork::Event(ev)
+                if matches!(ev.event, crate::features::remote_input::InputEvent::Button { down: true, .. })
+        ));
     }
 }

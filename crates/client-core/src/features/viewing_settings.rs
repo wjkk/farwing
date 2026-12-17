@@ -101,6 +101,35 @@ impl DevicePreferences {
     }
 }
 
+/// Remembered remote display resolution and DPI for one screen on this publisher.
+/// Automatically reapplied once the host reports the screen on reconnect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedDisplay {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u32>,
+}
+
+impl SavedDisplay {
+    pub fn is_empty(&self) -> bool {
+        self.width.is_none() && self.height.is_none() && self.dpi.is_none()
+    }
+}
+
+/// Optional per-host input overrides (`None` follows global viewer defaults).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedInputOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_cmd_ctrl: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invert_scroll: Option<bool>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
@@ -110,6 +139,12 @@ pub struct Saved {
     pub device: Option<DevicePreferences>,
     /// The parameters chosen for the device's cameras, by display ID.
     pub cameras: std::collections::BTreeMap<String, crate::media::camera::Params>,
+    /// Remembered remote display resolution and DPI, by screen ID.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub displays: std::collections::BTreeMap<String, SavedDisplay>,
+    /// Remembered per-host input overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_overrides: Option<SavedInputOverrides>,
 }
 
 pub fn valid_stream(settings: StreamControlSettings) -> Result<StreamControlSettings> {

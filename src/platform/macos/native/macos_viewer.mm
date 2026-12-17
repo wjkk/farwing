@@ -408,6 +408,9 @@ struct FwMetalView {
     uint32_t width_px = 1;
     uint32_t height_px = 1;
     float scale = 1.0f;
+    bool snapshot_enabled = false;
+    bool snapshot_saved = false;
+    uint32_t snapshot_frames = 0;
 
     ~FwMetalView() {
         if (texture_cache) {
@@ -887,7 +890,9 @@ void* fw_metal_view_create(void* ns_view_ptr, uint32_t width_px, uint32_t height
         CAMetalLayer* layer = [CAMetalLayer layer];
         layer.device = device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        layer.framebufferOnly = YES;
+        const char* snap_env = getenv("FARWING_SNAPSHOT_PNG");
+        bool snap_on = (snap_env && snap_env[0] != '\0');
+        layer.framebufferOnly = !snap_on;
         layer.displaySyncEnabled = NO;
         layer.contentsScale = scale > 0.0f ? scale : 1.0f;
         layer.drawableSize = CGSizeMake(std::max<uint32_t>(1, width_px), std::max<uint32_t>(1, height_px));
@@ -909,6 +914,7 @@ void* fw_metal_view_create(void* ns_view_ptr, uint32_t width_px, uint32_t height
         mv->width_px = std::max<uint32_t>(1, width_px);
         mv->height_px = std::max<uint32_t>(1, height_px);
         mv->scale = scale > 0.0f ? scale : 1.0f;
+        mv->snapshot_enabled = snap_on;
         return mv;
     }
 }
@@ -1015,7 +1021,7 @@ bool fw_metal_view_render(
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.06, 0.07, 0.09, 1.0);
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(10.0 / 255.0, 11.0 / 255.0, 16.0 / 255.0, 1.0);
 
         id<MTLCommandBuffer> cmd = [mv->queue commandBuffer];
         if (!cmd) return false;
@@ -1103,8 +1109,71 @@ bool fw_metal_view_render(
         }
 
         [enc endEncoding];
+        const char* delay_env = getenv("FARWING_SNAPSHOT_DELAY_FRAMES");
+        uint32_t delay_frames = (delay_env && delay_env[0] != '\0')
+            ? static_cast<uint32_t>(std::max(1, atoi(delay_env)))
+            : 15;
+        const bool want_snap = mv->snapshot_enabled && !mv->snapshot_saved && !hdr &&
+            ((pb != nullptr && ++mv->snapshot_frames >= delay_frames) || (pb == nullptr && mv->snapshot_frames > 0));
+        id<MTLTexture> snap_tex = nil;
+        if (want_snap) {
+            MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                            width:mv->width_px
+                                                                                           height:mv->height_px
+                                                                                        mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead;
+            snap_tex = [mv->device newTextureWithDescriptor:desc];
+            if (snap_tex) {
+                id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+                [blit copyFromTexture:drawable.texture
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(mv->width_px, mv->height_px, 1)
+                            toTexture:snap_tex
+                     destinationSlice:0
+                     destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+            }
+        }
         [cmd presentDrawable:drawable];
         [cmd commit];
+        if (snap_tex) {
+            [cmd waitUntilCompleted];
+            const char* snap_path = getenv("FARWING_SNAPSHOT_PNG");
+            if (snap_path && snap_path[0] != '\0') {
+                size_t bpr = static_cast<size_t>(mv->width_px) * 4;
+                std::vector<uint8_t> bgra(bpr * mv->height_px);
+                [snap_tex getBytes:bgra.data()
+                       bytesPerRow:bpr
+                        fromRegion:MTLRegionMake2D(0, 0, mv->width_px, mv->height_px)
+                       mipmapLevel:0];
+                // Convert BGRA -> RGBA for NSBitmapImageRep.
+                for (size_t i = 0; i + 3 < bgra.size(); i += 4) {
+                    std::swap(bgra[i], bgra[i + 2]);
+                    bgra[i + 3] = 255;
+                }
+                unsigned char* planes[1] = { bgra.data() };
+                NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+                    initWithBitmapDataPlanes:planes
+                                  pixelsWide:mv->width_px
+                                  pixelsHigh:mv->height_px
+                               bitsPerSample:8
+                             samplesPerPixel:4
+                                    hasAlpha:YES
+                                    isPlanar:NO
+                              colorSpaceName:NSCalibratedRGBColorSpace
+                                 bytesPerRow:bpr
+                                bitsPerPixel:32];
+                NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                if (png) {
+                    [png writeToFile:@(snap_path) atomically:YES];
+                    mv->snapshot_saved = true;
+                }
+            }
+        }
 
         if (cv_y) CFRelease(cv_y);
         if (cv_uv) CFRelease(cv_uv);
