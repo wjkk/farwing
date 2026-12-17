@@ -10,6 +10,7 @@ pub(super) struct RecoveryState {
 pub(crate) struct InputRecovery {
     pub epoch: u64,
     pub releases: Vec<InputEvent>,
+    pub snapshot: HeldSnapshot,
 }
 
 pub(crate) enum InputWork {
@@ -40,6 +41,40 @@ impl RemoteInput {
     pub(crate) fn recovery_current(&self, epoch: u64) -> bool {
         let s = self.lock();
         s.ready && !s.stopping && s.epoch == epoch && s.transport_recovery.is_some()
+    }
+
+    /// Drop a timed-out stateless motion/wheel/heartbeat sample without
+    /// suspending control when neither side currently holds any key or button.
+    pub(crate) fn drop_transient_timeout(&self, event: &QueuedInputEvent) -> bool {
+        let transient = matches!(
+            event.event,
+            InputEvent::Absolute { .. }
+                | InputEvent::Relative { .. }
+                | InputEvent::Correction { .. }
+                | InputEvent::Wheel { .. }
+                | InputEvent::Heartbeat(_)
+        );
+        if !transient {
+            return false;
+        }
+        let mut s = self.lock();
+        if !s.ready
+            || s.stopping
+            || s.epoch != event.epoch
+            || s.mode == MouseMode::View
+            || !s.remote_keys.is_empty()
+            || s.remote_held.iter().any(|&held| held)
+            || !s.keys.is_empty()
+            || s.held.iter().any(|&held| held)
+        {
+            return false;
+        }
+        s.in_flight = false;
+        s.in_flight_motion = false;
+        s.in_flight_assist = None;
+        drop(s);
+        self.drained.notify_waiters();
+        true
     }
 
     pub(crate) fn pause_transport(&self, event: &QueuedInputEvent) -> Option<InputRecovery> {
@@ -80,10 +115,16 @@ impl RemoteInput {
             return false;
         }
         let mode = s.mode;
+        let owner = s.owner;
+        // Retire uncertain remote holds and clear stale queued motion/presses,
+        // while keeping `s.mode` and `s.owner` active so transient congestion
+        // NEVER kicks the user back to View-only mode or cancels the in-flight
+        // resync when the same focused window immediately sends new clicks.
         Self::release_locked(s);
-        s.mode = MouseMode::View;
+        s.owner = owner;
         s.waiting_for_neutral = false;
         s.error = None;
+        s.needs_reconcile_heartbeat = true;
         s.transport_recovery = Some(RecoveryState {
             mode,
             confirmed: false,
@@ -98,11 +139,11 @@ impl RemoteInput {
             return None;
         }
         pending.dispatched = true;
-        // Only release obligations survive. The sender owns this finite pass;
-        // a later explicit stop rebuilds releases in its own input epoch.
+        // Only release obligations + authoritative held snapshot survive.
         Some(InputRecovery {
             epoch: s.epoch,
             releases: s.queue.drain(..).collect(),
+            snapshot: Self::held_snapshot(s),
         })
     }
 
@@ -111,22 +152,23 @@ impl RemoteInput {
         if s.epoch != epoch || s.transport_recovery.is_none() {
             return;
         }
+        s.transport_recovery = None;
         match result {
             Ok(()) => {
-                // Reliable acknowledgement establishes ordering of the release
-                // pass before future input, not proof of OS input injection.
+                // Releases + authoritative snapshot were queued on the reliable
+                // ordered input lane strictly ahead of all subsequent input.
                 s.remote_keys.clear();
                 s.remote_held = [false; 5];
-                s.transport_recovery.as_mut().unwrap().confirmed = true;
+                s.needs_reconcile_heartbeat = false;
                 tracing::info!(
-                    "remote input transport drained; awaiting focused neutral activation"
+                    "remote input state resynced without leaving control mode"
                 );
             }
             Err(error) => {
-                s.transport_recovery = None;
-                Self::release_locked(&mut s);
-                s.error = Some((t().features.remote_input_recovery_failed)(&error.to_string()));
-                tracing::warn!(%error, "remote input transport recovery failed");
+                // Never drop control to View-only on transient transport failure;
+                // actual disconnects are handled by `set_ready(false)`.
+                s.needs_reconcile_heartbeat = true;
+                tracing::warn!(%error, "remote input state resync send failed; will retry via heartbeat");
             }
         }
         drop(s);

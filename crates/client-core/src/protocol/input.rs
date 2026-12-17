@@ -101,7 +101,21 @@ pub struct MouseWheel {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct Heartbeat {}
+pub struct Heartbeat {
+    /// When true, `held_keys` and `held_buttons` carry the controller's
+    /// authoritative currently held state so the host can release any stale
+    /// stuck keys/buttons without dropping control or draining transport.
+    /// Legacy controllers omit these fields (`has_state == false`), which the
+    /// host treats as a pure keep-alive.
+    #[prost(bool, tag = "1")]
+    pub has_state: bool,
+    /// Sorted HID usages currently held by the controller.
+    #[prost(uint32, repeated, tag = "2")]
+    pub held_keys: Vec<u32>,
+    /// Bitmask of mouse buttons currently held (`1|2|16|32|64`).
+    #[prost(uint32, tag = "3")]
+    pub held_buttons: u32,
+}
 
 /// Explicit viewer commands; never derived from the key stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
@@ -161,19 +175,31 @@ mod tests {
         }));
         round_trip(InputKind::MouseWheel(MouseWheel { dx: -120, dy: 60 }));
         round_trip(InputKind::SystemCommand(SystemCommand::TaskView as i32));
-        round_trip(InputKind::Heartbeat(Heartbeat {}));
+        round_trip(InputKind::Heartbeat(Heartbeat::default()));
+        round_trip(InputKind::Heartbeat(Heartbeat {
+            has_state: true,
+            held_keys: vec![0x0007_0004, 0x0007_00e0],
+            held_buttons: 1 | 2,
+        }));
     }
 
     #[test]
     fn empty_heartbeat_is_still_a_heartbeat() {
-        let bytes = encode(InputKind::Heartbeat(Heartbeat {}));
+        let bytes = encode(InputKind::Heartbeat(Heartbeat::default()));
         let message = decode(&bytes).unwrap().unwrap();
-        assert!(matches!(message.kind, Some(InputKind::Heartbeat(_))));
+        assert_eq!(
+            message.kind,
+            Some(InputKind::Heartbeat(Heartbeat {
+                has_state: false,
+                held_keys: Vec::new(),
+                held_buttons: 0,
+            }))
+        );
     }
 
     #[test]
     fn other_frames_are_not_input() {
-        let bytes = peer::message(FrameType::Cursor, &Heartbeat {});
+        let bytes = peer::message(FrameType::Cursor, &Heartbeat::default());
         assert!(decode(&bytes).unwrap().is_none());
     }
 }

@@ -1,7 +1,7 @@
 use super::{
     locks,
     pointers::Pointers,
-    wire::{Command, Event, PenPhase, PenSample, TouchContact, TouchPhase},
+    wire::{Command, Event, HeldState, PenPhase, PenSample, TouchContact, TouchPhase},
 };
 use crate::i18n::t;
 use crate::platform::windows::input::{hid, keyboard, system};
@@ -639,8 +639,11 @@ impl Engine {
         ensure!(permitted(), "{}", t().features.input_permission_revoked);
         self.synchronize(geometry)?;
         ensure!(permitted(), "{}", t().features.input_permission_revoked);
-        if matches!(event, Event::Heartbeat) {
+        if let Event::Heartbeat(snapshot) = event {
             self.last_heartbeat = Instant::now();
+            if let Some(state) = snapshot {
+                self.reconcile_held_state(&state)?;
+            }
             return Ok(());
         }
         self.last_input = Instant::now();
@@ -669,7 +672,7 @@ impl Engine {
                     Command::TaskManager => Self::shortcut(&[0x11, 0x10, 0x1b], permitted)?,
                 }
             }
-            Event::Heartbeat => {}
+            Event::Heartbeat(_) => {}
             Event::Key {
                 usage,
                 down,
@@ -791,6 +794,41 @@ impl Engine {
         self.lock_target = None;
         self.interruptible = false;
         self.backspace = false;
+        if let Some(e) = failure {
+            Err(e)
+        } else {
+            Ok(())
+        }
+    }
+    /// Release-only diff reconciliation from controller heartbeat snapshot.
+    /// Never synthesizes new presses; releases any key or mouse button the host
+    /// still believes is down when the controller reports it is no longer held.
+    fn reconcile_held_state(&mut self, state: &HeldState) -> Result<()> {
+        let mut failure = None;
+        let stale_keys: std::collections::BTreeSet<u32> = self
+            .keys
+            .keys()
+            .copied()
+            .filter(|usage| !state.keys.contains(usage))
+            .collect();
+        for usage in crate::protocol::keyboard::releases(&stale_keys) {
+            if let Err(e) = self.key(usage, false) {
+                failure = Some(e);
+            }
+        }
+        if !self.keys.contains_key(&BACKSPACE) {
+            self.backspace = false;
+        }
+        for (bit, button) in [(1, 1_u8), (2, 2), (4, 16), (8, 32), (16, 64)] {
+            if self.buttons & bit != 0 && state.buttons & button == 0 {
+                if let Err(e) = self.button(button, false) {
+                    failure = Some(e);
+                }
+            }
+        }
+        if self.buttons == 0 {
+            self.mouse_route = None;
+        }
         if let Some(e) = failure {
             Err(e)
         } else {

@@ -24,6 +24,13 @@ pub(crate) const BUTTONS: [u32; 5] = [1, 2, 16, 32, 64];
 pub use farwing_client_core::features::remote_input::MouseMode;
 pub(crate) use farwing_client_core::features::remote_input::MouseThrottleRate;
 
+/// Authoritative currently-held keyboard/button snapshot embedded in `Heartbeat`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldSnapshot {
+    pub keys: Vec<u32>,
+    pub buttons: u32,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum InputEvent {
     Correction {
@@ -41,6 +48,9 @@ pub(crate) enum InputEvent {
         screen: i32,
         x: f64,
         y: f64,
+        /// When false (pure hover motion with no buttons held), eligible for
+        /// the FCT v2 unreliable fast-motion lane.
+        reliable: bool,
     },
     Relative {
         x: i32,
@@ -60,7 +70,7 @@ pub(crate) enum InputEvent {
         key: KeyInput,
         down: bool,
     },
-    Heartbeat,
+    Heartbeat(Option<HeldSnapshot>),
     /// An encoded TOUCH or PEN frame (`docs/protocol/touch-pen-brief.md`).
     /// `moving`: only contacts that moved (a newer one may replace it);
     /// `release`: it ends a contact or takes the pen away.
@@ -131,7 +141,7 @@ impl InputEvent {
                 | Self::Pointer { .. }
         )
     }
-    /// Sent without waiting for input capacity: it ends something held.
+    /// Sent without waiting for input capacity: it ends or reconciles held state.
     pub(crate) fn releases(&self) -> bool {
         matches!(
             self,
@@ -139,7 +149,13 @@ impl InputEvent {
                 | Self::Key { down: false, .. }
                 | Self::AssistButton { down: false, .. }
                 | Self::Pointer { release: true, .. }
+                | Self::Heartbeat(_)
         )
+    }
+    /// True when this event is a stateless hover move eligible for the FCT v2
+    /// unreliable fast-motion lane.
+    pub(crate) fn unreliable_eligible(&self) -> bool {
+        matches!(self, Self::Absolute { reliable: false, .. })
     }
     pub fn send_timeout(&self) -> std::time::Duration {
         match self {
@@ -150,8 +166,8 @@ impl InputEvent {
                 ..
             } => expires
                 .saturating_duration_since(std::time::Instant::now())
-                .min(std::time::Duration::from_secs(1)),
-            _ => std::time::Duration::from_secs(1),
+                .min(std::time::Duration::from_secs(5)),
+            _ => std::time::Duration::from_secs(5),
         }
     }
     /// Encode as a peer `INPUT` (or TOUCH / PEN) frame.
@@ -160,30 +176,30 @@ impl InputEvent {
         if let Self::Pointer { frame, .. } = self {
             return frame.clone();
         }
-        crate::protocol::input::encode(match *self {
-            Self::Absolute { screen, x, y } => InputKind::MouseAbsolute(wire::MouseAbsolute {
-                screen_id: Some(screen),
-                x,
-                y,
+        crate::protocol::input::encode(match self {
+            Self::Absolute { screen, x, y, .. } => InputKind::MouseAbsolute(wire::MouseAbsolute {
+                screen_id: Some(*screen),
+                x: *x,
+                y: *y,
             }),
             Self::Relative { x, y } | Self::Correction { x, y, .. } => {
-                InputKind::MouseRelative(wire::MouseRelative { dx: x, dy: y })
+                InputKind::MouseRelative(wire::MouseRelative { dx: *x, dy: *y })
             }
             Self::Button { button, down } => InputKind::MouseButton(wire::MouseButton {
-                button: u32::from(button),
-                down,
+                button: u32::from(*button),
+                down: *down,
             }),
             Self::AssistButton { down, .. } => {
-                InputKind::MouseButton(wire::MouseButton { button: 1, down })
+                InputKind::MouseButton(wire::MouseButton { button: 1, down: *down })
             }
-            Self::Wheel { x, y } => InputKind::MouseWheel(wire::MouseWheel { dx: x, dy: y }),
+            Self::Wheel { x, y } => InputKind::MouseWheel(wire::MouseWheel { dx: *x, dy: *y }),
             Self::Key {
                 key: KeyInput::Usage { usage, repeat },
                 down,
             } => InputKind::Key(wire::Key {
-                usage,
-                down,
-                repeat,
+                usage: *usage,
+                down: *down,
+                repeat: *repeat,
             }),
             Self::Key {
                 key: KeyInput::Locks { state, seq },
@@ -192,13 +208,20 @@ impl InputEvent {
                 caps: state[0],
                 num: state[1],
                 scroll: state[2],
-                seq,
+                seq: *seq,
             }),
             Self::Key {
                 key: KeyInput::Command(command),
                 ..
-            } => InputKind::SystemCommand(command as i32),
-            Self::Heartbeat => InputKind::Heartbeat(wire::Heartbeat {}),
+            } => InputKind::SystemCommand(*command as i32),
+            Self::Heartbeat(snapshot) => InputKind::Heartbeat(match snapshot {
+                Some(state) => wire::Heartbeat {
+                    has_state: true,
+                    held_keys: state.keys.clone(),
+                    held_buttons: state.buttons,
+                },
+                None => wire::Heartbeat::default(),
+            }),
             Self::Pointer { .. } => unreachable!("encoded above"),
         })
     }
@@ -250,6 +273,12 @@ struct State {
     lock_model: Option<[bool; 3]>,
     /// Last INPUT frame handed to transport, the heartbeat clock.
     last_sent: Option<Instant>,
+    /// Last absolute pointer position sent/queued; used to anchor a reliable
+    /// coordinate ahead of clicks/scrolls after unreliable hover datagrams.
+    last_absolute: Option<(i32, f64, f64)>,
+    last_absolute_unreliable: bool,
+    /// Trailing snapshot heartbeat owed after releasing keys/buttons or resync.
+    needs_reconcile_heartbeat: bool,
     /// Touch contacts are down on this screen (sent, not yet lifted).
     touch_screen: Option<i32>,
     /// The pen is in range: screen, last position, touching.
@@ -441,6 +470,9 @@ impl RemoteInput {
                 s.keys.insert(usage);
             } else {
                 s.keys.remove(&usage);
+                if s.keys.is_empty() && !s.held.iter().any(|&h| h) {
+                    s.needs_reconcile_heartbeat = true;
+                }
             }
             // Pressing a lock key toggles the host as well as this machine.
             if lock_press
@@ -484,16 +516,38 @@ impl RemoteInput {
         self.wake.notify_one();
     }
 
+    fn held_snapshot(s: &State) -> HeldSnapshot {
+        let mut buttons = 0_u32;
+        for (index, button) in BUTTONS.into_iter().enumerate() {
+            if s.held[index] || (index == 0 && s.assist_down) {
+                buttons |= button;
+            }
+        }
+        HeldSnapshot {
+            keys: s.keys.iter().copied().collect(),
+            buttons,
+        }
+    }
+
     pub fn heartbeat(&self) {
         let mut s = self.lock();
+        let active_hold = !s.keys.is_empty()
+            || s.held.iter().any(|&h| h)
+            || s.assist_down
+            || s.touch_screen.is_some()
+            || s.pen.is_some_and(|p| p.3);
         if s.ready
             && !s.stopping
             && s.mode != MouseMode::View
-            && (!s.keys.is_empty() || s.touch_screen.is_some() || s.pen.is_some_and(|p| p.3))
+            && (active_hold || s.needs_reconcile_heartbeat)
             && s.last_sent.is_none_or(|at| at.elapsed() >= HEARTBEAT)
-            && !s.queue.iter().any(|e| matches!(e, InputEvent::Heartbeat))
+            && !s.queue.iter().any(|e| matches!(e, InputEvent::Heartbeat(_)))
         {
-            Self::push(&mut s, InputEvent::Heartbeat);
+            let snapshot = Self::held_snapshot(&s);
+            if !active_hold {
+                s.needs_reconcile_heartbeat = false;
+            }
+            Self::push(&mut s, InputEvent::Heartbeat(Some(snapshot)));
             drop(s);
             self.wake.notify_one();
         }
@@ -569,6 +623,9 @@ impl RemoteInput {
             s.pen = None;
             s.keyboard_generation = s.keyboard_generation.wrapping_add(1);
             s.queue.clear();
+            s.last_absolute = None;
+            s.last_absolute_unreliable = false;
+            s.needs_reconcile_heartbeat = false;
             s.in_flight = false;
             s.in_flight_motion = false;
             s.in_flight_assist = None;
@@ -890,6 +947,9 @@ impl RemoteInput {
         if !s.ready {
             s.queue.clear();
         }
+        s.last_absolute = None;
+        s.last_absolute_unreliable = false;
+        s.needs_reconcile_heartbeat = false;
         drop(s);
         self.wake.notify_one();
         self.repaint();
@@ -926,6 +986,31 @@ impl RemoteInput {
         true
     }
 
+    fn ensure_reliable_cursor_anchor(s: &mut State) {
+        if s.relative {
+            return;
+        }
+        if let Some(InputEvent::Absolute { reliable, .. }) = s.queue.back_mut() {
+            *reliable = true;
+            s.last_absolute_unreliable = false;
+            return;
+        }
+        if s.last_absolute_unreliable
+            && let Some((screen, x, y)) = s.last_absolute
+        {
+            s.last_absolute_unreliable = false;
+            Self::push(
+                s,
+                InputEvent::Absolute {
+                    screen,
+                    x,
+                    y,
+                    reliable: true,
+                },
+            );
+        }
+    }
+
     pub fn absolute(&self, owner: u64, screen: i32, x: f64, y: f64) {
         if screen < 0
             || !x.is_finite()
@@ -939,17 +1024,29 @@ impl RemoteInput {
         if s.relative || !Self::claim(&mut s, owner) {
             return;
         }
+        s.last_absolute = Some((screen, x, y));
+        let needs_reliable = s.held.iter().any(|&h| h) || s.assist_down;
         if let Some(InputEvent::Absolute {
             screen: old_screen,
             x: old_x,
             y: old_y,
+            reliable: old_reliable,
         }) = s.queue.back_mut()
             && *old_screen == screen
         {
             *old_x = x;
             *old_y = y;
+            *old_reliable |= needs_reliable;
         } else {
-            Self::push(&mut s, InputEvent::Absolute { screen, x, y });
+            Self::push(
+                &mut s,
+                InputEvent::Absolute {
+                    screen,
+                    x,
+                    y,
+                    reliable: needs_reliable,
+                },
+            );
         }
         drop(s);
         self.wake.notify_one();
@@ -1007,9 +1104,15 @@ impl RemoteInput {
         if combined_before == combined_after {
             return;
         }
+        // Anchor the exact cursor coordinate reliably ahead of clicks after
+        // unreliable hover motion so clicks never land at a stale position.
+        Self::ensure_reliable_cursor_anchor(&mut s);
         // Do not collapse rapid DOWN/UP transitions to a frame's final state.
         if Self::push(&mut s, InputEvent::Button { button, down }) {
             s.held[index] = down;
+            if !down && s.keys.is_empty() && !s.held.iter().any(|&h| h) {
+                s.needs_reconcile_heartbeat = true;
+            }
             tracing::trace!(button, down, "mouse button edge queued");
         }
         drop(s);
@@ -1025,6 +1128,7 @@ impl RemoteInput {
         if !Self::claim(&mut s, owner) {
             return;
         }
+        Self::ensure_reliable_cursor_anchor(&mut s);
         Self::push(&mut s, InputEvent::Wheel { x, y });
         drop(s);
         self.wake.notify_one();
@@ -1072,6 +1176,15 @@ impl RemoteInput {
                 if deadline.is_none()
                     && let Some(mut event) = s.queue.pop_front()
                 {
+                    // If a click/key/wheel already sits immediately behind an
+                    // unreliable hover move, promote this move to reliable FWIN
+                    // so the ordering boundary is preserved.
+                    if let InputEvent::Absolute { reliable, .. } = &mut event {
+                        if !*reliable && s.queue.front().is_some_and(InputEvent::input_boundary) {
+                            *reliable = true;
+                        }
+                        s.last_absolute_unreliable = !*reliable;
+                    }
                     s.last_sent = Some(now);
                     // Tie the lock state to the presses already on the wire.
                     if let InputEvent::Key {
@@ -1196,15 +1309,23 @@ impl RemoteInput {
         loop {
             match (&mut event.event, s.queue.front()) {
                 (
-                    InputEvent::Absolute { screen, x, y },
+                    InputEvent::Absolute {
+                        screen,
+                        x,
+                        y,
+                        reliable,
+                    },
                     Some(InputEvent::Absolute {
                         screen: next,
                         x: nx,
                         y: ny,
+                        reliable: next_reliable,
                     }),
                 ) if screen == next => {
                     *x = *nx;
                     *y = *ny;
+                    *reliable |= *next_reliable;
+                    s.last_absolute_unreliable = !*reliable;
                 }
                 (InputEvent::Relative { x, y }, Some(InputEvent::Relative { x: nx, y: ny })) => {
                     let (Some(nx), Some(ny)) = (x.checked_add(*nx), y.checked_add(*ny)) else {
@@ -1213,7 +1334,9 @@ impl RemoteInput {
                     *x = nx;
                     *y = ny;
                 }
-                (InputEvent::Heartbeat, Some(InputEvent::Heartbeat)) => {}
+                (InputEvent::Heartbeat(cur), Some(InputEvent::Heartbeat(next))) => {
+                    *cur = next.clone();
+                }
                 // A newer frame of the same contacts replaces a pure move.
                 (
                     InputEvent::Pointer {
@@ -1486,27 +1609,12 @@ impl RemoteInput {
                 }
             }
             Err(error) => {
-                s.mode = MouseMode::View;
-                s.owner = None;
-                s.held = [false; 5];
-                if !s.recovering {
-                    Self::release_locked(&mut s);
-                    if let InputEvent::Button {
-                        button,
-                        down: false,
-                    } = event.event
-                    {
-                        s.queue.retain(|event| !matches!(event, InputEvent::Button { button: queued, .. } if *queued == button));
-                    }
-                    s.recovering = true;
-                    if let Some((usage, false)) = event.event.usage() {
-                        s.queue
-                            .retain(|e| e.usage().is_none_or(|(queued, _)| queued != usage));
-                    }
-                }
-                s.error = Some((t().features.remote_input_send_failed)(&error.to_string()));
-                // One best-effort release pass. Never retry presses/clicks, or
-                // loop forever if the release itself cannot be sent.
+                // Keep active control across transient send failures instead of
+                // dropping the user into View-only mode. Actual disconnects are
+                // handled by `set_ready(false)`. Schedule a trailing snapshot
+                // heartbeat so the host reconciles any uncertain held state.
+                s.needs_reconcile_heartbeat = true;
+                tracing::warn!(%error, "transient remote input send error; keeping control active");
             }
         }
         drop(s);
@@ -1626,7 +1734,15 @@ impl DragHold {
             return false;
         }
         s.drag_hold = None;
-        let mut accepted = RemoteInput::push(&mut s, InputEvent::Absolute { screen, x, y });
+        let mut accepted = RemoteInput::push(
+            &mut s,
+            InputEvent::Absolute {
+                screen,
+                x,
+                y,
+                reliable: true,
+            },
+        );
         if accepted && !left {
             s.held[0] = false;
             accepted = RemoteInput::push(
@@ -1843,8 +1959,67 @@ mod tests {
         input.lock().last_sent = Some(Instant::now() - HEARTBEAT);
         input.heartbeat();
         input.heartbeat();
-        assert!(matches!(send(&input).await, InputEvent::Heartbeat));
+        assert!(matches!(
+            send(&input).await,
+            InputEvent::Heartbeat(Some(HeldSnapshot { ref keys, buttons: 0 })) if keys == &[A]
+        ));
         assert!(input.lock().queue.is_empty());
+
+        // Releasing the last key schedules a trailing empty snapshot heartbeat
+        // so the host reconciles any lost KeyUp automatically.
+        assert!(input.key(OWNER, A, false));
+        assert_eq!(send(&input).await.usage(), Some((A, false)));
+        input.lock().last_sent = Some(Instant::now() - HEARTBEAT);
+        input.heartbeat();
+        assert!(matches!(
+            send(&input).await,
+            InputEvent::Heartbeat(Some(HeldSnapshot { ref keys, buttons: 0 })) if keys.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn hover_motion_is_unreliable_and_click_anchors_reliable_coordinate() {
+        let input = active();
+        input.absolute(OWNER, 0, 0.3, 0.4);
+        let InputWork::Event(hover) = input.next().await else {
+            panic!("expected hover move");
+        };
+        assert!(hover.event.unreliable_eligible());
+        input.complete(&hover, Ok(()));
+
+        // Clicking after an unreliable hover must prepend a reliable coordinate
+        // anchor strictly ahead of the Button down event.
+        input.button(OWNER, BUTTONS[0], true);
+        let first = send(&input).await;
+        assert!(matches!(
+            first,
+            InputEvent::Absolute {
+                screen: 0,
+                x,
+                y,
+                reliable: true
+            } if (x - 0.3).abs() < 1e-9 && (y - 0.4).abs() < 1e-9
+        ));
+        let second = send(&input).await;
+        assert!(matches!(
+            second,
+            InputEvent::Button {
+                button: 1,
+                down: true
+            }
+        ));
+
+        // Motion while a button is held (dragging) stays reliable/ordered.
+        input.absolute(OWNER, 0, 0.6, 0.7);
+        let drag = send(&input).await;
+        assert!(matches!(
+            drag,
+            InputEvent::Absolute {
+                screen: 0,
+                reliable: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1855,5 +2030,69 @@ mod tests {
         let s = input.lock();
         assert_eq!(s.queue.len(), 1);
         assert!(matches!(s.queue[0], InputEvent::Wheel { x: -120, y: 240 }));
+    }
+
+    #[tokio::test]
+    async fn transient_motion_timeout_keeps_control_when_idle_but_pauses_when_held() {
+        let input = active();
+        input.absolute(OWNER, 0, 0.25, 0.5);
+        let InputWork::Event(motion) = input.next().await else {
+            panic!("expected motion event");
+        };
+        assert_eq!(motion.event.send_timeout(), std::time::Duration::from_secs(5));
+        assert!(input.drop_transient_timeout(&motion));
+        assert_eq!(input.mode(), MouseMode::Remote);
+        assert!(!input.transport_recovering());
+
+        // A stateful button press must never be silently dropped on timeout.
+        input.button(OWNER, BUTTONS[0], true);
+        let InputWork::Event(click) = input.next().await else {
+            panic!("expected button event");
+        };
+        assert!(!input.drop_transient_timeout(&click));
+        input.complete(&click, Ok(()));
+
+        // While a button is held (e.g. dragging), even motion timeouts trigger resync
+        // instead of dropping silently — AND resync MUST keep control mode active
+        // (never dropping to View-only), emit button release + empty snapshot, and
+        // immediately accept subsequent clicks.
+        input.absolute(OWNER, 0, 0.5, 0.5);
+        let InputWork::Event(drag_motion) = input.next().await else {
+            panic!("expected drag motion");
+        };
+        assert!(!input.drop_transient_timeout(&drag_motion));
+        let recovery = input
+            .pause_transport(&drag_motion)
+            .expect("held button timeout should trigger non-disruptive resync");
+        assert_eq!(input.mode(), MouseMode::Remote);
+        assert!(input.transport_recovering());
+        assert!(recovery.releases.iter().any(|e| matches!(
+            e,
+            InputEvent::Button {
+                button: 1,
+                down: false
+            }
+        )));
+        assert_eq!(recovery.snapshot, HeldSnapshot::default());
+
+        // A click arriving from the same focused window while resync is in
+        // flight must NOT cancel the resync epoch and must queue cleanly behind it.
+        input.button(OWNER, BUTTONS[1], true);
+        assert!(input.recovery_current(recovery.epoch));
+
+        // Even while resyncing, a transient failure must not drop mode to View.
+        input.finish_transport_recovery(recovery.epoch, Err(anyhow::anyhow!("transient")));
+        assert_eq!(input.mode(), MouseMode::Remote);
+        assert!(!input.transport_recovering());
+
+        // The click queued during resync is dispatched immediately afterward.
+        let queued = send(&input).await;
+        assert!(matches!(
+            queued,
+            InputEvent::Button {
+                button: 2,
+                down: true
+            }
+        ));
     }
 }

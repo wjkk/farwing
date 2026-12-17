@@ -1,5 +1,5 @@
 //! macOS input execution engine backed by CoreGraphics (`CGEvent`) via `platform::macos::input`.
-use super::wire::{Command, Event};
+use super::wire::{Command, Event, HeldState};
 use crate::i18n::t;
 use crate::platform::macos::input::{MacInputInjector, hid_to_cg_keycode};
 use anyhow::{Result, ensure};
@@ -111,7 +111,10 @@ impl Engine {
         let now = Instant::now();
         self.last_activity = now;
         match event {
-            Event::Heartbeat => {
+            Event::Heartbeat(snapshot) => {
+                if let Some(state) = snapshot {
+                    self.reconcile_held_state(&state);
+                }
                 for seen in self.held_keys.values_mut() {
                     *seen = now;
                 }
@@ -183,6 +186,29 @@ impl Engine {
         Ok(())
     }
 
+    fn reconcile_held_state(&mut self, state: &HeldState) {
+        let stale_keys: BTreeSet<u32> = self
+            .held_keys
+            .keys()
+            .copied()
+            .filter(|usage| !state.keys.contains(usage))
+            .collect();
+        for usage in crate::protocol::keyboard::releases(&stale_keys) {
+            self.held_keys.remove(&usage);
+            let _ = self.injector.key(usage, false);
+        }
+        let stale_buttons: Vec<u8> = self
+            .held_buttons
+            .iter()
+            .copied()
+            .filter(|button| state.buttons & button == 0)
+            .collect();
+        for button in stale_buttons {
+            self.held_buttons.remove(&button);
+            self.injector.mouse_button(button, false);
+        }
+    }
+
     pub fn release(&mut self) -> Result<()> {
         let keys: Vec<u32> = std::mem::take(&mut self.held_keys).into_keys().collect();
         for usage in keys {
@@ -207,5 +233,36 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_snapshot_releases_only_stale_keys_and_buttons() {
+        let mut engine = Engine::new(false, 0, false).unwrap();
+        let key_a = 0x0007_0004;
+        let key_b = 0x0007_0005;
+        let key_c = 0x0007_0006;
+        let now = Instant::now();
+        engine.held_keys.insert(key_a, now);
+        engine.held_keys.insert(key_b, now);
+        engine.held_buttons.insert(1);
+        engine.held_buttons.insert(2);
+
+        // Controller reports only key_a and left button (1) held, plus unknown key_c.
+        // Host must release stale key_b & right button (2), keep key_a & button (1),
+        // and NEVER synthesize a press for key_c.
+        engine.reconcile_held_state(&HeldState {
+            keys: vec![key_a, key_c],
+            buttons: 1,
+        });
+        assert!(engine.held_keys.contains_key(&key_a));
+        assert!(!engine.held_keys.contains_key(&key_b));
+        assert!(!engine.held_keys.contains_key(&key_c));
+        assert!(engine.held_buttons.contains(&1));
+        assert!(!engine.held_buttons.contains(&2));
     }
 }
