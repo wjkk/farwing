@@ -1221,9 +1221,9 @@ impl Screens {
         if let Some(old) = self.slots[index].suspended.clone()
             && let Ok(info) = self.info(old.id)
             // A returning target must have the same monitor identity; never
-            // attach an unrelated monitor which inherited DISPLAYn.
-            && info.screen.identity == old.identity
-            && old.identity.is_some()
+            // attach an unrelated monitor which inherited DISPLAYn. Cloud/basic
+            // displays without an EDID interface ID fall back to adapter+device.
+            && reattach_matches(&old, &info.screen)
         {
             let config = *lock(&self.slots[index].config);
             self.start_at(index, info.screen, config).await?;
@@ -1254,10 +1254,67 @@ impl Drop for Screens {
                 lease.clear_stream();
             }
             slot.worker.take();
-            if let Some(observer) = slot.observer.take() {
+        if let Some(observer) = slot.observer.take() {
                 observer.abort();
             }
             slot.transport.pause();
         }
+    }
+}
+
+fn reattach_matches(old: &capture::Screen, current: &capture::Screen) -> bool {
+    match (&old.identity, &current.identity) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => old.adapter == current.adapter && old.device_name == current.device_name,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reattach_matches;
+    use crate::features::host::capture;
+
+    fn sample(identity: Option<&str>, adapter: u64, device: &str) -> capture::Screen {
+        capture::Screen {
+            id: 0,
+            device_name: device.to_owned(),
+            display_name: String::new(),
+            width: 1280,
+            height: 1024,
+            left: 0,
+            top: 0,
+            primary: true,
+            fps: 60,
+            dpi_scale: None,
+            hdr: false,
+            adapter,
+            render_adapter: None,
+            identity: identity.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn reattach_requires_same_identity_or_fallback_adapter_device() {
+        assert!(reattach_matches(
+            &sample(Some("mon-a"), 1, r"\\.\DISPLAY1"),
+            &sample(Some("mon-a"), 1, r"\\.\DISPLAY2")
+        ));
+        assert!(!reattach_matches(
+            &sample(Some("mon-a"), 1, r"\\.\DISPLAY1"),
+            &sample(Some("mon-b"), 1, r"\\.\DISPLAY1")
+        ));
+        assert!(!reattach_matches(
+            &sample(Some("mon-a"), 1, r"\\.\DISPLAY1"),
+            &sample(None, 1, r"\\.\DISPLAY1")
+        ));
+        assert!(reattach_matches(
+            &sample(None, 42, r"\\.\DISPLAY1"),
+            &sample(None, 42, r"\\.\DISPLAY1")
+        ));
+        assert!(!reattach_matches(
+            &sample(None, 42, r"\\.\DISPLAY1"),
+            &sample(None, 99, r"\\.\DISPLAY1")
+        ));
     }
 }

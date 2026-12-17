@@ -182,13 +182,11 @@ impl Screens {
             .target
             .clone()
             .context(t().features.screen_physical_target_missing)?;
-        if !self.displays.owns(&target.identity) {
-            self.displays.set_resolution(target, width, height).await?;
-            return self.refresh();
-        }
         let mut running = self.running();
         running.streams.retain(|(_, id, _)| *id == info.screen.id);
-        // Resizing a virtual display recreates it; its capture follows.
+        // Stop this display's capture/encode worker before changing its mode so
+        // physical (DXGI/GDI/capture-service) and virtual displays alike never
+        // race with the OS mode transition and trigger a fatal worker exit.
         self.stop_media(info.screen.id).await?;
         let result = self.displays.set_resolution(target, width, height).await;
         self.resume(running).await?;
